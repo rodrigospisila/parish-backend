@@ -342,6 +342,83 @@ describe('RoomsService (4.2)', () => {
     });
   });
 
+  describe('BAGE-15 — editar/desativar espaço e aviso da decisão', () => {
+    let notifications: { notifyUsers: jest.Mock };
+    let audit: { log: jest.Mock };
+    let withNotify: RoomsService;
+    const sala = { id: 'r1', name: 'Salão', communityId: 'c1', capacity: 50, resources: null };
+
+    beforeEach(async () => {
+      prisma.room.findFirst.mockResolvedValue(sala);
+      prisma.room.update = jest.fn(async ({ data }: any) => ({ ...sala, ...data }));
+      prisma.roomReservation.count = jest.fn().mockResolvedValue(0);
+      notifications = { notifyUsers: jest.fn().mockResolvedValue(undefined) };
+      audit = { log: jest.fn() };
+      const module: TestingModule = await Test.createTestingModule({
+        providers: [
+          RoomsService,
+          { provide: PrismaService, useValue: prisma },
+          { provide: HierarchyService, useValue: { isCommunityInScope: jest.fn().mockResolvedValue(true) } },
+          { provide: AuditService, useValue: audit },
+          { provide: NotificationsService, useValue: notifications },
+        ],
+      }).compile();
+      withNotify = module.get(RoomsService);
+    });
+
+    it('edita nome/capacidade/recursos e audita antes/depois', async () => {
+      await withNotify.updateRoom('r1', { name: '  Salão Paroquial ', capacity: null, resources: '' }, coord);
+      expect(prisma.room.update).toHaveBeenCalledWith({
+        where: { id: 'r1' },
+        data: { name: 'Salão Paroquial', capacity: null, resources: null },
+      });
+      expect(audit.log.mock.calls[0][0]).toMatchObject({ action: 'UPDATE', entity: 'Room', before: { name: 'Salão' } });
+    });
+
+    it('sala desativada, inexistente ou fora do escopo não é editada', async () => {
+      prisma.room.findFirst.mockResolvedValue(null);
+      await expect(withNotify.updateRoom('r9', { name: 'X' }, coord)).rejects.toThrow('Sala não encontrada');
+      await expect(withNotify.removeRoom('r9', coord)).rejects.toThrow('Sala não encontrada');
+      expect(prisma.room.update).not.toHaveBeenCalled();
+    });
+
+    it('desativar é exclusão lógica; com reserva futura ativa: 409', async () => {
+      prisma.roomReservation.count.mockResolvedValueOnce(2);
+      await expect(withNotify.removeRoom('r1', coord)).rejects.toBeInstanceOf(ConflictException);
+      expect(prisma.room.update).not.toHaveBeenCalled();
+
+      await withNotify.removeRoom('r1', coord);
+      expect(prisma.room.update.mock.calls[0][0].data.deletedAt).toBeInstanceOf(Date);
+      expect(audit.log.mock.calls[0][0]).toMatchObject({ action: 'SOFT_DELETE', entity: 'Room', entityId: 'r1' });
+    });
+
+    it('coordenação aprova/recusa: audita e avisa quem pediu (sem SMS)', async () => {
+      prisma.roomReservation.findUnique.mockResolvedValue({
+        id: 'res1',
+        roomId: 'r1',
+        title: 'Ensaio do coral',
+        status: 'PENDING',
+        requesterUserId: 'u5',
+        startTime: new Date('2026-08-01T13:00:00Z'),
+        endTime: new Date('2026-08-01T15:00:00Z'),
+        room: sala,
+      });
+      prisma.roomReservation.findFirst.mockResolvedValue(null);
+      await withNotify.setReservationStatus('res1', 'REJECTED' as any, coord);
+      expect(audit.log.mock.calls[0][0]).toMatchObject({
+        actor: { id: 'u1' },
+        entity: 'RoomReservation',
+        before: { status: 'PENDING' },
+        after: { status: 'REJECTED' },
+      });
+      const [ids, , title, body, , options] = notifications.notifyUsers.mock.calls[0];
+      expect(ids).toEqual(['u5']);
+      expect(title).toBe('Reserva recusada — Salão');
+      expect(body).toContain('Ensaio do coral');
+      expect(options).toEqual({ bulk: true });
+    });
+  });
+
   describe('B64 — validações (onda 4)', () => {
     it('agenda sem ?from usa a semana de hoje (antes: Invalid Date → 500)', async () => {
       prisma.room.findFirst.mockResolvedValue({ id: 'r1', communityId: 'c1' });

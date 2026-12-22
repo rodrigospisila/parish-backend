@@ -2,7 +2,7 @@ import { BadRequestException } from '@nestjs/common';
 import { todayCivil } from '../catechesis/civil-date';
 
 /**
- * Freio dos avisos em massa da equipe (turma de catequese, pastoral): cada
+ * Freio dos avisos em massa da equipe (turma de catequese, pastoral, escala): cada
  * aviso desce a cadeia push → e-mail → SMS cobrado, então um laço em
  * POST .../notify virava spam para as famílias e custo sem teto. A contagem
  * usa a trilha de auditoria que cada envio já grava (entidade + id do grupo),
@@ -62,8 +62,17 @@ export async function assertBroadcastQuota(
   }
 }
 
-/** Entidades de auditoria dos avisos livres (contam no teto por autor). */
-export const BROADCAST_AUTHOR_ENTITIES = ['CatechesisClassMessage', 'PastoralBroadcast'];
+/**
+ * Entidades de auditoria dos avisos livres (contam no teto por autor): turma
+ * de catequese, pastoral, equipe de uma escala e Palavra Pastoral à
+ * comunidade/pastoral.
+ */
+export const BROADCAST_AUTHOR_ENTITIES = [
+  'CatechesisClassMessage',
+  'PastoralBroadcast',
+  'ScheduleBroadcast',
+  'ClergyMessageBroadcast',
+];
 
 type BroadcastTx = AuditCounter & {
   $queryRaw: (...args: any[]) => Promise<unknown>;

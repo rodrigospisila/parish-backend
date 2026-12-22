@@ -3,6 +3,7 @@ import type { NestExpressApplication } from '@nestjs/platform-express';
 import { initSentry } from './common/filters/sentry';
 initSentry();
 
+import compression from 'compression';
 import { NestFactory } from '@nestjs/core';
 import { Logger, ValidationPipe } from '@nestjs/common';
 import { SwaggerModule, DocumentBuilder } from '@nestjs/swagger';
@@ -22,8 +23,17 @@ async function bootstrap() {
   const jsonLogs = isJsonLogFormat();
   const jsonLogger = jsonLogs ? new JsonLogger() : null;
   const app = await NestFactory.create<NestExpressApplication>(AppModule, jsonLogger ? { logger: jsonLogger } : {});
-  // Importação de planilha (até 2.000 linhas por chamada) passa do padrão de 100 KB
-  app.useBodyParser('json', { limit: '2mb' });
+  // Deploy (SIGTERM): para os crons, espera as rotinas e as requisições em
+  // andamento e só então fecha o banco (PrismaService). Sem isso o processo
+  // morria no SIGKILL com tudo pela metade.
+  app.enableShutdownHooks(['SIGTERM', 'SIGINT']);
+  // Importação de planilha (até 2.000 linhas por chamada) passa do padrão de 100 KB.
+  // inflate: false — nenhum cliente (painel, app, webhooks do Asaas e do Twilio) manda
+  // corpo comprimido, e o body-parser 2.3.0 derruba o processo com um corpo gzip
+  // malformado (GHSA-27r3-jxmh-p828). Corpo comprimido recebe 415. Registrar os dois
+  // parsers aqui substitui os padrões do Nest (que descompactam).
+  app.useBodyParser('json', { limit: '2mb', inflate: false });
+  app.useBodyParser('urlencoded', { extended: true, inflate: false });
   // Atrás do proxy do Railway: o X-Forwarded-For chega como "<cliente>, <borda do
   // Railway>" e a conexão vem do proxy interno. Com 1 salto, req.ip era o IP da
   // BORDA (2 endereços para todo o Brasil — o limite por IP valia para todos
@@ -31,6 +41,9 @@ async function bootstrap() {
   app.getHttpAdapter().getInstance().set('trust proxy', Number(process.env.TRUST_PROXY_HOPS) || 2);
   // helmet (nosniff, HSTS, CSP, frame-ancestors) e sem X-Powered-By — ver config/http-security.ts
   applyHttpSecurity(app);
+  // Compressão das respostas de texto (JSON do mapa, listas): só acima de 1 KB e
+  // só nos tipos que comprimem (imagem e PDF passam direto)
+  app.use(compression());
   // Código de rastreio (X-Request-Id) em toda resposta; o filtro global de
   // erros (AllExceptionsFilter, no AppModule) o repete no corpo do erro
   app.use(requestIdMiddleware);
@@ -51,9 +64,10 @@ async function bootstrap() {
       ? corsOrigins
       : [/^http:\/\/localhost(:\d+)?$/, /^http:\/\/127\.0\.0\.1(:\d+)?$/],
     credentials: true,
-    // O painel lê o tempo de espera do 429 e o código de rastreio do erro
-    // (sem isso o navegador esconde os cabeçalhos)
-    exposedHeaders: ['Retry-After', REQUEST_ID_HEADER, 'X-Document-Kind', 'Content-Disposition'],
+    // O painel lê o tempo de espera do 429, o código de rastreio do erro e o
+    // aviso de lista cortada no teto (X-Truncated) — sem isso o navegador
+    // esconde os cabeçalhos
+    exposedHeaders: ['Retry-After', REQUEST_ID_HEADER, 'X-Document-Kind', 'Content-Disposition', 'X-Truncated'],
   });
 
   // Global validation pipe
@@ -98,5 +112,5 @@ async function bootstrap() {
   }
 }
 
-bootstrap();
+void bootstrap();
 

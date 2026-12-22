@@ -1,4 +1,4 @@
-import { TransactionType } from '@prisma/client';
+import { Prisma, TransactionType } from '@prisma/client';
 
 /**
  * Dinheiro ainda é Float no banco (FinancialTransaction.amount, TitheIntent.amount…):
@@ -30,3 +30,21 @@ export function isRevenueReversal(t: { type: TransactionType | string; category?
   if (t.reversalOfId) return true;
   return !!t.titheIntentId && t.category !== PROVIDER_FEE_CATEGORY;
 }
+
+/**
+ * Entrada que anula uma despesa (estorno de despesa manual lançada errado):
+ * abate a despesa no balancete em vez de virar receita.
+ */
+export function isExpenseReversal(t: { type: TransactionType | string; reversalOfId?: string | null }): boolean {
+  return t.type === TransactionType.INCOME && !!t.reversalOfId;
+}
+
+/** As mesmas regras de isRevenueReversal/isExpenseReversal, como filtro do banco (somas sem ler a lista). */
+export const REVENUE_REVERSAL_WHERE: Prisma.FinancialTransactionWhereInput = {
+  type: TransactionType.EXPENSE,
+  OR: [{ reversalOfId: { not: null } }, { titheIntentId: { not: null }, category: { not: PROVIDER_FEE_CATEGORY } }],
+};
+export const EXPENSE_REVERSAL_WHERE: Prisma.FinancialTransactionWhereInput = {
+  type: TransactionType.INCOME,
+  reversalOfId: { not: null },
+};

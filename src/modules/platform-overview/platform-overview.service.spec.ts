@@ -11,6 +11,7 @@ describe('PlatformOverviewService — GET /platform/overview (contrato C4)', () 
       parish: { count: jest.fn().mockResolvedValue(3) },
       parishClaim: { count: jest.fn().mockResolvedValue(2) },
       lead: { count: jest.fn().mockResolvedValue(5) },
+      communitySuggestion: { count: jest.fn().mockResolvedValue(4) },
       communityPlan: {
         groupBy: jest.fn().mockResolvedValue([
           { status: 'TRIAL', _count: { _all: 4 } },
@@ -30,6 +31,8 @@ describe('PlatformOverviewService — GET /platform/overview (contrato C4)', () 
           { status: 'ACTIVE', priceCents: 4900, billingCycle: 'MONTHLY', currentPeriodEnd: new Date('2026-10-01'), tier: null },
           // sem ciclo e sem preço combinado: mensal da faixa
           { status: 'ACTIVE', priceCents: null, billingCycle: null, currentPeriodEnd: new Date('2026-11-10'), tier: { monthlyPriceCents: 4900, yearlyPriceCents: 49000 } },
+          // marcado em atraso pela rotina: fora do MRR, conta no atraso
+          { status: 'PAST_DUE', priceCents: 4900, billingCycle: 'MONTHLY', currentPeriodEnd: new Date('2026-09-20'), tier: null },
         ]),
       },
       jobRun: {
@@ -64,7 +67,10 @@ describe('PlatformOverviewService — GET /platform/overview (contrato C4)', () 
       parishesManaged: 3,
       claimsPending: 2,
       leadsNew: 5,
-      plans: { trial: 4, active: 6, pastDue: 1, suspended: 0 },
+      suggestionsPending: 4,
+      // pagantes: os 4 ACTIVE com preço > 0 (o vencido também); cortesia: o piloto;
+      // atraso: ACTIVE vencido + PAST_DUE (WPLA-08 / WPLA-12)
+      plans: { trial: 4, active: 6, pastDue: 1, suspended: 0, activePaying: 4, activeCourtesy: 1, periodOverdue: 2 },
       mrrCents: 9900 + 14083 + 0 + 4900,
       trialsEndingIn7d: 2,
       usage7d: [{ name: 'app_open', count: 40, uniques: 12 }],
@@ -94,6 +100,7 @@ describe('PlatformOverviewService — GET /platform/overview (contrato C4)', () 
           { kind: 'PLAN_FEATURE', mode: 'log', count: 7 },
           { kind: 'TERMS', mode: 'log', count: 3 },
         ],
+        plan: { on: 0, log: 7 },
       },
     });
   });
@@ -106,11 +113,29 @@ describe('PlatformOverviewService — GET /platform/overview (contrato C4)', () 
     const trialWhere = prisma.communityPlan.count.mock.calls[0][0].where;
     expect(trialWhere.status).toBe('TRIAL');
     expect(trialWhere.trialEndsAt.lte.toISOString()).toBe('2026-10-26T15:00:00.000Z');
-    expect(prisma.communityPlan.findMany.mock.calls[0][0].where).toEqual({ status: 'ACTIVE' });
+    expect(prisma.communityPlan.findMany.mock.calls[0][0].where).toEqual({ status: { in: ['ACTIVE', 'PAST_DUE'] } });
     expect(productEvents.totalsByName).toHaveBeenCalledWith(7);
     expect(prisma.enforcementHit.groupBy.mock.calls[0][0].where.day.gte.toISOString()).toBe('2026-09-20T00:00:00.000Z');
     // Última execução de cada job pelo par (nome, início mais recente)
     expect(prisma.jobRun.findMany.mock.calls[0][0].where.OR).toHaveLength(2);
+  });
+
+  it('GET /platform/overview/pending: só os contadores do menu (sugestões PENDING)', async () => {
+    await expect(service.pending()).resolves.toEqual({ claimsPending: 2, leadsNew: 5, suggestionsPending: 4 });
+    expect(prisma.communitySuggestion.count.mock.calls[0][0].where).toEqual({ status: 'PENDING' });
+    expect(prisma.communityPlan.findMany).not.toHaveBeenCalled();
+  });
+
+  it('VSIA-04: bloqueios de plano separados por modo, sem o aceite dos termos', async () => {
+    prisma.enforcementHit.groupBy.mockResolvedValue([
+      { kind: 'PLAN_FEATURE', mode: 'on', _sum: { count: 5 } },
+      { kind: 'PLAN_MEMBER_LIMIT', mode: 'on', _sum: { count: 2 } },
+      { kind: 'PLAN_FEATURE', mode: 'log', _sum: { count: 1 } },
+      { kind: 'TERMS', mode: 'log', _sum: { count: 9 } },
+    ]);
+    const res = await service.overview();
+    expect(res.enforcement30d.total).toBe(17);
+    expect(res.enforcement30d.plan).toEqual({ on: 7, log: 1 });
   });
 
   it('sem execuções de job: lista vazia sem segunda consulta', async () => {

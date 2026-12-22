@@ -10,6 +10,7 @@ import {
   ServiceUnavailableException,
 } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
+import { Cron } from '@nestjs/schedule';
 import {
   ClaimVerificationMethod,
   LeadStatus,
@@ -20,9 +21,10 @@ import {
 } from '@prisma/client';
 import { PrismaService } from '../../database/prisma.service';
 import { AuditService } from '../../common/audit.service';
+import { runExclusiveJob } from '../../common/scheduled-job-lock';
 import { UsersService } from '../users/users.service';
 import { InvitesService } from '../invites/invites.service';
-import { inviteStatus } from '../invites/invite-token';
+import { inviteStatus, publicWebBase, TECHNICAL_EMAIL_DOMAIN } from '../invites/invite-token';
 import { MessagingService } from '../messaging/messaging.service';
 import { EmailService } from '../messaging/email.service';
 import { isProductionEnv, maskEmail, maskPhone, normalizeBrazilianPhone } from '../messaging/log-mask';
@@ -30,7 +32,7 @@ import { NotificationsService } from '../notifications/notifications.service';
 import { PlanAccessService } from '../plans/plan-access.service';
 import { DEFAULT_TRIAL_DAYS } from '../plans/plan-transitions';
 import { emailInsensitive, normalizeEmail } from '../auth/email-lookup';
-import { CreateClaimDto, ReviewClaimDto } from './dto/claims.dto';
+import { CLAIMS_PAGE_MAX, CreateClaimDto, ReviewClaimDto } from './dto/claims.dto';
 import {
   CLAIM_CODE_MAX_ATTEMPTS,
   CLAIM_CODE_MAX_SENDS,
@@ -49,21 +51,27 @@ export type ClaimChannel = 'PHONE' | 'EMAIL';
 export const CLAIM_MAX_PER_EMAIL_24H = 5;
 
 /**
- * Avisos de pedido novo (S14): a administração atual de uma paróquia gerida e
- * a plataforma recebem no máximo UM aviso por paróquia nesta janela — os
+ * Avisos de pedido novo (S14): a administração atual de uma paróquia gerida
+ * recebe no máximo UM aviso por paróquia nesta janela (antifraude) — os
  * pedidos seguintes da mesma paróquia ficam só na fila. Durável: a decisão
  * conta os pedidos já gravados (sob trava por paróquia), não a memória do processo.
  */
 export const CLAIM_ALERT_WINDOW_HOURS = 24;
 /**
- * A plataforma recebe no máximo um aviso agregado ("N pedidos aguardando")
- * nesta janela, qualquer que seja a paróquia.
+ * A plataforma é avisada de TODO pedido novo, agregado ("N pedidos
+ * aguardando"): no máximo um aviso nesta janela, qualquer que seja a
+ * paróquia. O pedido que chega dentro da janela é avisado pela rotina
+ * `claims-platform-alert` (BENT-01) — nunca fica sem aviso.
  */
 export const CLAIM_PLATFORM_ALERT_MINUTES = 15;
 /** `data.kind` do aviso agregado à plataforma (é por ele que a janela acima é conferida). */
 export const CLAIM_PLATFORM_ALERT_KIND = 'PARISH_CLAIM_QUEUE';
 
 const OPEN_STATUSES: ParishClaimStatus[] = [ParishClaimStatus.PENDING, ParishClaimStatus.VERIFIED];
+/** Pedidos cujos dados pessoais podem ser apagados (DELETE /platform/claims/:id). */
+const ANONYMIZABLE_STATUSES: ParishClaimStatus[] = [ParishClaimStatus.REJECTED, ParishClaimStatus.CANCELED];
+/** O que fica no lugar do nome de quem pediu depois de apagar os dados (LGPD). */
+export const CLAIM_REMOVED_NAME = 'Dados removidos';
 const DAY_MS = 24 * 3600 * 1000;
 
 /** Campos da reivindicação para o painel da plataforma — nunca o hash do código. */
@@ -279,12 +287,10 @@ export class ClaimsService {
       },
     });
 
-    // Teto por paróquia (S14): só o 1º pedido da paróquia em 24 h avisa; os
-    // demais ficam na fila (o aviso da plataforma informa quantos aguardam)
-    if (firstInWindow) {
-      void this.alertPlatform(parish, claim.id, managed).catch(() => undefined);
-      if (managed) void this.alertCurrentAdmins(parish).catch(() => undefined);
-    }
+    // Plataforma: todo pedido (agregado a cada 15 min; o reenvio depois de uma
+    // recusa também). Gestão atual: só o 1º pedido da paróquia em 24 h (S14)
+    void this.alertPlatform(parish, claim.id, managed).catch(() => undefined);
+    if (firstInWindow && managed) void this.alertCurrentAdmins(parish).catch(() => undefined);
 
     return {
       claimId: claim.id,
@@ -465,28 +471,57 @@ export class ClaimsService {
   // Plataforma (SYSTEM_ADMIN)
   // ------------------------------------------------------------------
 
-  /** GET /platform/claims?status= — fila de reivindicações. */
-  async list(status?: ParishClaimStatus) {
-    const rows = await this.prisma.parishClaim.findMany({
-      where: status ? { status } : {},
-      orderBy: { createdAt: 'desc' },
-      take: 300,
-      select: {
-        ...CLAIM_SELECT,
-        parish: {
-          select: {
-            id: true,
-            name: true,
-            city: true,
-            state: true,
-            phone: true,
-            email: true,
-            managedAt: true,
-            diocese: { select: { id: true, name: true } },
+  /**
+   * GET /platform/claims?status=&search=&limit=&offset= — fila de
+   * reivindicações em páginas, com o total (WPLA-13). Em análise
+   * (PENDING/VERIFIED): do mais antigo para o mais novo — quem espera há mais
+   * tempo nunca fica de fora da página; demais situações: mais novos primeiro.
+   */
+  async list(query: { status?: ParishClaimStatus; search?: string; limit?: number; offset?: number } = {}) {
+    const and: Prisma.ParishClaimWhereInput[] = [];
+    if (query.status) and.push({ status: query.status });
+    const search = String(query.search ?? '').replace(/\s+/g, ' ').trim().slice(0, 80);
+    if (search) {
+      const digits = search.replace(/\D/g, '');
+      and.push({
+        OR: [
+          { name: { contains: search, mode: 'insensitive' } },
+          { email: { contains: search, mode: 'insensitive' } },
+          { parish: { name: { contains: search, mode: 'insensitive' } } },
+          { parish: { city: { contains: search, mode: 'insensitive' } } },
+          ...(digits.length >= 4 ? [{ phone: { contains: digits } }] : []),
+        ],
+      });
+    }
+    const where: Prisma.ParishClaimWhereInput = and.length ? { AND: and } : {};
+    const limit = Math.min(Math.max(Math.trunc(Number(query.limit) || CLAIMS_PAGE_MAX), 1), CLAIMS_PAGE_MAX);
+    const offset = Math.max(Math.trunc(Number(query.offset) || 0), 0);
+    const oldestFirst = !!query.status && OPEN_STATUSES.includes(query.status);
+
+    const [rows, total] = await Promise.all([
+      this.prisma.parishClaim.findMany({
+        where,
+        orderBy: { createdAt: oldestFirst ? 'asc' : 'desc' },
+        take: limit,
+        skip: offset,
+        select: {
+          ...CLAIM_SELECT,
+          parish: {
+            select: {
+              id: true,
+              name: true,
+              city: true,
+              state: true,
+              phone: true,
+              email: true,
+              managedAt: true,
+              diocese: { select: { id: true, name: true } },
+            },
           },
         },
-      },
-    });
+      }),
+      this.prisma.parishClaim.count({ where }),
+    ]);
 
     const parishIds = [...new Set(rows.map((row) => row.parishId))];
     const userIds = [
@@ -541,7 +576,7 @@ export class ClaimsService {
       `${parishId}|${String(email ?? '').toLowerCase()}`;
     const inviteByClaim = new Map(invites.map((row) => [inviteKey(row.parishId, row.email), row]));
 
-    return rows.map((row) => {
+    const items = rows.map((row) => {
       // Só pedidos aprovados sem conta geram convite
       const invite =
         row.status === ParishClaimStatus.APPROVED && !row.userId
@@ -575,6 +610,7 @@ export class ClaimsService {
           : null,
       };
     });
+    return { items, total, limit, offset };
   }
 
   /**
@@ -626,8 +662,12 @@ export class ClaimsService {
       select: { name: true },
     });
     const title = 'Pedido de gestão não aprovado';
-    const body = `O seu pedido para administrar a ${parish?.name ?? 'paróquia'} no Parish não foi aprovado. Se quiser, responda a este contato ou envie um novo pedido com um documento que comprove a sua função.`;
-    void this.email.trySend(claim.email, title, body).catch(() => false);
+    // A nota da recusa vai para quem pediu (o painel avisa que ela é enviada)
+    const body =
+      `O seu pedido para administrar a ${parish?.name ?? 'paróquia'} no Parish não foi aprovado.` +
+      (note ? `\n\nMotivo: ${note}` : '') +
+      `\n\nSe quiser, ${this.supportHint()} ou envie um novo pedido com um documento que comprove a sua função.`;
+    const emailSent = await this.email.trySend(claim.email, title, body).catch(() => false);
     if (claim.userId) {
       void this.notifications
         // O e-mail já saiu acima: sem e-mail/SMS de reserva (S2)
@@ -646,7 +686,14 @@ export class ClaimsService {
       where: { id: claim.id },
       select: CLAIM_SELECT,
     });
-    return { claim: updated, action: 'REJECT' as const };
+    return {
+      claim: updated,
+      action: 'REJECT' as const,
+      // false = nada chegou a quem pediu: o painel oferece o aviso manual com `noticeText`
+      notified: emailSent || !!claim.userId,
+      emailSent,
+      noticeText: body,
+    };
   }
 
   /**
@@ -705,12 +752,20 @@ export class ClaimsService {
       where: { id: claim.id },
       select: CLAIM_SELECT,
     });
+    // Quem continua com a gestão, para o painel mostrar num alerta fixo (WPLA-01)
+    const grantedAccount = claim.grantedUserId
+      ? await this.prisma.user.findUnique({
+          where: { id: claim.grantedUserId },
+          select: { id: true, name: true, email: true, phone: true, role: true, parishId: true, isActive: true },
+        })
+      : null;
     return {
       claim: updated,
       action: 'REJECT' as const,
       approvalUndone: true,
       revokedInvites,
       grantedUserId: claim.grantedUserId,
+      grantedAccount,
       ...(claim.grantedUserId
         ? {
             warning:
@@ -829,17 +884,22 @@ export class ClaimsService {
 
     // Aviso a quem pediu (best-effort)
     let inviteEmailSent = false;
+    let emailSent = false;
+    let noticeText: string | null = null;
     if (result.invite) {
       inviteEmailSent = await this.invites
         .sendInviteEmail(claim.email, result.invite.whatsappText, result.invite.expiresAt)
         .catch(() => false);
+      emailSent = inviteEmailSent;
     } else {
       const title = 'Pedido de gestão aprovado';
+      const loginUrl = `${publicWebBase(this.config.get<string>('PUBLIC_WEB_URL'))}/login`;
       const body =
-        `Você agora administra a ${parish.name} no Parish. Entre com a sua conta para começar. ` +
+        `Você agora administra a ${parish.name} no Parish. Entre no painel com a sua conta do Parish: ${loginUrl}\n\n` +
         'O plano grátis já está valendo: cadastro de membros, horários de missa e de confissão e o endereço das comunidades no mapa. ' +
         `Para experimentar os demais recursos, use o botão "Testar por ${DEFAULT_TRIAL_DAYS} dias" em Plano e assinatura (uma vez por paróquia).`;
-      void this.email.trySend(claim.email, title, body).catch(() => false);
+      noticeText = body;
+      emailSent = await this.email.trySend(claim.email, title, body).catch(() => false);
       if (result.grantedUserId) {
         void this.notifications
           // O e-mail já saiu acima: sem e-mail/SMS de reserva (S2)
@@ -864,6 +924,9 @@ export class ClaimsService {
       action: 'APPROVE' as const,
       managed: managedBefore,
       grantedUserId: result.grantedUserId,
+      // false = o aviso não saiu por e-mail: o painel oferece WhatsApp/e-mail manual
+      emailSent,
+      ...(noticeText ? { noticeText } : {}),
       ...(result.invite
         ? {
             invite: result.invite.invite,
@@ -876,6 +939,114 @@ export class ClaimsService {
       // Compatibilidade com o painel: a aprovação não inicia mais teste (sempre vazio)
       trialCommunityIds: [] as string[],
     };
+  }
+
+  /**
+   * DELETE /platform/claims/:id — apaga os dados pessoais de um pedido
+   * RECUSADO ou CANCELADO (LGPD art. 18, VI; pedido fraudulento com dados de
+   * terceiros). Anonimiza, não exclui: status, paróquia, cargo e datas ficam
+   * para os números do funil. O Lead CLAIM do mesmo contato vai junto, salvo
+   * se ainda houver pedido em aberto ou aprovado com ele (é o do cliente).
+   * Pedido aprovado ou em análise → 409 (o e-mail liga o pedido ao convite).
+   */
+  async anonymize(id: string, actor: { id: string; email?: string; role?: string }) {
+    const claim = await this.prisma.parishClaim.findUnique({
+      where: { id },
+      select: { id: true, parishId: true, email: true, status: true, name: true },
+    });
+    if (!claim) throw new NotFoundException('Pedido não encontrado');
+    if (!ANONYMIZABLE_STATUSES.includes(claim.status)) {
+      throw new ConflictException(
+        'Só é possível apagar os dados de um pedido recusado ou cancelado. Recuse o pedido antes de apagar.',
+      );
+    }
+    if (claim.name === CLAIM_REMOVED_NAME) return { anonymized: true, leads: 0 };
+
+    const leads = await this.prisma.$transaction(async (tx) => {
+      const { count } = await tx.parishClaim.updateMany({
+        where: { id: claim.id, status: { in: ANONYMIZABLE_STATUSES } },
+        data: {
+          name: CLAIM_REMOVED_NAME,
+          // E-mail é obrigatório no modelo: endereço não roteável, único por pedido
+          email: `removido-${claim.id}@${TECHNICAL_EMAIL_DOMAIN}`,
+          phone: null,
+          message: null,
+          evidenceUrl: null,
+          reviewNote: null,
+        },
+      });
+      if (count === 0) throw new ConflictException('O pedido mudou agora há pouco — atualize a fila.');
+      const stillUsed = await tx.parishClaim.count({
+        where: {
+          parishId: claim.parishId,
+          email: emailInsensitive(claim.email),
+          status: { notIn: ANONYMIZABLE_STATUSES },
+        },
+      });
+      if (stillUsed > 0) return 0;
+      const removed = await tx.lead.updateMany({
+        where: { source: 'CLAIM', parishId: claim.parishId, email: emailInsensitive(claim.email) },
+        data: { name: CLAIM_REMOVED_NAME, email: null, phone: null, role: null, message: null, notes: null },
+      });
+      return removed.count;
+    });
+
+    // A trilha da criação do pedido (entityId = pedido) guarda e-mail/celular:
+    // a mesma redação da exclusão de conta (o id vai no campo de alvo genérico)
+    await this.audit.pseudonymizeSubject({ memberId: claim.id });
+    await this.audit.log({
+      actor: { id: actor.id, email: actor.email, role: actor.role },
+      action: 'ANONYMIZE',
+      entity: 'ParishClaim',
+      entityId: claim.id,
+      metadata: { parishId: claim.parishId, status: claim.status, leadsAnonymized: leads },
+    });
+    return { anonymized: true, leads };
+  }
+
+  /**
+   * Rotina a cada 15 min (BENT-01): pedido que chegou dentro da janela de um
+   * aviso já dado (e por isso não avisou na hora) gera o aviso agregado
+   * assim que a janela passa. Uma réplica por vez.
+   */
+  @Cron('*/15 * * * *', { name: 'claims-platform-alert' })
+  async remindPlatformCron() {
+    try {
+      await runExclusiveJob(this.prisma, 'claims-platform-alert', () => this.remindPlatform(), {
+        logger: this.logger,
+        record: 'activity',
+      });
+    } catch (error) {
+      this.logger.warn(`Aviso de reivindicações aguardando: ${String(error)}`);
+    }
+  }
+
+  /** Quantos pedidos novos (depois do último aviso à plataforma) foram avisados agora. */
+  async remindPlatform(now: Date = new Date()): Promise<number> {
+    const admins = await this.platformAdmins();
+    if (!admins.length) return 0;
+    const lastAlert = await this.prisma.notification.findFirst({
+      where: {
+        userId: { in: admins.map((admin) => admin.id) },
+        data: { path: ['kind'], equals: CLAIM_PLATFORM_ALERT_KIND },
+      },
+      orderBy: { createdAt: 'desc' },
+      select: { createdAt: true },
+    });
+    if (lastAlert && now.getTime() - lastAlert.createdAt.getTime() < CLAIM_PLATFORM_ALERT_MINUTES * 60_000) return 0;
+    const unseen = await this.prisma.parishClaim.count({
+      where: {
+        status: { in: OPEN_STATUSES },
+        ...(lastAlert ? { createdAt: { gt: lastAlert.createdAt } } : {}),
+      },
+    });
+    if (!unseen) return 0;
+    const pending = await this.prisma.parishClaim.count({ where: { status: { in: OPEN_STATUSES } } });
+    const title = 'Reivindicações de paróquia aguardando';
+    const news = unseen === 1 ? 'Chegou 1 pedido novo' : `Chegaram ${unseen} pedidos novos`;
+    const body = `${news} para administrar uma paróquia no Parish. Há ${pending} ${pending === 1 ? 'pedido aguardando' : 'pedidos aguardando'} análise. Veja a fila de reivindicações no painel da plataforma.`;
+    await this.sendPlatformAlert(admins, title, body, {});
+    return unseen;
   }
 
   // ------------------------------------------------------------------
@@ -968,17 +1139,10 @@ export class ClaimsService {
   /**
    * SYSTEM_ADMIN: aviso no app + e-mail (best-effort), sem o código. Agregado
    * (S14): no máximo um a cada 15 min para a plataforma inteira, com quantos
-   * pedidos aguardam na fila; sem push urgente nem SMS (aviso comum, `bulk`).
+   * pedidos aguardam na fila; sem push urgente.
    */
   private async alertPlatform(parish: OfficialParish, claimId: string, managed: boolean) {
-    const admins = await this.prisma.user.findMany({
-      where: {
-        role: UserRole.SYSTEM_ADMIN,
-        isActive: true,
-        anonymizedAt: null,
-      },
-      select: { id: true, email: true },
-    });
+    const admins = await this.platformAdmins();
     if (!admins.length) return;
     const recentAlert = await this.prisma.notification.findFirst({
       where: {
@@ -988,21 +1152,55 @@ export class ClaimsService {
       },
       select: { id: true },
     });
+    // Já houve aviso na janela: este pedido entra no próximo aviso da rotina
     if (recentAlert) return;
     const pending = await this.prisma.parishClaim.count({ where: { status: { in: OPEN_STATUSES } } });
     const title = managed ? 'Reivindicação de paróquia já gerida' : 'Nova reivindicação de paróquia';
     const queue = pending > 1 ? ` Há ${pending} pedidos aguardando análise.` : '';
     const body = `Pedido para administrar a ${parish.name} (${parish.city}/${parish.state}).${managed ? ' A paróquia já tem gestão: revise com cuidado.' : ''}${queue} Veja a fila de reivindicações no painel da plataforma.`;
+    await this.sendPlatformAlert(admins, title, body, { claimId });
+  }
+
+  private platformAdmins() {
+    return this.prisma.user.findMany({
+      where: {
+        role: UserRole.SYSTEM_ADMIN,
+        isActive: true,
+        anonymizedAt: null,
+      },
+      select: { id: true, email: true },
+    });
+  }
+
+  private async sendPlatformAlert(
+    admins: Array<{ id: string; email: string }>,
+    title: string,
+    body: string,
+    data: Record<string, string>,
+  ) {
     await this.notifications.notifyUsers(
       admins.map((admin) => admin.id),
       NotificationType.TEAM_BROADCAST,
       title,
       body,
-      { kind: CLAIM_PLATFORM_ALERT_KIND, claimId },
-      // O e-mail sai logo abaixo: sem e-mail/SMS de reserva (S2)
-      { bulk: true, skipFallback: true },
+      { kind: CLAIM_PLATFORM_ALERT_KIND, ...data },
+      // Poucos destinatários: não é difusão (`bulk` cortaria o SMS). Com SMTP o
+      // e-mail sai logo abaixo, sem reserva (S2); sem SMTP o e-mail abaixo não
+      // sai, e a cadeia de reserva fica livre para chegar ao SMS (JORN-10).
+      // Essencial: aviso operacional da plataforma. Com o opt-out cortando a
+      // Notification, a rotina perdia a marca do último aviso e reenviava o
+      // e-mail a cada 15 min (RB-PLANO-ENTRADA-03)
+      { bulk: false, skipFallback: this.email.configured, essential: true },
     );
     await Promise.all(admins.map((admin) => this.email.trySend(admin.email, title, body).catch(() => false)));
+  }
+
+  /** "fale com o suporte do Parish", com o e-mail de SUPPORT_EMAIL quando ele está definido. */
+  private supportHint(): string {
+    const inbox = String(this.config.get<string>('SUPPORT_EMAIL') ?? '').trim();
+    return /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(inbox)
+      ? `fale com o suporte do Parish (${inbox})`
+      : 'fale com o suporte do Parish';
   }
 
   /**

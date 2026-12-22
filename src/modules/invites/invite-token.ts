@@ -110,7 +110,8 @@ export const inviteWhatsappText = (params: {
  * E-mail técnico de quem aceitou o convite só com celular (User.email é
  * obrigatório e único no modelo). Padrão reconhecível e domínio NÃO roteável
  * (.invalid, RFC 2606): `tel-<dígitos E.164 sem +>@sem-email.parish.invalid`.
- * O app/painel escondem esse e-mail; a pessoa troca por um real no perfil.
+ * O app/painel escondem esse e-mail (displayEmail); a pessoa cadastra um real
+ * em Minha conta (PATCH /users/me). O envio de e-mail não deve ir para ele.
  */
 export const TECHNICAL_EMAIL_DOMAIN = 'sem-email.parish.invalid';
 

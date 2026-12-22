@@ -358,10 +358,49 @@ describe('MembersService — segurança (onda 2)', () => {
         expect(dto.phone).toBe('+5542999998888');
       });
 
-      it('caminho legítimo: mover a ficha dentro do escopo', async () => {
+      it('caminho legítimo: mover a ficha dentro do escopo (vínculo e ficha na mesma transação)', async () => {
         await service.update('m1', { communityId: 'c2' } as any, parishAdminP1);
         expect(hierarchy.canManageCommunity).toHaveBeenCalledWith('u-adm', 'c2');
-        expect(prisma.member.update.mock.calls[0][0].data.communityId).toBe('c2');
+        expect(tx.member.update.mock.calls[0][0].data.communityId).toBe('c2');
+        expect(tx.memberCommunity.upsert).toHaveBeenCalled();
+        expect(tx.user.update).not.toHaveBeenCalled(); // sem conta ligada
+      });
+
+      it('BCAD-05: mover a ficha de um FIEL com conta espelha a comunidade na conta do app', async () => {
+        existing.userId = 'u-fiel' as any;
+        prisma.user.findUnique.mockResolvedValue({ id: 'u-fiel', role: UserRole.FAITHFUL });
+        try {
+          await service.update('m1', { communityId: 'c2' } as any, parishAdminP1);
+        } finally {
+          existing.userId = null;
+        }
+        expect(tx.user.update).toHaveBeenCalledWith({
+          where: { id: 'u-fiel' },
+          data: { communityId: 'c2', parishId: 'p1', dioceseId: 'd1' },
+        });
+        expect(audit.log).toHaveBeenLastCalledWith(
+          expect.objectContaining({
+            metadata: expect.objectContaining({ previousCommunityId: 'c1', newCommunityId: 'c2', userScopeMirrored: true }),
+          }),
+        );
+      });
+
+      it('BCAD-05: a ficha não move coordenador de pastoral nem quem tem papel igual ou maior', async () => {
+        existing.userId = 'u-outro' as any;
+        try {
+          prisma.user.findUnique.mockResolvedValue({ id: 'u-outro', role: UserRole.PASTORAL_COORDINATOR });
+          await expect(service.update('m1', { communityId: 'c2' } as any, parishAdminP1)).rejects.toBeInstanceOf(
+            BadRequestException,
+          );
+          prisma.user.findUnique.mockResolvedValue({ id: 'u-outro', role: UserRole.PARISH_ADMIN });
+          await expect(service.update('m1', { communityId: 'c2' } as any, parishAdminP1)).rejects.toBeInstanceOf(
+            ForbiddenException,
+          );
+        } finally {
+          existing.userId = null;
+        }
+        expect(prisma.$transaction).not.toHaveBeenCalled();
+        expect(prisma.member.update).not.toHaveBeenCalled();
       });
     });
   });
@@ -400,6 +439,47 @@ describe('MembersService — segurança (onda 2)', () => {
       );
       expect(prisma.notification.findMany).toHaveBeenCalledWith(expect.objectContaining({ where: { userId: 'u-fiel' } }));
     });
+
+    it('LGPD-03: o responsável exporta os dados do dependente (catequese/dízimo dele, sem notificações nem pedidos)', async () => {
+      hierarchy.canManageMember.mockResolvedValue(false);
+      prisma.member.findFirst
+        .mockResolvedValueOnce({ id: 'm-filho', userId: null, createdAt: 1, updatedAt: 2 })
+        .mockResolvedValueOnce({ id: 'm-filho' });
+      const pai = { id: 'u-pai', role: UserRole.FAITHFUL } as any;
+
+      const exported: any = await service.exportMemberData('m-filho', pai);
+      const where = prisma.member.findFirst.mock.calls[1][0].where;
+      expect(where).toEqual({
+        id: 'm-filho',
+        responsible: { userId: 'u-pai', deletedAt: null },
+        birthDate: { gt: expect.any(Date) },
+      });
+      // RB-CADASTROS-03: só dependente menor de 18 anos (ano 1900 = idade desconhecida fica de fora)
+      const cutoff: Date = where.birthDate.gt;
+      const expected = new Date();
+      expected.setUTCFullYear(expected.getUTCFullYear() - 18);
+      expect(Math.abs(cutoff.getTime() - expected.getTime())).toBeLessThan(60_000);
+      expect(exported.member).toEqual(expect.objectContaining({ catechesisEnrollments: [], notifications: [] }));
+      expect(prisma.notification.findMany).not.toHaveBeenCalled();
+      expect(prisma.prayerRequest.findMany).not.toHaveBeenCalled();
+    });
+
+    it('RB-CADASTROS-03: responsável de dependente que já é adulto recebe 403 (a consulta não acha menor)', async () => {
+      hierarchy.canManageMember.mockResolvedValue(false);
+      prisma.member.findFirst.mockResolvedValueOnce({ id: 'm-filho', userId: null }).mockResolvedValueOnce(null);
+      await expect(
+        service.exportMemberData('m-filho', { id: 'u-pai', role: UserRole.FAITHFUL } as any),
+      ).rejects.toBeInstanceOf(ForbiddenException);
+      expect(prisma.member.findFirst.mock.calls[1][0].where.birthDate).toEqual({ gt: expect.any(Date) });
+    });
+
+    it('LGPD-03: quem não é titular, responsável nem gestor continua com 403', async () => {
+      hierarchy.canManageMember.mockResolvedValue(false);
+      prisma.member.findFirst.mockResolvedValueOnce({ id: 'm-filho', userId: null }).mockResolvedValueOnce(null);
+      await expect(
+        service.exportMemberData('m-filho', { id: 'u-estranho', role: UserRole.FAITHFUL } as any),
+      ).rejects.toBeInstanceOf(ForbiddenException);
+    });
   });
 
   // ================= CPF/e-mail só no escopo =================
@@ -411,8 +491,21 @@ describe('MembersService — segurança (onda 2)', () => {
       ).rejects.toThrow('CPF já cadastrado');
       expect(prisma.member.findFirst).toHaveBeenCalledWith({
         where: { AND: [{ community: { parishId: 'p1' } }, { cpf: '12345678900' }] },
-        select: { id: true },
+        select: { id: true, deletedAt: true },
       });
+    });
+
+    it('BCAD-04: CPF de cadastro EXCLUÍDO no escopo aponta para a restauração', async () => {
+      prisma.member.findFirst.mockResolvedValue({ id: 'dup', deletedAt: new Date() });
+      await expect(
+        service.create({ fullName: 'Z', communityId: 'c1', cpf: '123.456.789-00' } as any, parishAdminP1),
+      ).rejects.toThrow('cadastro excluído');
+    });
+
+    it('BCAD-04: e-mail de cadastro excluído não barra (a busca filtra deletedAt)', async () => {
+      prisma.member.findFirst.mockResolvedValue(null);
+      await service.create({ fullName: 'Z', communityId: 'c1', email: 'x@y.com' } as any, parishAdminP1);
+      expect(prisma.member.findFirst.mock.calls[0][0].where.AND).toContainEqual({ email: 'x@y.com', deletedAt: null });
     });
 
     it('CPF de fora do escopo: resposta genérica (não confirma o cadastro em outra paróquia)', async () => {

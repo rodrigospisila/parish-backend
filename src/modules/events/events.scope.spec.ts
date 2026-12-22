@@ -17,7 +17,11 @@ describe('EventsService — escopo de participantes e contatos (A5, A8, A10)', (
   let service: EventsService;
   let prisma: any;
   let hierarchy: any;
-  let massSchedules: { expandOccurrences: jest.Mock; maxOccurrenceWindowDays: jest.Mock };
+  let massSchedules: {
+    expandOccurrences: jest.Mock;
+    maxOccurrenceWindowDays: jest.Mock;
+    exceedsBroadScheduleLimit: jest.Mock;
+  };
 
   const realHierarchy = new HierarchyService({} as any);
   const faithful = { id: 'u-fiel', role: UserRole.FAITHFUL, communityId: 'c1' } as any;
@@ -49,6 +53,7 @@ describe('EventsService — escopo de participantes e contatos (A5, A8, A10)', (
     massSchedules = {
       expandOccurrences: jest.fn().mockResolvedValue([]),
       maxOccurrenceWindowDays: jest.fn().mockReturnValue(460),
+      exceedsBroadScheduleLimit: jest.fn().mockResolvedValue(false),
     };
 
     const module: TestingModule = await Test.createTestingModule({

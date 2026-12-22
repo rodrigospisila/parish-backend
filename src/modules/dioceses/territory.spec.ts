@@ -68,7 +68,7 @@ describe('Território — cascata leve (/territory) e paliativo do /dioceses', (
     });
 
     it('GET /dioceses: a lista de paróquias de cada diocese só vai para a plataforma', async () => {
-      const service = new DiocesesService(prisma);
+      const service = new DiocesesService(prisma, { log: jest.fn() } as any);
       await service.findAll({ id: 'f', role: UserRole.FAITHFUL });
       expect(prisma.diocese.findMany.mock.calls[0][0].include).not.toHaveProperty('parishes');
       await service.findAll({ id: 's', role: UserRole.SYSTEM_ADMIN });
@@ -76,7 +76,7 @@ describe('Território — cascata leve (/territory) e paliativo do /dioceses', (
     });
 
     it('GET /dioceses/:id: paróquias só com o necessário para escolher (nada do dízimo/provedor)', async () => {
-      await new DiocesesService(prisma).findOne('d1');
+      await new DiocesesService(prisma, { log: jest.fn() } as any).findOne('d1');
       const parishes = prisma.diocese.findUnique.mock.calls[0][0].include.parishes;
       expect(Object.keys(parishes.select).sort()).toEqual(['city', 'communities', 'dioceseId', 'id', 'name', 'state', 'status']);
       expect(parishes.select.communities).toMatchObject({ where: { deletedAt: null }, select: { id: true, name: true } });

@@ -113,12 +113,18 @@ export class PlatformController {
     @Query('dioceseId') dioceseId?: string,
     @Query('limit') limit?: string,
     @Query('offset') offset?: string,
+    @Query('parishId') parishId?: string,
+    @Query('endingInDays') endingInDays?: string,
+    @Query('overdue') overdue?: string,
   ) {
     return this.plans.list({
       status,
       search,
       state,
       dioceseId,
+      parishId,
+      endingInDays: Number(endingInDays) || undefined,
+      overdue: overdue === '1' || overdue === 'true',
       limit: Number(limit) || undefined,
       offset: Number(offset) || undefined,
     });

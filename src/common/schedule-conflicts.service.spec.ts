@@ -65,6 +65,15 @@ describe('ScheduleConflictsService (A17)', () => {
     expect(conflicts.map((c) => c.type)).toEqual(['SAME_DAY']);
   });
 
+  it('BAGE-08: escala de evento excluído ou cancelado não entra na busca de conflitos', async () => {
+    prisma.scheduleAssignment.findMany.mockResolvedValue([]);
+    await service.findConflicts(['m1'], 's-fixa');
+    expect(prisma.scheduleAssignment.findMany.mock.calls[0][0].where.schedule.OR).toEqual([
+      { eventId: null },
+      { event: { deletedAt: null, status: { not: 'CANCELLED' } } },
+    ]);
+  });
+
   it('evento na véspera às 20h (sexta) não é conflito do sábado', async () => {
     prisma.scheduleAssignment.findMany.mockResolvedValue([
       assignmentOn({

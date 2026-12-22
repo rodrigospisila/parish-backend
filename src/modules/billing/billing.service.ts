@@ -13,7 +13,7 @@ import { PrismaService } from '../../database/prisma.service';
 import { HierarchyService } from '../../common/hierarchy.service';
 import { AuditService } from '../../common/audit.service';
 import { PlanAccessService, activeMembersWhere } from '../plans/plan-access.service';
-import { graceEndsAt, hasPaidAccess } from '../plans/plan-rules';
+import { graceEndsAt, hasPaidAccess, paidAccessEndsAt } from '../plans/plan-rules';
 import { DEFAULT_TRIAL_DAYS, planTransition, tierPrice } from '../plans/plan-transitions';
 import { AsaasProvider, safeAsaasUrl } from '../payments/asaas.provider';
 import { PaymentProviderError, ProviderCharge } from '../payments/payment-provider.interface';
@@ -290,7 +290,7 @@ export class BillingService {
       }),
     ]);
 
-    const [activeCounts, payments] = await Promise.all([
+    const [activeCounts, payments, outsideRows] = await Promise.all([
       Promise.all(communities.map((c) => this.prisma.member.count({ where: activeMembersWhere(c.id) }))),
       account
         ? this.prisma.platformPayment.findMany({
@@ -298,6 +298,17 @@ export class BillingService {
             select: PAYMENT_SELECT,
             orderBy: [{ dueDate: 'desc' }, { createdAt: 'desc' }],
             take: 24,
+          })
+        : Promise.resolve([]),
+      // Arquivada/inativa que continua na assinatura: some da lista acima, mas
+      // segue no valor cobrado — a tela precisa mostrar para a paróquia tirar
+      account
+        ? this.prisma.communityPlan.findMany({
+            where: {
+              billingAccountId: account.id,
+              community: { parishId, OR: [{ deletedAt: { not: null } }, { status: { not: EntityStatus.ACTIVE } }] },
+            },
+            select: { communityId: true, priceCents: true, community: { select: { name: true } } },
           })
         : Promise.resolve([]),
     ]);
@@ -335,6 +346,7 @@ export class BillingService {
       communities: communities.map((community, index) => {
         const plan = community.communityPlan;
         const cycle = plan?.billingCycle ?? null;
+        const accessFields = plan && { ...plan, billingStatus: account && plan.billingAccountId === account.id ? account.status : null };
         return {
           id: community.id,
           name: community.name,
@@ -351,14 +363,33 @@ export class BillingService {
             billingCycle: cycle,
             graceEndsAt: plan ? graceEndsAt(plan) : null,
             // Paróquia do piloto: acesso total em TODAS as comunidades (inclusive nova, sem plano)
-            paidAccess: pilotParish || hasPaidAccess(plan, now),
-            /** Piloto: acesso total sem prazo — não entra na cobrança */
-            pilot: isPilotPlan(plan),
+            paidAccess: pilotParish || hasPaidAccess(accessFields, now),
+            /**
+             * Fim do acesso pago (carência incluída); null = sem prazo ou sem
+             * acesso. Depois dessa data a comunidade volta ao plano grátis
+             */
+            accessEndsAt: pilotParish ? null : paidAccessEndsAt(accessFields, now),
+            /**
+             * Piloto: acesso total sem prazo — não entra na cobrança. Vale o
+             * mesmo critério de `paidAccess` (comunidade nova de paróquia do
+             * piloto, sem plano, também é piloto)
+             */
+            pilot: pilotParish || isPilotPlan(plan),
           },
         };
       }),
       tiers,
       payments,
+      /**
+       * Comunidades arquivadas ou inativas que ainda estão na assinatura (o
+       * valor cobrado as inclui). Para tirá-las, refaça a contratação só com as
+       * comunidades ativas — ou cancele, se era a única.
+       */
+      outsideCommunitiesInBilling: outsideRows.map((row) => ({
+        id: row.communityId,
+        name: row.community.name,
+        priceCents: row.priceCents,
+      })),
     };
   }
 
@@ -598,6 +629,14 @@ export class BillingService {
   async checkout(user: BillingUser, dto: CheckoutDto, now: Date = new Date()) {
     const parishId = this.resolveParishId(user, dto.parishId);
     await this.assertCanManage(user, parishId);
+    // Piloto tem acesso total em todas as comunidades, inclusive nas criadas
+    // depois (sem plano): contratar seria cobrar por algo que ela já tem
+    if (await this.access.isPilotParish(parishId)) {
+      throw new BadRequestException({
+        code: 'PILOT_PARISH',
+        message: 'Esta paróquia é do piloto e já tem acesso completo ao Parish. Não há o que contratar.',
+      });
+    }
     const provider = this.platformProvider();
 
     // Trava real por paróquia (revisão S7): advisory lock do Postgres preso a
@@ -643,7 +682,7 @@ export class BillingService {
       }),
       this.prisma.planTier.findMany({
         where: { key: { in: [...new Set(byCommunity.values())] }, isActive: true },
-        select: { id: true, key: true, name: true, isActive: true, monthlyPriceCents: true, yearlyPriceCents: true },
+        select: { id: true, key: true, name: true, isActive: true, maxMembers: true, monthlyPriceCents: true, yearlyPriceCents: true },
       }),
     ]);
     if (communities.length !== communityIds.length) {
@@ -665,6 +704,22 @@ export class BillingService {
       throw new BadRequestException('Nenhuma comunidade a cobrar (as escolhidas já têm acesso total do piloto)');
     }
     const charged = items.filter((item) => !pricing.skippedCommunityIds.includes(item.communityId));
+    // Faixa menor que a comunidade já é: recusa antes de falar com o Asaas
+    // (o painel sugere a faixa, mas a API não pode confiar nisso)
+    for (const item of charged) {
+      const max = item.tier.maxMembers;
+      if (max == null) continue;
+      const active = await this.prisma.member.count({ where: activeMembersWhere(item.communityId) });
+      if (active > max) {
+        throw new BadRequestException({
+          code: 'TIER_TOO_SMALL',
+          communityId: item.communityId,
+          maxMembers: max,
+          activeMembers: active,
+          message: `A faixa ${item.tier.name} vai até ${max} membros, e a comunidade ${item.name} já tem ${active} membros ativos. Escolha uma faixa maior.`,
+        });
+      }
+    }
     const parish = await this.prisma.parish.findUnique({ where: { id: parishId }, select: { name: true } });
     const description = `Parish — assinatura ${cycle === BillingCycle.YEARLY ? 'anual' : 'mensal'} (${pricing.lines.length} comunidade${
       pricing.lines.length > 1 ? 's' : ''

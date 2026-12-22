@@ -9,7 +9,15 @@ import {
   NotFoundException,
 } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
-import { ConsentType, NotificationType, ParishClaimStatus, Prisma, UserInvite, UserRole } from '@prisma/client';
+import {
+  ConsentType,
+  MemberStatus,
+  NotificationType,
+  ParishClaimStatus,
+  Prisma,
+  UserInvite,
+  UserRole,
+} from '@prisma/client';
 import * as bcrypt from 'bcrypt';
 import { PrismaService } from '../../database/prisma.service';
 import { AuditService } from '../../common/audit.service';
@@ -63,11 +71,25 @@ export const INVITE_GONE_MESSAGES = {
   accepted: 'Este convite já foi usado. Entre no Parish com o seu e-mail ou celular e a senha que você criou.',
   revoked: 'Este convite foi cancelado. Peça um convite novo a quem convidou você.',
   expired: 'Este convite venceu. Peça a quem convidou você para reenviar o convite.',
+  /** Titular vindo da reivindicação: quem pediu é a futura administração, não há a quem pedir na paróquia */
+  expiredHolder: 'Este convite venceu. Fale com a equipe do Parish para receber um link novo.',
   inviterLost:
     'Este convite não vale mais: quem convidou você não pode mais conceder este acesso. Peça um convite novo à administração da paróquia.',
   claimUndone:
     'Este convite não vale mais: o pedido de gestão que deu origem a ele foi desfeito. Fale com a equipe do Parish.',
 } as const;
+
+/** `code` do 409 do aceite quando o e-mail/celular já tem conta: a pessoa entra e abre o link de novo. */
+export const INVITE_ACCOUNT_EXISTS = 'INVITE_ACCOUNT_EXISTS';
+
+/** `code` do 410 do convite vencido (com `holder` e `supportEmail`: a tela mostra a quem pedir o link novo). */
+export const INVITE_EXPIRED = 'INVITE_EXPIRED';
+
+/** Quem convidou, na tela pública do convite: a plataforma aparece como equipe, nunca pelo nome pessoal. */
+const PLATFORM_INVITER_NAME = 'A equipe do Parish';
+
+/** Membros que nunca recebem convite de acesso (falecido ou com os dados anonimizados). */
+const NON_INVITABLE_MEMBER_STATUSES: MemberStatus[] = [MemberStatus.DECEASED, MemberStatus.ANONYMIZED];
 
 /** Reivindicação que, desfeita ou rejeitada depois do convite de titular, o invalida (S12). */
 const CLAIM_UNDONE_STATUSES: ParishClaimStatus[] = [ParishClaimStatus.REJECTED, ParishClaimStatus.CANCELED];
@@ -167,6 +189,7 @@ export class InvitesService {
           communityId: true,
           responsibleId: true,
           birthDate: true,
+          status: true,
         },
       });
       if (!found) throw new NotFoundException('Membro não encontrado');
@@ -174,6 +197,9 @@ export class InvitesService {
         throw new ForbiddenException('Este membro não está no seu escopo');
       }
       if (found.userId) throw new ConflictException('Este membro já tem acesso ao Parish');
+      if (NON_INVITABLE_MEMBER_STATUSES.includes(found.status)) {
+        throw new BadRequestException('Cadastro de pessoa falecida ou com os dados apagados não recebe convite de acesso');
+      }
       if (!isAdoptableCandidate(found)) {
         throw new BadRequestException('Cadastro de dependente ou de menor de idade não recebe convite de acesso');
       }
@@ -325,19 +351,30 @@ export class InvitesService {
     return rows.map((row) => this.serialize(row, names, now));
   }
 
-  /** POST /invites/:id/resend — token e prazo novos (o link anterior deixa de valer). */
+  /**
+   * POST /invites/:id/resend — token e prazo novos (o link anterior deixa de
+   * valer). Quem reenvia passa a ser quem convida: o link vale pela régua de
+   * HOJE dessa pessoa (S12), e não morre porque quem convidou antes perdeu o papel.
+   */
   async resend(id: string, actor: any): Promise<IssuedInvite> {
     const invite = await this.findManageable(id, actor);
     const status = inviteStatus(invite);
     if (status === 'ACCEPTED') throw new ConflictException('Este convite já foi aceito');
     if (status === 'REVOKED') throw new ConflictException('Este convite foi cancelado — crie um convite novo');
+    if (
+      invite.memberId &&
+      actor?.role !== UserRole.SYSTEM_ADMIN &&
+      !(await this.hierarchy.canManageMember(actor.id, invite.memberId))
+    ) {
+      throw new ForbiddenException('Este membro não está no seu escopo');
+    }
 
     const token = generateInviteToken();
     const now = new Date();
     const expiresAt = new Date(now.getTime() + INVITE_TTL_MS);
     const { count } = await this.prisma.userInvite.updateMany({
       where: { id, acceptedAt: null, revokedAt: null },
-      data: { tokenHash: hashInviteToken(token), expiresAt, lastSentAt: now },
+      data: { tokenHash: hashInviteToken(token), expiresAt, lastSentAt: now, invitedByUserId: actor.id },
     });
     if (count === 0) throw new ConflictException('O convite mudou agora há pouco — atualize a lista');
 
@@ -346,7 +383,10 @@ export class InvitesService {
       action: 'UPDATE',
       entity: 'UserInvite',
       entityId: id,
-      metadata: { resent: true },
+      metadata: {
+        resent: true,
+        ...(invite.invitedByUserId !== actor.id ? { previousInvitedByUserId: invite.invitedByUserId } : {}),
+      },
     });
     return this.issue(
       {
@@ -354,6 +394,7 @@ export class InvitesService {
         tokenHash: hashInviteToken(token),
         expiresAt,
         lastSentAt: now,
+        invitedByUserId: actor.id,
       },
       token,
     );
@@ -390,12 +431,16 @@ export class InvitesService {
   async getPublic(token: string) {
     const invite = await this.findUsableByToken(token);
     await this.assertInviterStillEntitled(invite);
-    const names = await this.loadNames([invite]);
+    const [names, inviter] = await Promise.all([
+      this.loadNames([invite]),
+      this.prisma.user.findUnique({ where: { id: invite.invitedByUserId }, select: { name: true, role: true } }),
+    ]);
     const holder = isHolderInvite(invite);
     return {
       role: invite.role,
       roleLabel: inviteRoleLabel(invite.role, holder),
       holder,
+      invitedByName: inviter?.role === UserRole.SYSTEM_ADMIN ? PLATFORM_INVITER_NAME : (inviter?.name?.trim() || null),
       parishName: invite.parishId ? (names.parishes.get(invite.parishId) ?? null) : null,
       communityName: invite.communityId ? (names.communities.get(invite.communityId) ?? null) : null,
       dioceseName: invite.dioceseId ? (names.dioceses.get(invite.dioceseId) ?? null) : null,
@@ -513,17 +558,21 @@ export class InvitesService {
       where: { email: emailInsensitive(finalEmail) },
       select: { id: true },
     });
+    // `code` deixa a tela oferecer "Entrar e voltar a este convite" (JORN-08)
     if (emailTaken) {
-      throw new ConflictException(
-        email
+      throw new ConflictException({
+        code: INVITE_ACCOUNT_EXISTS,
+        message: email
           ? 'Este e-mail já tem conta no Parish. Entre com ele e abra o link do convite de novo para receber o acesso.'
           : 'Este celular já tem conta no Parish. Entre com ele e abra o link do convite de novo para receber o acesso.',
-      );
+      });
     }
     if (phone && (await this.isPhoneTaken(phone))) {
-      throw new ConflictException(
-        'Este celular já tem conta no Parish. Entre com ele e abra o link do convite de novo para receber o acesso.',
-      );
+      throw new ConflictException({
+        code: INVITE_ACCOUNT_EXISTS,
+        message:
+          'Este celular já tem conta no Parish. Entre com ele e abra o link do convite de novo para receber o acesso.',
+      });
     }
 
     const passwordHash = await bcrypt.hash(dto.password, 10);
@@ -544,9 +593,10 @@ export class InvitesService {
     } catch (error) {
       // Corrida com outro cadastro do mesmo e-mail/celular (índice único)
       if (error instanceof Prisma.PrismaClientKnownRequestError && error.code === 'P2002') {
-        throw new ConflictException(
-          'Este e-mail ou celular acabou de ser usado em outra conta. Entre com ele e abra o link de novo.',
-        );
+        throw new ConflictException({
+          code: INVITE_ACCOUNT_EXISTS,
+          message: 'Este e-mail ou celular acabou de ser usado em outra conta. Entre com ele e abra o link de novo.',
+        });
       }
       throw error;
     }
@@ -740,8 +790,23 @@ export class InvitesService {
     const status = inviteStatus(invite);
     if (status === 'ACCEPTED') throw new GoneException(INVITE_GONE_MESSAGES.accepted);
     if (status === 'REVOKED') throw new GoneException(INVITE_GONE_MESSAGES.revoked);
-    if (status === 'EXPIRED') throw new GoneException(INVITE_GONE_MESSAGES.expired);
+    if (status === 'EXPIRED') {
+      // Titular (reivindicação aprovada): o link novo vem da equipe do Parish (JORN-09)
+      const holder = isHolderInvite(invite);
+      throw new GoneException({
+        code: INVITE_EXPIRED,
+        message: holder ? INVITE_GONE_MESSAGES.expiredHolder : INVITE_GONE_MESSAGES.expired,
+        holder,
+        supportEmail: holder ? this.supportEmail() : null,
+      });
+    }
     return invite;
+  }
+
+  /** SUPPORT_EMAIL quando definido e bem formado; senão null (a tela usa o contato padrão). */
+  private supportEmail(): string | null {
+    const inbox = String(this.config.get<string>('SUPPORT_EMAIL') ?? '').trim();
+    return /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(inbox) ? inbox : null;
   }
 
   /** A paróquia/comunidade do convite ainda existe (arquivada depois do envio → 410). */

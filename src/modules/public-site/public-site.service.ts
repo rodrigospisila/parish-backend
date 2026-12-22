@@ -9,6 +9,14 @@ export const PUBLIC_TRIAL_DAYS = 30;
 /** Versão curta do app: 1.2 ou 1.2.3 (sem sufixo de pré-lançamento). */
 export const SHORT_SEMVER = /^\d{1,3}\.\d{1,3}(?:\.\d{1,4})?$/;
 
+/** `ios`/`android` (qualquer caixa) → sufixo das envs por plataforma; o resto → null. */
+export const normalizePlatform = (value: unknown): 'IOS' | 'ANDROID' | null => {
+  const text = typeof value === 'string' ? value.trim().toLowerCase() : '';
+  if (text === 'ios') return 'IOS';
+  if (text === 'android') return 'ANDROID';
+  return null;
+};
+
 export interface PublicTier {
   key: string;
   name: string;
@@ -84,11 +92,18 @@ export class PublicSiteService {
    * GET /public/app-config — envs APP_MIN_VERSION, APP_LATEST_VERSION,
    * APP_IOS_URL, APP_ANDROID_URL. Sem env (ou valor fora do formato) = null,
    * ou seja, sem bloqueio nem aviso. A comparação de versões é do app.
+   *
+   * `?platform=ios|android` (CAPP-08): as lojas publicam em datas diferentes,
+   * então APP_MIN_VERSION_IOS/_ANDROID e APP_LATEST_VERSION_IOS/_ANDROID valem
+   * para a plataforma pedida; sem elas (ou sem o parâmetro, app 1.2.0) vale a
+   * env comum.
    */
-  appConfig(): PublicAppConfig {
+  appConfig(platform?: string): PublicAppConfig {
+    const os = normalizePlatform(platform);
+    const pick = (name: string) => (os && this.raw(`${name}_${os}`) ? this.version(`${name}_${os}`) : this.version(name));
     return {
-      minSupportedVersion: this.version('APP_MIN_VERSION'),
-      latestVersion: this.version('APP_LATEST_VERSION'),
+      minSupportedVersion: pick('APP_MIN_VERSION'),
+      latestVersion: pick('APP_LATEST_VERSION'),
       iosUrl: this.httpsUrl('APP_IOS_URL'),
       androidUrl: this.httpsUrl('APP_ANDROID_URL'),
       supportEmail: this.text('SUPPORT_EMAIL', /^[^\s@]+@[^\s@]+\.[^\s@]+$/),

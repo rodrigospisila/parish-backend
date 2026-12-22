@@ -77,6 +77,31 @@ describe('AuditService — dados pessoais e retenção (M49)', () => {
     );
   });
 
+  it('BCAD-07: auditoria da equipe só conta papéis de gestão e não mostra IP nem aparelho', async () => {
+    prisma.user.findMany
+      .mockResolvedValueOnce([{ id: 'coord-1' }])
+      .mockResolvedValueOnce([{ id: 'coord-1', email: 'coord@x.com' }]);
+    prisma.auditLog.findMany.mockResolvedValue([
+      { id: 'a1', actorUserId: 'coord-1', actorEmail: null, ip: '200.1.2.3', metadata: { userAgent: 'iPhone', via: 'app' } },
+    ]);
+    const res = await service.findScoped({ id: 'paroco', role: 'PARISH_ADMIN', parishId: 'p1' }, {});
+
+    expect(prisma.user.findMany.mock.calls[0][0]).toEqual({
+      where: { parishId: 'p1', role: { in: ['PARISH_ADMIN', 'COMMUNITY_COORDINATOR', 'PASTORAL_COORDINATOR'] } },
+      select: { id: true },
+    });
+    expect(prisma.auditLog.findMany.mock.calls[0][0].where.actorUserId).toEqual({ in: ['coord-1'] });
+    expect(res.items[0]).toMatchObject({ ip: null, metadata: { via: 'app' }, actorEmail: 'coord@x.com' });
+    expect(res.items[0].metadata).not.toHaveProperty('userAgent');
+  });
+
+  it('BCAD-07: SYSTEM_ADMIN na auditoria da equipe vê tudo, com IP', async () => {
+    prisma.auditLog.findMany.mockResolvedValue([{ id: 'a1', actorUserId: null, actorEmail: null, ip: '200.1.2.3', metadata: null }]);
+    const res = await service.findScoped({ id: 'root', role: 'SYSTEM_ADMIN' }, {});
+    expect(prisma.auditLog.findMany.mock.calls[0][0].where).toEqual({});
+    expect(res.items[0].ip).toBe('200.1.2.3');
+  });
+
   it('pseudonymizeSubject: registros em que o titular é ALVO perdem os dados pessoais (#26)', async () => {
     prisma.auditLog.updateMany.mockResolvedValue({ count: 0 });
     prisma.auditLog.findMany.mockResolvedValueOnce([

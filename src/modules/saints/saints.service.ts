@@ -5,10 +5,15 @@ import { HierarchyService, CurrentUser } from '../../common/hierarchy.service';
 import { AuditService } from '../../common/audit.service';
 import { parseYmd, zonedParts } from '../../common/schedule-time';
 
+/** Teto de GET /saints/patronages?level= sem `ids` (o nível do país inteiro). */
+export const PATRONAGE_LEVEL_LIMIT = 2000;
+/** Máximo de ids em GET /saints/patronages?level=&ids= (uma página de cards). */
+export const PATRONAGE_IDS_LIMIT = 200;
+
 /**
  * Santos — catálogo global + padroeiros.
- * Segue o padrão das pastorais: cadastro global (SYSTEM/DIOCESAN_ADMIN) e
- * vínculo de padroado por nível (diocese, paróquia ou comunidade), com o
+ * Catálogo global só pela plataforma (SYSTEM_ADMIN): ele alimenta o "santo
+ * do dia" de todos os apps do país. Vínculo de padroado por nível (diocese, paróquia ou comunidade), com o
  * vínculo validado pelo escopo de quem administra aquele nível.
  */
 @Injectable()
@@ -24,7 +29,7 @@ export class SaintsService {
   }
 
   private canManageCatalog(role: UserRole) {
-    return role === UserRole.SYSTEM_ADMIN || role === UserRole.DIOCESAN_ADMIN;
+    return role === UserRole.SYSTEM_ADMIN;
   }
 
   // ===== CATÁLOGO GLOBAL =====
@@ -32,16 +37,16 @@ export class SaintsService {
   async create(
     dto: {
       name: string;
-      feastMonth?: number;
-      feastDay?: number;
-      patronOf?: string;
-      biography?: string;
-      imageUrl?: string;
+      feastMonth?: number | null;
+      feastDay?: number | null;
+      patronOf?: string | null;
+      biography?: string | null;
+      imageUrl?: string | null;
     },
     user: CurrentUser,
   ) {
     if (!this.canManageCatalog(user.role)) {
-      throw new ForbiddenException('Somente a administração diocesana ou do sistema cadastra santos');
+      throw new ForbiddenException('O catálogo de santos é mantido pela equipe do Parish');
     }
     this.validateFeast(dto.feastMonth, dto.feastDay);
 
@@ -72,7 +77,7 @@ export class SaintsService {
     user: CurrentUser,
   ) {
     if (!this.canManageCatalog(user.role)) {
-      throw new ForbiddenException('Sem permissão para editar o catálogo de santos');
+      throw new ForbiddenException('O catálogo de santos é mantido pela equipe do Parish');
     }
     const saint = await this.prisma.saint.findFirst({ where: { id, deletedAt: null } });
     if (!saint) throw new NotFoundException('Santo não encontrado');
@@ -217,22 +222,36 @@ export class SaintsService {
    * Padroeiros de uma entidade específica (dioceseId/parishId/communityId) OU
    * de todo um nível (`level`) — este último para as listagens de cards
    * carregarem os padroeiros com uma única requisição.
+   *
+   * `level` + `ids` (lista separada por vírgula, até 200): só os padroeiros
+   * das entidades da página exibida. `level` sozinho traz o nível do país
+   * inteiro — com teto (PATRONAGE_LEVEL_LIMIT) para não baixar dezenas de
+   * milhares de vínculos a cada tela aberta.
    */
   async listByEntity(filters: {
     dioceseId?: string;
     parishId?: string;
     communityId?: string;
     level?: 'diocese' | 'parish' | 'community';
+    ids?: string;
   }) {
     const targets = [filters.dioceseId, filters.parishId, filters.communityId, filters.level].filter(Boolean);
     if (targets.length !== 1) {
       throw new BadRequestException('Informe exatamente um: dioceseId, parishId, communityId OU level');
     }
+    const ids = [...new Set(String(filters.ids ?? '').split(',').map((id) => id.trim()).filter(Boolean))];
+    if (ids.length && !filters.level) {
+      throw new BadRequestException('Informe o nível (level) junto com a lista de ids');
+    }
+    if (ids.length > PATRONAGE_IDS_LIMIT) {
+      throw new BadRequestException(`Informe no máximo ${PATRONAGE_IDS_LIMIT} ids por consulta`);
+    }
 
     const where: any = { saint: { deletedAt: null } };
-    if (filters.level === 'diocese') where.dioceseId = { not: null };
-    else if (filters.level === 'parish') where.parishId = { not: null };
-    else if (filters.level === 'community') where.communityId = { not: null };
+    const levelFilter = ids.length ? { in: ids } : { not: null };
+    if (filters.level === 'diocese') where.dioceseId = levelFilter;
+    else if (filters.level === 'parish') where.parishId = levelFilter;
+    else if (filters.level === 'community') where.communityId = levelFilter;
     else {
       where.dioceseId = filters.dioceseId;
       where.parishId = filters.parishId;
@@ -241,14 +260,20 @@ export class SaintsService {
 
     return this.prisma.saintPatronage.findMany({
       where,
-      include: { saint: true },
-      orderBy: [{ isPrimary: 'desc' }, { createdAt: 'asc' }],
+      // Nível inteiro (cards): o santo enxuto, sem a biografia de cada um
+      include: {
+        saint: filters.level
+          ? { select: { id: true, name: true, feastMonth: true, feastDay: true, imageUrl: true, patronOf: true } }
+          : true,
+      },
+      orderBy: [{ isPrimary: 'desc' }, { createdAt: 'asc' }, { id: 'asc' }],
+      ...(filters.level && !ids.length ? { take: PATRONAGE_LEVEL_LIMIT } : {}),
     });
   }
 
   // ===== HELPERS =====
 
-  private validateFeast(month?: number, day?: number) {
+  private validateFeast(month?: number | null, day?: number | null) {
     if (month !== undefined && month !== null && (month < 1 || month > 12)) {
       throw new BadRequestException('Mês da festa deve estar entre 1 e 12');
     }

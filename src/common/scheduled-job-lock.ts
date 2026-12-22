@@ -141,10 +141,36 @@ export async function purgeJobRuns(client: Pick<LockClient, 'jobRun'>, before: D
   return result?.count ?? 0;
 }
 
+/** Execuções em andamento neste processo: o desligamento gracioso espera por elas. */
+const runningJobs = new Set<Promise<unknown>>();
+let acceptingJobs = true;
+
+/**
+ * Desligamento gracioso (SIGTERM do deploy): para de começar execuções novas
+ * neste processo e espera as que estão rodando terminarem, até `timeoutMs`.
+ * Devolve quantas ainda rodavam quando o tempo acabou. Sem isso, o lembrete
+ * já marcado como enviado (claim) ou a linha da outbox em SENDING ficavam
+ * pela metade quando o container era encerrado.
+ */
+export async function drainScheduledJobs(timeoutMs: number): Promise<number> {
+  acceptingJobs = false;
+  if (runningJobs.size === 0) return 0;
+  let timer: NodeJS.Timeout | undefined;
+  await Promise.race([
+    Promise.allSettled([...runningJobs]),
+    new Promise<void>((resolve) => {
+      timer = setTimeout(resolve, timeoutMs);
+    }),
+  ]);
+  if (timer) clearTimeout(timer);
+  return runningJobs.size;
+}
+
 /**
  * Roda `work` só se esta réplica conseguir a trava do job. Devolve o
- * resultado de `work`, ou null quando outra réplica já está executando ou
- * quando não deu para abrir a transação da trava (pool cheio/banco fora).
+ * resultado de `work`, ou null quando outra réplica já está executando,
+ * quando não deu para abrir a transação da trava (pool cheio/banco fora) ou
+ * quando o processo está desligando (a próxima instância assume).
  * Erro do próprio `work` continua sendo lançado (e fica no JobRun como ERROR).
  */
 export async function runExclusiveJob<T>(
@@ -152,6 +178,22 @@ export async function runExclusiveJob<T>(
   jobName: string,
   work: () => Promise<T>,
   options: RunExclusiveJobOptions<T> = {},
+): Promise<T | null> {
+  if (!acceptingJobs) return null;
+  const run = runLocked(prisma, jobName, work, options);
+  runningJobs.add(run);
+  try {
+    return await run;
+  } finally {
+    runningJobs.delete(run);
+  }
+}
+
+async function runLocked<T>(
+  prisma: LockClient,
+  jobName: string,
+  work: () => Promise<T>,
+  options: RunExclusiveJobOptions<T>,
 ): Promise<T | null> {
   const key = scheduledJobLockKey(jobName);
   const mode: JobRunRecordMode = options.record ?? 'always';

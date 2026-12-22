@@ -76,11 +76,39 @@ export class CatechesisService {
   static needsGuardian(member: { responsibleId?: string | null; birthDate?: Date | null }): boolean {
     if (member.responsibleId) return true;
     const birth = member.birthDate;
-    if (!birth || Number.isNaN(birth.getTime()) || birth.getUTCFullYear() <= 1900) return true;
+    if (!birth || CatechesisService.unknownBirthYear(birth)) return true;
     const day = birth.toISOString().slice(5, 10);
     // 18 anos completos no dia civil de hoje (29/02 vira 01/03 em ano comum)
     const adultFrom = `${birth.getUTCFullYear() + 18}-${day}`;
     return todayCivil() < adultFrom;
+  }
+
+  /** Idade desconhecida: sem nascimento, data inválida ou só dia/mês (ano 1900). */
+  static unknownBirthYear(birthDate?: Date | null): boolean {
+    return !birthDate || Number.isNaN(birthDate.getTime()) || birthDate.getUTCFullYear() <= 1900;
+  }
+
+  /**
+   * Nascimento informado pelo PRÓPRIO catequizando (sem responsável) cujo
+   * cadastro está sem a data ou só com dia/mês: com ela, o adulto responde o
+   * termo por si. Dia/mês já cadastrados precisam bater; menor de idade
+   * continua dependendo do responsável (403).
+   */
+  static parseSelfBirthDate(raw: unknown, current?: Date | null): Date {
+    const day = civilDayOrNull(raw);
+    if (!day || String(raw).length !== 10 || day <= '1900-12-31' || day > todayCivil()) {
+      throw new BadRequestException('Data de nascimento inválida — use AAAA-MM-DD');
+    }
+    if (current && !Number.isNaN(current.getTime()) && current.toISOString().slice(5, 10) !== day.slice(5, 10)) {
+      throw new BadRequestException('O dia e o mês não conferem com o seu cadastro — fale com a secretaria para corrigir');
+    }
+    const birthDate = new Date(`${day}T00:00:00Z`);
+    if (CatechesisService.needsGuardian({ responsibleId: null, birthDate })) {
+      throw new ForbiddenException(
+        'Menor de idade: o termo e o uso de imagem são respondidos pelo responsável — peça à secretaria para vincular o responsável no seu cadastro',
+      );
+    }
+    return birthDate;
   }
 
   /**
@@ -257,15 +285,32 @@ export class CatechesisService {
       throw new NotFoundException('Paróquia não encontrada');
     }
 
-    const stage = await this.prisma.catechesisStage.create({
-      data: {
-        parishId,
-        name: dto.name,
-        description: dto.description ?? null,
-        ordering: dto.ordering ?? 0,
-        sacramentType: dto.sacramentType ?? null,
-        color: this.parseStageColor((dto as any).color),
-      },
+    const name = String(dto.name ?? '').trim();
+    if (name.length < 2) throw new BadRequestException('Informe o nome da etapa');
+    const color = this.parseStageColor((dto as any).color);
+
+    // Duplo clique (ou duas abas) não cria a mesma etapa duas vezes: nome
+    // conferido sob uma trava por paróquia
+    const stage = await this.prisma.$transaction(async (tx) => {
+      await tx.$queryRaw`SELECT pg_advisory_xact_lock(hashtext(${'parish:stage-create:' + parishId}))::text`;
+      const siblings = await tx.catechesisStage.findMany({
+        where: { parishId, deletedAt: null },
+        select: { name: true },
+      });
+      const norm = (value: string) => value.trim().toLowerCase();
+      if (siblings.some((sibling) => norm(sibling.name) === norm(name))) {
+        throw new BadRequestException(`Já existe a etapa "${name}" nesta paróquia`);
+      }
+      return tx.catechesisStage.create({
+        data: {
+          parishId,
+          name: name.slice(0, 120),
+          description: dto.description ?? null,
+          ordering: dto.ordering ?? 0,
+          sacramentType: dto.sacramentType ?? null,
+          color,
+        },
+      });
     });
     await this.auditService.log({ actor: this.auditActor(user), action: 'CREATE', entity: 'CatechesisStage', entityId: stage.id });
     return stage;
@@ -393,21 +438,34 @@ export class CatechesisService {
     // inscrições e, se não veio limite, as vagas — ajustável depois por turma
     const preset = await this.resolveEnrollmentPreset(dto.communityId, dto.year, dto.stageId);
 
-    const created = await this.prisma.catechesisClass.create({
-      data: {
-        name: name.slice(0, 120),
-        year: dto.year,
-        stageId: dto.stageId,
-        communityId: dto.communityId,
-        weekday: dto.weekday ?? null,
-        time: dto.time ?? null,
-        room: dto.room ?? null,
-        capacity: dto.capacity !== undefined && dto.capacity !== null ? capacity : preset.capacity ?? null,
-        enrollmentOpen: preset.enrollmentOpen ?? true,
-        enrollmentOpensAt: preset.enrollmentOpensAt ?? null,
-        enrollmentClosesAt: preset.enrollmentClosesAt ?? null,
-        fullBehavior: preset.fullBehavior ?? 'WAITLIST',
-      },
+    // Duplo clique não cria duas turmas iguais: mesma trava e mesmo critério
+    // de nome da virada de ano (comunidade + etapa + ano)
+    const created = await this.prisma.$transaction(async (tx) => {
+      await tx.$queryRaw`SELECT pg_advisory_xact_lock(hashtext(${'parish:class-rollover:' + dto.communityId + ':' + dto.stageId + ':' + dto.year}))::text`;
+      const siblings = await tx.catechesisClass.findMany({
+        where: { communityId: dto.communityId, stageId: dto.stageId, year: dto.year, deletedAt: null },
+        select: { name: true },
+      });
+      const norm = (value: string) => value.trim().toLowerCase();
+      if (siblings.some((sibling) => norm(sibling.name) === norm(name))) {
+        throw new BadRequestException(`Já existe a turma "${name}" de ${dto.year} nesta etapa — abra-a ou escolha outro nome`);
+      }
+      return tx.catechesisClass.create({
+        data: {
+          name: name.slice(0, 120),
+          year: dto.year,
+          stageId: dto.stageId,
+          communityId: dto.communityId,
+          weekday: dto.weekday ?? null,
+          time: dto.time ?? null,
+          room: dto.room ?? null,
+          capacity: dto.capacity !== undefined && dto.capacity !== null ? capacity : preset.capacity ?? null,
+          enrollmentOpen: preset.enrollmentOpen ?? true,
+          enrollmentOpensAt: preset.enrollmentOpensAt ?? null,
+          enrollmentClosesAt: preset.enrollmentClosesAt ?? null,
+          fullBehavior: preset.fullBehavior ?? 'WAITLIST',
+        },
+      });
     });
     await this.auditService.log({ actor: this.auditActor(user), action: 'CREATE', entity: 'CatechesisClass', entityId: created.id });
     return created;
@@ -513,6 +571,74 @@ export class CatechesisService {
     const updated = await this.prisma.catechesisClass.update({ where: { id: classId }, data });
     await this.auditService.log({ actor: this.auditActor(user), action: 'UPDATE', entity: 'CatechesisClass', entityId: classId, metadata: { fields: Object.keys(data) } });
     return { ...updated, capacityWarning };
+  }
+
+  /**
+   * Encerra a turma (fim do ano ou turma que não vai acontecer): status
+   * INACTIVE e inscrições fechadas. Só sem ninguém ativo, aguardando aprovação
+   * ou na fila — quem está na turma é concluído, transferido ou desistente
+   * antes. A turma some das listas padrão, da inscrição online e do destino de
+   * transferência; histórico, certificados e taxas continuam acessíveis.
+   */
+  async closeClass(classId: string, user: CurrentUser) {
+    const klass = await this.loadClassInScope(classId, user);
+    if (klass.status === 'INACTIVE') throw new BadRequestException('Esta turma já está encerrada');
+    const updated = await this.prisma.$transaction(async (tx) => {
+      // Mesma trava da matrícula/inscrição: ninguém entra enquanto encerra
+      await tx.$queryRaw`SELECT id FROM catechesis_classes WHERE id = ${classId} FOR UPDATE`;
+      const open = await tx.catechesisEnrollment.count({
+        where: { classId, status: { in: ['ACTIVE', 'PENDING_APPROVAL', 'WAITLISTED'] }, member: { deletedAt: null } },
+      });
+      if (open > 0) {
+        throw new BadRequestException(
+          `A turma ainda tem ${open} catequizando(s) ativo(s), aguardando aprovação ou na fila de espera — conclua, transfira ou registre a desistência antes de encerrar`,
+        );
+      }
+      const changed = await tx.catechesisClass.updateMany({
+        where: { id: classId, deletedAt: null, status: 'ACTIVE' },
+        data: { status: 'INACTIVE', enrollmentOpen: false },
+      });
+      if (changed.count === 0) throw new BadRequestException('Esta turma já está encerrada');
+      return tx.catechesisClass.findUnique({ where: { id: classId } });
+    });
+    await this.auditService.log({ actor: this.auditActor(user), action: 'UPDATE', entity: 'CatechesisClass', entityId: classId, metadata: { closed: true } });
+    return updated;
+  }
+
+  /** Reabre turma encerrada por engano (as inscrições online continuam fechadas). */
+  async reopenClass(classId: string, user: CurrentUser) {
+    await this.loadClassInScope(classId, user);
+    const changed = await this.prisma.catechesisClass.updateMany({
+      where: { id: classId, deletedAt: null, status: 'INACTIVE' },
+      data: { status: 'ACTIVE' },
+    });
+    if (changed.count === 0) throw new BadRequestException('Esta turma não está encerrada');
+    await this.auditService.log({ actor: this.auditActor(user), action: 'UPDATE', entity: 'CatechesisClass', entityId: classId, metadata: { reopened: true } });
+    return this.prisma.catechesisClass.findUnique({ where: { id: classId } });
+  }
+
+  /**
+   * Exclui turma criada por engano (ou em duplicidade): só sem nenhuma
+   * matrícula, em qualquer situação — turma com histórico é encerrada, não
+   * excluída. Exclusão lógica (deletedAt): encontros e taxas sem pagamento
+   * somem junto da turma.
+   */
+  async deleteClass(classId: string, user: CurrentUser) {
+    await this.loadClassInScope(classId, user);
+    await this.prisma.$transaction(async (tx) => {
+      await tx.$queryRaw`SELECT id FROM catechesis_classes WHERE id = ${classId} FOR UPDATE`;
+      const enrollments = await tx.catechesisEnrollment.count({ where: { classId } });
+      if (enrollments > 0) {
+        throw new BadRequestException('A turma já tem matrículas (inclusive antigas) — encerre a turma em vez de excluir');
+      }
+      const removed = await tx.catechesisClass.updateMany({
+        where: { id: classId, deletedAt: null },
+        data: { deletedAt: new Date(), enrollmentOpen: false },
+      });
+      if (removed.count === 0) throw new NotFoundException('Turma não encontrada');
+    });
+    await this.auditService.log({ actor: this.auditActor(user), action: 'DELETE', entity: 'CatechesisClass', entityId: classId });
+    return { deleted: true };
   }
 
   /**
@@ -946,8 +1072,10 @@ export class CatechesisService {
     return { ...created, catechists: team.length, skippedCatechists };
   }
 
-  async listClasses(user: CurrentUser, communityId?: string) {
-    const where: any = { deletedAt: null };
+  async listClasses(user: CurrentUser, communityId?: string, includeClosed = false) {
+    // Turma encerrada (status INACTIVE) sai da lista padrão; "ver encerradas"
+    // pede includeClosed
+    const where: any = { deletedAt: null, ...(includeClosed ? {} : { status: 'ACTIVE' }) };
     const ownClasses = { catechists: { some: { member: { userId: user.id, deletedAt: null } } } };
     if (communityId) {
       await this.assertCommunityScope(communityId, user);
@@ -1136,6 +1264,8 @@ export class CatechesisService {
     // Pendências POR TURMA com as mesmas regras do painel da coordenação
     // (dashboard.service): o painel soma, aqui o catequista vê onde está.
     const classIds = links.map((link) => link.classId);
+    // Chamada em aberto só conta em turma ativa (a encerrada não pede ação)
+    const activeClassIds = links.filter((link) => link.class.status !== 'INACTIVE').map((link) => link.classId);
     const today = this.startOfTodayUtc();
     const [enrollments, openSessions] = classIds.length
       ? await Promise.all([
@@ -1154,7 +1284,7 @@ export class CatechesisService {
           }),
           this.prisma.catechesisSession.groupBy({
             by: ['classId'],
-            where: { classId: { in: classIds }, date: { lte: today }, attendances: { none: {} } },
+            where: { classId: { in: activeClassIds }, date: { lte: today }, attendances: { none: {} } },
             _count: { _all: true },
           }),
         ])
@@ -1202,6 +1332,35 @@ export class CatechesisService {
       activeEnrollments: link.class._count.enrollments,
       sessionsCount: link.class._count.sessions,
     }));
+  }
+
+  /**
+   * O que a catequese é para ESTA conta — para o menu e a tela inicial do
+   * painel/app decidirem se mostram "Catequese" sem sondar rotas do plano:
+   * é catequista de alguma turma ativa? coordena a catequese (gestão com
+   * escopo, coordenação de comunidade ou coordenação ATUAL da pastoral da
+   * Catequese)? Coordenar outra pastoral não conta. Não depende do plano.
+   */
+  async getMyAccess(user: CurrentUser) {
+    const member = await this.prisma.member.findFirst({
+      where: { userId: user.id, deletedAt: null },
+      select: { id: true },
+    });
+    const isCatechist = member
+      ? (await this.prisma.catechesisCatechist.count({
+          where: { memberId: member.id, class: { deletedAt: null, status: 'ACTIVE' } },
+        })) > 0
+      : false;
+
+    let coordinatesCatechesis = false;
+    if (user.role === UserRole.SYSTEM_ADMIN) coordinatesCatechesis = true;
+    else if (user.role === UserRole.DIOCESAN_ADMIN) coordinatesCatechesis = !!(user.dioceseId || user.parishId);
+    else if (user.role === UserRole.PARISH_ADMIN) coordinatesCatechesis = !!user.parishId;
+    else if (user.role === UserRole.COMMUNITY_COORDINATOR && user.communityId) coordinatesCatechesis = true;
+    else if (isRoleAtLeast(user.role, UserRole.PASTORAL_COORDINATOR)) {
+      coordinatesCatechesis = (await this.catechesisCoordinatedCommunityIds(user)).length > 0;
+    }
+    return { isCatechist, coordinatesCatechesis };
   }
 
   /** Encontros da turma com o resumo da chamada (mais recentes primeiro). */
@@ -1637,6 +1796,9 @@ export class CatechesisService {
     user: CurrentUser,
   ) {
     const klass = await this.loadClassInScope(dto.classId, user);
+    if (klass.status === 'INACTIVE') {
+      throw new BadRequestException('Esta turma está encerrada — reabra a turma para matricular');
+    }
     // Termo em papel / uso de imagem: validados antes de qualquer escrita
     const paperConsentAt =
       dto.paperConsentSignedAt === undefined || dto.paperConsentSignedAt === null || dto.paperConsentSignedAt === ''
@@ -1685,16 +1847,17 @@ export class CatechesisService {
     // REGRA: menor de idade só se matricula com pai/mãe (responsável) já
     // cadastrado como membro e vinculado — é por esse vínculo que a família
     // acompanha, autoriza (LGPD) e recebe os avisos no app.
-    // Nascimento só com dia/mês (ano 1900) é idade DESCONHECIDA, não "126
-    // anos": sem responsável, só entra com a maioridade confirmada pela equipe.
-    if (member.birthDate && !member.responsibleId) {
-      if (member.birthDate.getUTCFullYear() <= 1900) {
+    // Nascimento só com dia/mês (ano 1900) — ou cadastro sem nascimento — é
+    // idade DESCONHECIDA, não "126 anos" nem "adulto": sem responsável, só
+    // entra com a maioridade confirmada pela equipe (a mesma regra do termo).
+    if (!member.responsibleId) {
+      if (CatechesisService.unknownBirthYear(member.birthDate)) {
         if (dto.confirmAdult !== true) {
           throw new BadRequestException(
-            'O nascimento do catequizando está sem o ano — informe o ano no cadastro ou vincule o responsável. Se ele for maior de idade, confirme a maioridade para matricular.',
+            'O nascimento do catequizando está sem o ano (ou sem data) — informe a data no cadastro ou vincule o responsável. Se ele for maior de idade, confirme a maioridade para matricular.',
           );
         }
-      } else {
+      } else if (member.birthDate) {
         const age =
           (Date.now() - member.birthDate.getTime()) / (365.25 * 24 * 60 * 60 * 1000);
         if (age < 18) {
@@ -1919,6 +2082,28 @@ export class CatechesisService {
           },
         });
       }
+      // Documentos ainda em conferência acompanham o catequizando: a matrícula
+      // de origem (TRANSFERRED) some da tela da família e o envio ficava
+      // órfão. Só um SUBMITTED por tipo na matrícula: se o destino já tem um
+      // envio do mesmo tipo aguardando, o de lá prevalece
+      const [pendingDocs, targetPending] = await Promise.all([
+        tx.catechesisDocument.findMany({
+          where: { enrollmentId, status: 'SUBMITTED' },
+          select: { id: true, kind: true },
+        }),
+        tx.catechesisDocument.findMany({
+          where: { enrollmentId: moved.id, status: 'SUBMITTED' },
+          select: { kind: true },
+        }),
+      ]);
+      const takenKinds = new Set(targetPending.map((doc) => doc.kind.toLowerCase()));
+      const movableDocIds = pendingDocs.filter((doc) => !takenKinds.has(doc.kind.toLowerCase())).map((doc) => doc.id);
+      if (movableDocIds.length) {
+        await tx.catechesisDocument.updateMany({
+          where: { id: { in: movableDocIds } },
+          data: { enrollmentId: moved.id },
+        });
+      }
       // Vaga garantida no destino: filas em outras turmas encerram
       await this.clearOtherWaitlists(tx, [enrollment.memberId], targetClassId);
       return moved;
@@ -2018,7 +2203,7 @@ export class CatechesisService {
       where: { communityId: targetCommunityId, deletedAt: null, status: 'ACTIVE' },
       include: {
         stage: { select: { id: true, name: true, ordering: true, sacramentType: true, color: true } },
-        community: { select: { id: true, name: true } },
+        community: { select: { id: true, name: true, parish: { select: { catechesisAiDocCheck: true } } } },
         _count: { select: { enrollments: { where: { status: { in: ['ACTIVE', 'PENDING_APPROVAL'] }, member: { deletedAt: null } } } } },
       },
       orderBy: [{ year: 'desc' }, { name: 'asc' }],
@@ -2041,10 +2226,14 @@ export class CatechesisService {
 
     return open.map((klass) => {
       const occupied = klass._count.enrollments;
+      const queued = waitlistByClass.get(klass.id) ?? 0;
       const full = klass.capacity !== null && occupied >= klass.capacity;
       // OPEN = tem vaga · WAITLIST = cheia com fila · FULL_CLOSED = cheia e a
-      // turma não aceita mais inscrições no ano (o app mostra desabilitada)
-      const acceptingMode = !full ? 'OPEN' : klass.fullBehavior === 'WAITLIST' ? 'WAITLIST' : 'FULL_CLOSED';
+      // turma não aceita mais inscrições no ano (o app mostra desabilitada).
+      // Vaga que abriu com gente na fila é da fila (mesma regra do apply)
+      const acceptingMode = full
+        ? (klass.fullBehavior === 'WAITLIST' ? 'WAITLIST' : 'FULL_CLOSED')
+        : (klass.capacity !== null && queued > 0 ? 'WAITLIST' : 'OPEN');
       return {
         classId: klass.id,
         name: klass.name,
@@ -2053,12 +2242,18 @@ export class CatechesisService {
         time: klass.time,
         room: klass.room,
         stage: klass.stage,
-        community: klass.community,
+        community: { id: klass.community.id, name: klass.community.name },
         capacity: klass.capacity,
         occupied,
-        openSpots: klass.capacity === null ? null : Math.max(0, klass.capacity - occupied),
+        // Vaga que é da fila não está disponível para quem chega: 0 (o app
+        // 1.2.0 decide "turma cheia — fila de espera" por openSpots)
+        openSpots:
+          klass.capacity === null ? null : acceptingMode === 'WAITLIST' ? 0 : Math.max(0, klass.capacity - occupied),
         acceptingMode,
-        waitlistCount: waitlistByClass.get(klass.id) ?? 0,
+        waitlistCount: queued,
+        // A paróquia ligou a leitura dos documentos por IA: a inscrição mostra
+        // a opção (desmarcada) e manda aiDocCheckConsent
+        aiDocCheckAvailable: !!klass.community.parish?.catechesisAiDocCheck,
       };
     });
   }
@@ -2075,12 +2270,19 @@ export class CatechesisService {
       newChild?: { fullName: string; birthDate?: string };
       consentGiven: boolean;
       imageConsent?: boolean;
+      aiDocCheckConsent?: boolean;
     },
     user: CurrentUser,
   ) {
     if (dto.consentGiven !== true) {
       throw new BadRequestException('O consentimento (LGPD) é obrigatório para a inscrição');
     }
+    if (dto.aiDocCheckConsent !== undefined && dto.aiDocCheckConsent !== null && typeof dto.aiDocCheckConsent !== 'boolean') {
+      throw new BadRequestException('Leitura dos documentos por IA: responda autorizo (true) ou não autorizo (false)');
+    }
+    // Leitura dos documentos por IA: opção EXPLÍCITA, desmarcada por padrão
+    // (o app 1.2.0 não manda o campo → conferência manual)
+    const aiDocCheckAnswer = typeof dto.aiDocCheckConsent === 'boolean' ? dto.aiDocCheckConsent : null;
     // Uso de imagem: resposta EXPLÍCITA (autorizo/não autorizo) — negar não
     // impede a inscrição, mas a equipe precisa saber quem não pode aparecer.
     // Apps antigos não enviam o campo: a matrícula fica "não respondido" (null)
@@ -2142,10 +2344,14 @@ export class CatechesisService {
       // Turma cheia: FILA DE ESPERA (padrão — a coordenação aceita abrindo
       // +1 vaga, ou recusa) ou BLOQUEIO, conforme o parâmetro da turma
       let waitlist = false;
+      let classFull = false;
       if (klass.capacity !== null) {
-        const occupied = await tx.catechesisEnrollment.count({
-          where: this.occupiedSeatsWhere(klass.id),
-        });
+        const [occupied, queued] = await Promise.all([
+          tx.catechesisEnrollment.count({ where: this.occupiedSeatsWhere(klass.id) }),
+          tx.catechesisEnrollment.count({
+            where: { classId: klass.id, status: 'WAITLISTED', member: { deletedAt: null } },
+          }),
+        ]);
         if (occupied >= klass.capacity) {
           if (klass.fullBehavior === 'BLOCK') {
             throw new BadRequestException(
@@ -2153,21 +2359,30 @@ export class CatechesisService {
             );
           }
           waitlist = true;
+          classFull = true;
+        } else if (queued > 0) {
+          // Vaga que abriu (recusa/transferência) é de quem já está na fila:
+          // quem chega agora entra no fim dela, não fura a ordem de chegada
+          waitlist = true;
         }
       }
 
       // Quem será matriculado: eu, um dependente meu, ou um filho novo
       let targetMemberId: string;
       if (newChild) {
-        // Dedup: reaproveita dependente já cadastrado com o mesmo nome
-        const existingChild = await tx.member.findFirst({
-          where: {
-            responsibleId: myMember.id,
-            deletedAt: null,
-            fullName: { equals: newChild.fullName, mode: 'insensitive' },
-          },
-          select: { id: true },
+        // Dedup: reaproveita dependente já cadastrado com o mesmo nome — sem
+        // acento, caixa e partículas ("Joao Pedro Silva" = "João Pedro da
+        // Silva"); senão a reinscrição criava outra ficha e o histórico
+        // (batismo, presença, documentos) ficava na antiga
+        const wantedName = CatechesisService.nameTokens(newChild.fullName).join(' ');
+        const dependents = await tx.member.findMany({
+          where: { responsibleId: myMember.id, deletedAt: null },
+          select: { id: true, fullName: true },
+          orderBy: { createdAt: 'asc' },
         });
+        const existingChild = dependents.find(
+          (dependent) => CatechesisService.nameTokens(dependent.fullName).join(' ') === wantedName,
+        );
         if (existingChild) {
           targetMemberId = existingChild.id;
         } else {
@@ -2219,6 +2434,9 @@ export class CatechesisService {
       const imageAnswer = selfNeedsGuardian
         ? { imageConsent: null, imageConsentAt: null, imageConsentByUserId: null }
         : { imageConsent, imageConsentAt, imageConsentByUserId };
+      // A autorização da IA é de quem responde o termo: do menor não vale
+      const aiDocCheck =
+        selfNeedsGuardian || aiDocCheckAnswer === null ? null : { aiDocCheckConsentAt: aiDocCheckAnswer ? new Date() : null };
       if (targetMemberId !== myMember.id) {
         await this.recordDependentConsents(tx, targetMemberId, user.id, { dataProcessing: true, imageConsent });
       }
@@ -2278,9 +2496,10 @@ export class CatechesisService {
             waitlistedAt: waitlist ? new Date() : null,
             ...guardianConsent,
             ...(imageAnswer.imageConsent === null ? {} : imageAnswer),
+            ...(aiDocCheck ?? {}),
           },
         });
-        return { enrollment, targetMemberId };
+        return { enrollment, targetMemberId, selfNeedsGuardian, classFull };
       }
       const enrollment = await tx.catechesisEnrollment.create({
         data: {
@@ -2291,11 +2510,12 @@ export class CatechesisService {
           waitlistedAt: waitlist ? new Date() : null,
           ...imageAnswer,
           ...guardianConsent,
+          ...(aiDocCheck ?? {}),
         },
       });
-      return { enrollment, targetMemberId };
+      return { enrollment, targetMemberId, selfNeedsGuardian, classFull };
     });
-    const { enrollment, targetMemberId } = applied;
+    const { enrollment, targetMemberId, selfNeedsGuardian, classFull } = applied;
     const pendingDocuments = enrollment.pendingDocuments;
 
     await this.auditService.log({
@@ -2323,7 +2543,9 @@ export class CatechesisService {
           NotificationType.CATECHESIS,
           enrollment.status === 'WAITLISTED' ? 'Fila de espera na catequese' : 'Nova inscrição na catequese',
           enrollment.status === 'WAITLISTED'
-            ? `${applicant?.fullName ?? 'Um catequizando'} entrou na FILA DE ESPERA da ${klass.name} (turma cheia) — aceite abre +1 vaga.`
+            ? classFull
+              ? `${applicant?.fullName ?? 'Um catequizando'} entrou na FILA DE ESPERA da ${klass.name} (turma cheia) — aceite abre +1 vaga.`
+              : `${applicant?.fullName ?? 'Um catequizando'} entrou na FILA DE ESPERA da ${klass.name} — a turma tem vaga, mas há gente na frente na fila.`
             : `${applicant?.fullName ?? 'Um catequizando'} se inscreveu na ${klass.name} — aguardando aprovação.`,
           { kind: 'application', classId: klass.id, enrollmentId: enrollment.id },
         );
@@ -2332,7 +2554,11 @@ export class CatechesisService {
       // Aviso é conveniência
     }
 
-    return enrollment;
+    // consentPendingGuardian: inscrição pela própria conta de quem precisa de
+    // responsável (menor, responsável vinculado ou idade desconhecida) — o
+    // aceite e a imagem enviados não valem; o termo fica para o responsável
+    // ou para a equipe (papel). O app avisa em vez de prometer o termo feito
+    return { ...enrollment, consentPendingGuardian: selfNeedsGuardian };
   }
 
   /**
@@ -2398,7 +2624,7 @@ export class CatechesisService {
    */
   async recordEnrollmentConsent(
     enrollmentId: string,
-    dto: { consentGiven?: boolean; imageConsent?: boolean; paperSignedAt?: string },
+    dto: { consentGiven?: boolean; imageConsent?: boolean; paperSignedAt?: string; birthDate?: string; aiDocCheckConsent?: boolean },
     user: CurrentUser,
   ) {
     const enrollment = await this.prisma.catechesisEnrollment.findUnique({
@@ -2422,8 +2648,27 @@ export class CatechesisService {
       throw new BadRequestException('Uso de imagem: responda autorizo (true) ou não autorizo (false)');
     }
     const imageConsent = typeof dto?.imageConsent === 'boolean' ? dto.imageConsent : null;
+    if (dto?.aiDocCheckConsent !== undefined && typeof dto.aiDocCheckConsent !== 'boolean') {
+      throw new BadRequestException('Leitura dos documentos por IA: responda autorizo (true) ou não autorizo (false)');
+    }
+    const aiDocCheckConsent = typeof dto?.aiDocCheckConsent === 'boolean' ? dto.aiDocCheckConsent : null;
     const isFamily = this.guardianUserIds(enrollment.member).includes(user.id);
-    const needsGuardian = CatechesisService.needsGuardian(enrollment.member);
+    // O próprio catequizando sem responsável e com a idade desconhecida:
+    // informando o nascimento (adulto), passa a responder por si
+    const selfUnknownAge =
+      enrollment.member.userId === user.id &&
+      !enrollment.member.responsibleId &&
+      CatechesisService.unknownBirthYear(enrollment.member.birthDate);
+    let selfBirthDate: Date | null = null;
+    if (dto?.birthDate !== undefined && dto.birthDate !== null && dto.birthDate !== '') {
+      if (!selfUnknownAge) {
+        throw new BadRequestException(
+          'A data de nascimento só é pedida aqui a quem responde por si e está com o cadastro sem ela — para corrigir o cadastro, fale com a secretaria',
+        );
+      }
+      selfBirthDate = CatechesisService.parseSelfBirthDate(dto.birthDate, enrollment.member.birthDate);
+    }
+    const needsGuardian = selfBirthDate ? false : CatechesisService.needsGuardian(enrollment.member);
     // Contas cuja resposta vale como a da FAMÍLIA: o responsável (menor/
     // dependente) ou o próprio adulto sem responsável
     const familyUserIds = (needsGuardian ? [enrollment.member.responsible?.userId] : [enrollment.member.userId]).filter(
@@ -2439,17 +2684,38 @@ export class CatechesisService {
       // termo saía "do responsável" assinado pelo próprio menor
       if (!familyUserIds.includes(user.id)) {
         throw new ForbiddenException(
-          'O termo LGPD e o uso de imagem de menor (ou de quem tem responsável vinculado) são respondidos pelo responsável — peça que ele responda pela conta dele no app ou entregue o termo assinado à equipe da catequese',
+          selfUnknownAge
+            ? 'Seu cadastro está sem a data de nascimento — informe-a para responder o termo. Se você for menor de idade, quem responde é o seu responsável'
+            : 'O termo LGPD e o uso de imagem de menor (ou de quem tem responsável vinculado) são respondidos pelo responsável — peça que ele responda pela conta dele no app ou entregue o termo assinado à equipe da catequese',
         );
       }
       if (dto?.paperSignedAt !== undefined) {
         throw new BadRequestException('O termo em papel é lançado pela equipe da catequese');
       }
       if (dto?.consentGiven !== undefined && dto.consentGiven !== true) {
-        throw new BadRequestException('Para retirar o consentimento, use "Meus dados" ou fale com a secretaria');
+        throw new BadRequestException(
+          'Para retirar o consentimento, use Perfil → Privacidade no app (ou "Meus dados" no site) ou fale com a secretaria',
+        );
       }
-      if (dto?.consentGiven !== true && imageConsent === null) {
+      if (dto?.consentGiven !== true && imageConsent === null && aiDocCheckConsent === null) {
         throw new BadRequestException('Informe o aceite do termo e/ou a resposta sobre o uso de imagem');
+      }
+      if (aiDocCheckConsent !== null) {
+        // Retirar (false) vale para os próximos envios; o que já foi lido fica
+        Object.assign(data, { aiDocCheckConsentAt: aiDocCheckConsent ? now : null });
+      }
+      if (selfBirthDate) {
+        // Nascimento autodeclarado pelo próprio adulto (o cadastro estava sem
+        // ele): gravado antes do termo, auditado como tal
+        await this.prisma.member.update({ where: { id: enrollment.member.id }, data: { birthDate: selfBirthDate } });
+        await this.auditService.log({
+          actor: this.auditActor(user),
+          action: 'UPDATE',
+          entity: 'Member',
+          entityId: enrollment.member.id,
+          before: { birthDate: enrollment.member.birthDate ? enrollment.member.birthDate.toISOString() : null },
+          metadata: { fields: ['birthDate'], selfDeclared: true, via: 'catechesis-consent', enrollmentId },
+        });
       }
       const consenter = await this.prisma.member.findFirst({
         where: { userId: user.id, deletedAt: null },
@@ -2477,6 +2743,9 @@ export class CatechesisService {
       await this.assertCatechesisCoordination(enrollment.class.communityId, user);
       if (dto?.consentGiven !== undefined) {
         throw new BadRequestException('A equipe registra o termo em papel (paperSignedAt) — o aceite no app é do responsável');
+      }
+      if (aiDocCheckConsent !== null) {
+        throw new BadRequestException('A autorização da leitura dos documentos por IA é dada pela família, no app');
       }
       if (dto?.paperSignedAt === undefined && imageConsent === null) {
         throw new BadRequestException('Informe a data do termo assinado e/ou a resposta sobre o uso de imagem');
@@ -2548,6 +2817,7 @@ export class CatechesisService {
         guardianConsentAt: true,
         guardianConsentChannel: true,
         guardianConsentVersion: true,
+        aiDocCheckConsentAt: true,
       },
     });
     await this.auditService.log({
@@ -2559,6 +2829,7 @@ export class CatechesisService {
         channel: isFamily ? 'APP' : 'PAPER',
         guardianConsent: data.guardianConsentAt ? true : undefined,
         imageConsent: imageConsent ?? undefined,
+        aiDocCheckConsent: aiDocCheckConsent ?? undefined,
       },
     });
     return updated;
@@ -2582,7 +2853,15 @@ export class CatechesisService {
 
     // Pode ter sido matriculado noutra turma enquanto a inscrição aguardava —
     // checagem e escrita na MESMA transação, serializadas pelo lock do membro
-    const updated = await this.prisma.$transaction(async (tx) => {
+    const { updated, overrodeCapacity } = await this.prisma.$transaction(async (tx) => {
+      // Aceite da fila: trava a turma (antes do membro, mesma ordem da
+      // inscrição) para contar as vagas ocupadas sem corrida
+      let capacity: number | null = null;
+      if (fromWaitlist) {
+        const [fresh] = await tx.$queryRaw<Array<{ capacity: number | null }>>`
+          SELECT capacity FROM catechesis_classes WHERE id = ${enrollment.class.id} FOR UPDATE`;
+        capacity = fresh?.capacity ?? null;
+      }
       await this.lockMembers(tx, [enrollment.memberId]);
       const concurrentActive = await tx.catechesisEnrollment.findFirst({
         where: {
@@ -2598,10 +2877,13 @@ export class CatechesisService {
           `Este catequizando já está matriculado na ${concurrentActive.class.name} (${concurrentActive.class.year}) — recuse esta inscrição ou transfira-o de turma`,
         );
       }
+      // Aceite da FILA DE ESPERA é decisão consciente da coordenação: entra
+      // mesmo com a turma cheia (+1 vaga acima do limite, auditado). Fila com
+      // vaga livre (a vaga era da fila) não estoura nada
+      const full =
+        capacity !== null && (await tx.catechesisEnrollment.count({ where: this.occupiedSeatsWhere(enrollment.class.id) })) >= capacity;
       // Compare-and-set: aprovar só o que AINDA aguarda (aprovação dupla ou
-      // corrida com recusa/conclusão não sobrescreve estado). Aceite da FILA
-      // DE ESPERA é decisão consciente da coordenação: entra mesmo com a
-      // turma cheia (+1 vaga acima do limite, auditado).
+      // corrida com recusa/conclusão não sobrescreve estado)
       const guarded = await tx.catechesisEnrollment.updateMany({
         where: { id: enrollmentId, status: { in: ['PENDING_APPROVAL', 'WAITLISTED'] } },
         data: { status: 'ACTIVE', waitlistedAt: null },
@@ -2611,14 +2893,17 @@ export class CatechesisService {
       }
       // Vaga garantida aqui: as filas do membro nas OUTRAS turmas encerram
       await this.clearOtherWaitlists(tx, [enrollment.memberId], enrollment.class.id);
-      return tx.catechesisEnrollment.findUnique({ where: { id: enrollmentId } });
+      return {
+        updated: await tx.catechesisEnrollment.findUnique({ where: { id: enrollmentId } }),
+        overrodeCapacity: full,
+      };
     });
     await this.auditService.log({
       actor: this.auditActor(user),
       action: 'UPDATE',
       entity: 'CatechesisEnrollment',
       entityId: enrollmentId,
-      metadata: { approved: true, ...(fromWaitlist ? { fromWaitlist: true, overrodeCapacity: true } : {}) },
+      metadata: { approved: true, ...(fromWaitlist ? { fromWaitlist: true, overrodeCapacity } : {}) },
     });
     try {
       const userIds = this.guardianUserIds(enrollment.member);
@@ -2629,6 +2914,8 @@ export class CatechesisService {
           'Matrícula aprovada 🎉',
           `${enrollment.member.fullName} foi aprovado(a) na ${enrollment.class.name}. Bem-vindo(a)!`,
           { kind: 'approved', classId: enrollment.class.id, enrollmentId },
+          // Resposta ao pedido da própria família: o opt-out de comunicações não corta
+          { essential: true },
         );
       }
     } catch (error) {
@@ -2701,10 +2988,12 @@ export class CatechesisService {
               where: { memberId: memberInfo.id, isActive: true },
               data: { isActive: false, leftAt: new Date() },
             }),
-            // Binários de documentos enviados morrem junto (retenção mínima)
+            // Binários de documentos enviados morrem junto (retenção mínima),
+            // e também o que a conferência automática LEU deles (nome e
+            // nascimento extraídos, citados nas notas)
             this.prisma.catechesisDocument.updateMany({
               where: { enrollment: { memberId: memberInfo.id } },
-              data: { data: null },
+              data: { data: null, autoCheckNotes: null, extractedName: null, extractedBirthDate: null },
             }),
           ]);
           await this.auditService.log({
@@ -2736,6 +3025,7 @@ export class CatechesisService {
           'Inscrição não aprovada',
           `A inscrição de ${enrollment.member.fullName} na ${enrollment.class.name} não foi aprovada${reason?.trim() ? `: ${reason.trim()}` : ''}. Procure a secretaria para orientações.`,
           { kind: 'rejected', classId: enrollment.class.id, enrollmentId },
+          { essential: true },
         );
       }
     } catch (error) {
@@ -3061,14 +3351,13 @@ export class CatechesisService {
   // ===== ENCONTROS E CHAMADA =====
 
   /**
-   * Meia-noite UTC do dia civil LOCAL do servidor (TZ do público, ex.:
-   * America/Sao_Paulo). As sessões guardam date-only como 00:00Z — comparar
-   * com meia-noite local direto (setHours) marcaria o encontro de HOJE como
-   * passado e calaria os avisos às famílias.
+   * Meia-noite UTC do dia civil de HOJE em Brasília. As sessões guardam
+   * date-only como 00:00Z — comparar com meia-noite local direto (setHours)
+   * marcaria o encontro de HOJE como passado e calaria os avisos às famílias.
+   * O dia vem do fuso do público, não do TZ do processo.
    */
   private startOfTodayUtc(): Date {
-    const now = new Date();
-    return new Date(Date.UTC(now.getFullYear(), now.getMonth(), now.getDate()));
+    return new Date(`${todayCivil()}T00:00:00Z`);
   }
 
   /**
@@ -3118,7 +3407,10 @@ export class CatechesisService {
       where: { classId, date: { gte: date, lt: new Date(date.getTime() + 24 * 60 * 60 * 1000) } },
       select: { id: true },
     });
-    if (clash) throw new ConflictException('Já existe um encontro nesta data');
+    // `sessionId`: a tela abre a chamada do encontro que já existe
+    if (clash) {
+      throw new ConflictException({ message: 'Já existe um encontro nesta data', code: 'SESSION_EXISTS', sessionId: clash.id });
+    }
     const sessionCount = await this.prisma.catechesisSession.count({ where: { classId } });
     if (sessionCount >= 500) {
       throw new BadRequestException('Limite de encontros da turma atingido — fale com o suporte');
@@ -3139,7 +3431,7 @@ export class CatechesisService {
     if (session.date.getTime() >= this.startOfTodayUtc().getTime() && (await this.sessionNoticeAllowed(classId))) {
       try {
         const enrollments = await this.prisma.catechesisEnrollment.findMany({
-          where: { classId, status: 'ACTIVE' },
+          where: { classId, status: 'ACTIVE', member: { deletedAt: null } },
           select: {
             member: {
               select: { userId: true, responsible: { select: { userId: true } } },
@@ -3342,6 +3634,8 @@ export class CatechesisService {
       `Aviso da catequese — ${enrollment.class.name}`,
       text,
       { kind: 'family-message', enrollmentId, classId: enrollment.classId },
+      // Aviso da equipe a UMA família (não é difusão): passa pelo opt-out
+      { essential: true },
     );
     await this.auditService.log({
       actor: this.auditActor(user),
@@ -3382,9 +3676,10 @@ export class CatechesisService {
     // Estado anterior: aviso de falta só quando a marcação MUDA para ausente
     const previous = await this.prisma.catechesisAttendance.findMany({
       where: { sessionId, enrollmentId: { in: requestedIds } },
-      select: { enrollmentId: true, present: true, late: true },
+      select: { enrollmentId: true, present: true, late: true, justified: true },
     });
     const previousByEnrollment = new Map(previous.map((a) => [a.enrollmentId, a.present]));
+    const previouslyJustified = new Set(previous.filter((a) => a.justified).map((a) => a.enrollmentId));
 
     const becameAbsent: string[] = [];
     const justifiedByEnrollment = new Map<string, boolean>();
@@ -3405,8 +3700,13 @@ export class CatechesisService {
         const late = entry.late === true;
         const present = entry.present || late;
         // Justificada só existe na falta; sair de justificada apaga o motivo e
-        // o atestado (o anexo pertence à falta justificada)
-        const justified = !present && entry.justified === true;
+        // o atestado (o anexo pertence à falta justificada). Só um `justified:
+        // false` EXPLÍCITO tira a justificativa de quem continua faltando:
+        // cliente que nem envia o campo (chamada por encontro do painel)
+        // reenviava a falta justificada como falta comum e apagava o atestado
+        const keepsJustification =
+          entry.justified === undefined && previouslyJustified.has(entry.enrollmentId);
+        const justified = !present && (entry.justified === true || keepsJustification);
         justifiedByEnrollment.set(entry.enrollmentId, justified);
         const wasPresent = previousByEnrollment.get(entry.enrollmentId);
         if (!present && wasPresent !== false) {
@@ -3439,15 +3739,17 @@ export class CatechesisService {
                 enrollmentId: entry.enrollmentId,
                 present: entry.present || entry.late === true,
                 late: entry.late === true,
-                justified: !(entry.present || entry.late === true) && entry.justified === true,
+                justified: justifiedByEnrollment.get(entry.enrollmentId) === true,
               },
         ),
       },
     });
 
-    // Aviso de falta só para encontros de HOJE/futuros — backfill de chamadas
-    // históricas não deve gerar rajada de pushes com datas antigas.
-    const notifyAbsence = session.date.getTime() >= this.startOfTodayUtc().getTime();
+    // Aviso de falta só para o encontro de HOJE (dia civil de Brasília):
+    // backfill de chamadas históricas não gera rajada de pushes com datas
+    // antigas, e a chamada aberta por engano num encontro FUTURO não avisa a
+    // família de uma falta num encontro que nem aconteceu
+    const notifyAbsence = session.date.toISOString().slice(0, 10) === todayCivil();
 
     // Aviso de falta às famílias (best-effort)
     if (becameAbsent.length && notifyAbsence) {
@@ -3479,6 +3781,7 @@ export class CatechesisService {
               ? `A falta de ${enrollment.member.fullName} no encontro de ${dayLabel} (${enrollment.class.name}) foi registrada como justificada.`
               : `${enrollment.member.fullName} não esteve no encontro de ${dayLabel} (${enrollment.class.name}).`,
             { kind: 'absence', classId: enrollment.class.id, sessionId },
+            { essential: true },
           );
         }
       } catch (error) {
@@ -3526,6 +3829,7 @@ export class CatechesisService {
             'Documentos pendentes na catequese',
             `${enrollment.member.fullName} (${enrollment.class.name}): ${normalized}. Fale com a secretaria para regularizar.`,
             { kind: 'documents', classId: enrollment.class.id, enrollmentId },
+            { essential: true },
           );
         }
       } catch (error) {
@@ -3560,7 +3864,7 @@ export class CatechesisService {
       authorEntities: BROADCAST_AUTHOR_ENTITIES,
     });
     const enrollments = await this.prisma.catechesisEnrollment.findMany({
-      where: { classId, status: 'ACTIVE' },
+      where: { classId, status: 'ACTIVE', member: { deletedAt: null } },
       select: {
         member: { select: { userId: true, responsible: { select: { userId: true } } } },
       },
@@ -3594,6 +3898,9 @@ export class CatechesisService {
     if (!member) return [];
     // Menor (ou quem tem responsável) não responde o próprio termo/imagem
     const selfAnswersConsent = !CatechesisService.needsGuardian(member);
+    // Sem responsável e sem nascimento (ou só dia/mês): informando a data no
+    // PATCH consent (`birthDate`), o adulto passa a responder por si
+    const selfNeedsBirthDate = !member.responsibleId && CatechesisService.unknownBirthYear(member.birthDate);
 
     const familyEnrollments = await this.prisma.catechesisEnrollment.findMany({
       where: {
@@ -3609,7 +3916,7 @@ export class CatechesisService {
         class: {
           include: {
             stage: { select: { id: true, name: true, sacramentType: true, color: true } },
-            community: { select: { id: true, name: true } },
+            community: { select: { id: true, name: true, parish: { select: { catechesisAiDocCheck: true } } } },
           },
         },
         attendances: {
@@ -3720,6 +4027,11 @@ export class CatechesisService {
         // Esta conta pode responder o termo/imagem? (o menor vê, mas quem
         // responde é o responsável — o PATCH consent devolve 403)
         canAnswerConsent: enrollment.member.id === member.id ? selfAnswersConsent : true,
+        consentNeedsBirthDate: enrollment.member.id === member.id && selfNeedsBirthDate,
+        // Leitura dos documentos por IA: a paróquia ligou a opção? a família
+        // autorizou nesta matrícula? (resposta pelo PATCH consent, aiDocCheckConsent)
+        aiDocCheckAvailable: !!enrollment.class.community.parish?.catechesisAiDocCheck,
+        aiDocCheckConsent: !!enrollment.aiDocCheckConsentAt,
         documents: enrollment.documents,
         assessmentsCount: enrollment._count.assessments,
         unreadMessages: enrollment._count.messages,
@@ -3733,7 +4045,7 @@ export class CatechesisService {
           time: enrollment.class.time,
           room: enrollment.class.room,
           stage: enrollment.class.stage,
-          community: enrollment.class.community,
+          community: { id: enrollment.class.community.id, name: enrollment.class.community.name },
         },
         nextSession:
           enrollment.status === 'REJECTED' ? null : nextByClass.get(enrollment.classId) ?? null,
@@ -4007,6 +4319,240 @@ export class CatechesisService {
       metadata: { batchComplete: { requested: ids.length, completed, sacraments, skipped: skipped.length } },
     });
     return { requested: ids.length, completed, sacraments, skipped };
+  }
+
+  /** Motivo opcional (desistência/cancelamento): texto limpo de até 300 caracteres. */
+  private parseOptionalReason(raw: unknown): string | null {
+    if (raw === undefined || raw === null || raw === '') return null;
+    if (typeof raw !== 'string') throw new BadRequestException('Motivo inválido — informe um texto');
+    const clean = raw.replace(/[\p{Cc}\p{Cf}]/gu, ' ').replace(/\s+/g, ' ').trim();
+    if (clean.length > 300) throw new BadRequestException('O motivo deve ter no máximo 300 caracteres');
+    return clean || null;
+  }
+
+  /**
+   * Das matrículas DESISTENTES informadas, as que nunca chegaram a ser
+   * matrícula: a última desistência/cancelamento auditado partiu de
+   * PENDING_APPROVAL ou WAITLISTED. Sem registro na auditoria, conta como
+   * desistência de verdade.
+   */
+  private async dropoutsNeverEnrolled(enrollmentIds: string[]): Promise<Set<string>> {
+    const never = new Set<string>();
+    if (!enrollmentIds.length) return never;
+    const logs = await this.prisma.auditLog.findMany({
+      where: { entity: 'CatechesisEnrollment', entityId: { in: enrollmentIds }, action: 'UPDATE' },
+      select: { entityId: true, metadata: true },
+      orderBy: { createdAt: 'desc' },
+    });
+    const seen = new Set<string>();
+    for (const log of logs) {
+      const meta = log.metadata as Record<string, unknown> | null;
+      if (!log.entityId || seen.has(log.entityId) || !meta || (meta.droppedOut !== true && meta.cancelledByFamily !== true)) {
+        continue;
+      }
+      seen.add(log.entityId);
+      if (meta.from === 'PENDING_APPROVAL' || meta.from === 'WAITLISTED') never.add(log.entityId);
+    }
+    return never;
+  }
+
+  /**
+   * Desistência registrada pela coordenação da catequese: a matrícula ativa
+   * (ou a inscrição pendente/na fila) vira DESISTENTE — sai da chamada, dos
+   * avisos e das cobranças; histórico de presença e pagamentos fica. Sem aviso
+   * automático à família. A rematrícula reativa o mesmo registro.
+   */
+  async dropOutEnrollment(enrollmentId: string, rawReason: unknown, user: CurrentUser) {
+    const reason = this.parseOptionalReason(rawReason);
+    const enrollment = await this.prisma.catechesisEnrollment.findUnique({
+      where: { id: enrollmentId },
+      include: { class: { select: { id: true, communityId: true } } },
+    });
+    if (!enrollment) throw new NotFoundException('Matrícula não encontrada');
+    await this.assertCatechesisCoordination(enrollment.class.communityId, user);
+    const allowed = ['ACTIVE', 'PENDING_APPROVAL', 'WAITLISTED'];
+    if (!allowed.includes(enrollment.status)) {
+      throw new BadRequestException('Só matrícula ativa, aguardando aprovação ou na fila de espera pode virar desistência');
+    }
+    const updated = await this.prisma.$transaction(async (tx) => {
+      await this.lockMembers(tx, [enrollment.memberId]);
+      // Compare-and-set: conclusão/transferência concorrente não é sobrescrita
+      const guarded = await tx.catechesisEnrollment.updateMany({
+        where: { id: enrollmentId, status: { in: allowed as any } },
+        data: { status: 'DROPPED_OUT', waitlistedAt: null, rejectionReason: reason },
+      });
+      if (guarded.count === 0) {
+        throw new BadRequestException('A matrícula mudou de situação enquanto você registrava — atualize a tela');
+      }
+      return tx.catechesisEnrollment.findUnique({ where: { id: enrollmentId } });
+    });
+    await this.auditService.log({
+      actor: this.auditActor(user),
+      action: 'UPDATE',
+      entity: 'CatechesisEnrollment',
+      entityId: enrollmentId,
+      metadata: { droppedOut: true, from: enrollment.status, reason },
+    });
+    return updated;
+  }
+
+  /**
+   * A FAMÍLIA cancela a própria inscrição que ainda aguarda aprovação ou está
+   * na fila de espera (matrícula já aprovada é desistência, com a coordenação).
+   * Fica como DESISTENTE (sai da tela da família e libera a fila); a equipe
+   * da turma é avisada. Uma nova inscrição depois reativa o registro.
+   */
+  async cancelApplication(enrollmentId: string, rawReason: unknown, user: CurrentUser) {
+    const reason = this.parseOptionalReason(rawReason);
+    const enrollment = await this.prisma.catechesisEnrollment.findUnique({
+      where: { id: enrollmentId },
+      include: {
+        class: { select: { id: true, name: true, communityId: true } },
+        member: { select: { fullName: true, userId: true, deletedAt: true, responsible: { select: { userId: true } } } },
+      },
+    });
+    if (!enrollment || enrollment.member.deletedAt || !this.guardianUserIds(enrollment.member).includes(user.id)) {
+      throw new NotFoundException('Inscrição não encontrada');
+    }
+    const cancellable = ['PENDING_APPROVAL', 'WAITLISTED'];
+    if (!cancellable.includes(enrollment.status)) {
+      throw new BadRequestException(
+        enrollment.status === 'ACTIVE'
+          ? 'A matrícula já foi aprovada — para sair da turma, fale com a coordenação da catequese'
+          : 'Esta inscrição não está mais aguardando aprovação',
+      );
+    }
+    const updated = await this.prisma.$transaction(async (tx) => {
+      await this.lockMembers(tx, [enrollment.memberId]);
+      const guarded = await tx.catechesisEnrollment.updateMany({
+        where: { id: enrollmentId, status: { in: cancellable as any } },
+        data: { status: 'DROPPED_OUT', waitlistedAt: null, rejectionReason: reason },
+      });
+      if (guarded.count === 0) {
+        throw new BadRequestException('Esta inscrição não está mais aguardando aprovação — atualize a tela');
+      }
+      return tx.catechesisEnrollment.findUnique({ where: { id: enrollmentId } });
+    });
+    await this.auditService.log({
+      actor: this.auditActor(user),
+      action: 'UPDATE',
+      entity: 'CatechesisEnrollment',
+      entityId: enrollmentId,
+      metadata: { cancelledByFamily: true, from: enrollment.status, reason },
+    });
+    try {
+      const teamIds = (await this.classTeamUserIds(enrollment.classId, enrollment.class.communityId)).filter(
+        (id) => id !== user.id,
+      );
+      if (teamIds.length) {
+        await this.notificationsService.notifyUsers(
+          teamIds,
+          NotificationType.CATECHESIS,
+          'Inscrição cancelada pela família',
+          `A família cancelou a inscrição de ${enrollment.member.fullName} na ${enrollment.class.name}.`,
+          { kind: 'application-cancelled', classId: enrollment.classId, enrollmentId },
+        );
+      }
+    } catch (error) {
+      // Aviso é conveniência
+    }
+    return updated;
+  }
+
+  /**
+   * Desfaz uma conclusão feita por engano (coordenação): a matrícula volta a
+   * ATIVA e o registro INFORMADO "Concluído na catequese" gerado por ESTA
+   * conclusão (mesmo tipo e data, ainda informado) é apagado. Assento (RECORD)
+   * nunca é tocado; quem já foi renovado para outra turma não reabre.
+   */
+  async reopenEnrollment(enrollmentId: string, user: CurrentUser) {
+    const enrollment = await this.prisma.catechesisEnrollment.findUnique({
+      where: { id: enrollmentId },
+      include: {
+        class: {
+          select: { id: true, communityId: true, deletedAt: true, status: true, stage: { select: { name: true, sacramentType: true } } },
+        },
+      },
+    });
+    if (!enrollment || enrollment.class.deletedAt) throw new NotFoundException('Matrícula não encontrada');
+    await this.assertCatechesisCoordination(enrollment.class.communityId, user);
+    if (enrollment.status !== 'COMPLETED') {
+      throw new BadRequestException('Só uma matrícula concluída pode ser reaberta');
+    }
+    const closedClassMessage = 'Esta turma está encerrada — reabra a turma antes de reabrir a conclusão';
+    if (enrollment.class.status === 'INACTIVE') throw new BadRequestException(closedClassMessage);
+    const { sacramentType, name: stageName } = enrollment.class.stage;
+    const result = await this.prisma.$transaction(async (tx) => {
+      // Mesma trava do encerramento da turma (antes do membro, como na
+      // inscrição): turma encerrada não ganha catequizando ativo
+      const [freshClass] = await tx.$queryRaw<Array<{ status: string }>>`
+        SELECT status FROM catechesis_classes WHERE id = ${enrollment.class.id} FOR UPDATE`;
+      if (freshClass?.status === 'INACTIVE') throw new BadRequestException(closedClassMessage);
+      await this.lockMembers(tx, [enrollment.memberId]);
+      // Uma matrícula efetiva por vez: renovado (ou matriculado em outra
+      // turma) depois da conclusão não volta para esta
+      const elsewhere = await tx.catechesisEnrollment.findFirst({
+        where: {
+          memberId: enrollment.memberId,
+          status: { in: ['ACTIVE', 'PENDING_APPROVAL'] },
+          classId: { not: enrollment.classId },
+          class: { deletedAt: null },
+        },
+        include: { class: { select: { name: true, year: true } } },
+      });
+      if (elsewhere) {
+        throw new BadRequestException(
+          `Este catequizando já está na ${elsewhere.class.name} (${elsewhere.class.year}) — resolva essa matrícula antes de reabrir a conclusão`,
+        );
+      }
+      const guarded = await tx.catechesisEnrollment.updateMany({
+        where: { id: enrollmentId, status: 'COMPLETED' },
+        data: { status: 'ACTIVE', completedAt: null },
+      });
+      if (guarded.count === 0) {
+        throw new BadRequestException('Só uma matrícula concluída pode ser reaberta');
+      }
+      let removedSacramentId: string | null = null;
+      if (sacramentType && enrollment.completedAt) {
+        const informed = await tx.sacrament.findFirst({
+          where: {
+            memberId: enrollment.memberId,
+            type: sacramentType,
+            recordKind: SacramentRecordKind.INFORMED,
+            date: enrollment.completedAt,
+            notes: `Concluído na catequese: ${stageName}`,
+          },
+          select: { id: true },
+        });
+        if (informed) {
+          // Compare-and-set: se a secretaria lavrou o assento nesse meio-tempo
+          // (INFORMED → RECORD), nada é apagado
+          const removed = await tx.sacrament.deleteMany({
+            where: { id: informed.id, recordKind: SacramentRecordKind.INFORMED },
+          });
+          if (removed.count) removedSacramentId = informed.id;
+        }
+      }
+      const reopened = await tx.catechesisEnrollment.findUnique({ where: { id: enrollmentId } });
+      return { reopened, removedSacramentId };
+    });
+    await this.auditService.log({
+      actor: this.auditActor(user),
+      action: 'UPDATE',
+      entity: 'CatechesisEnrollment',
+      entityId: enrollmentId,
+      metadata: { reopened: true, completedAt: enrollment.completedAt, removedSacramentId: result.removedSacramentId },
+    });
+    if (result.removedSacramentId) {
+      await this.auditService.log({
+        actor: this.auditActor(user),
+        action: 'DELETE',
+        entity: 'Sacrament',
+        entityId: result.removedSacramentId,
+        metadata: { reason: 'catechesis-completion-reopened', enrollmentId, recordKind: 'INFORMED' },
+      });
+    }
+    return { ...result.reopened, removedSacramentId: result.removedSacramentId };
   }
 
   // ===== PAPELADA DA SECRETARIA (Fase 4) =====
@@ -4307,7 +4853,7 @@ export class CatechesisService {
     if (upcoming.length && (await this.sessionNoticeAllowed(classId))) {
       try {
         const enrollments = await this.prisma.catechesisEnrollment.findMany({
-          where: { classId, status: 'ACTIVE' },
+          where: { classId, status: 'ACTIVE', member: { deletedAt: null } },
           select: {
             member: { select: { userId: true, responsible: { select: { userId: true } } } },
           },
@@ -4467,6 +5013,18 @@ export class CatechesisService {
     return this.getClassDocRequirements(classId, user);
   }
 
+  /** Documentos só entram em matrícula ativa ou aguardando aprovação. */
+  private static assertAcceptsDocuments(status: string) {
+    if (status === 'ACTIVE' || status === 'PENDING_APPROVAL') return;
+    if (status === 'WAITLISTED') {
+      // Fila de espera não guarda documento de criança que talvez nem entre
+      throw new BadRequestException(
+        'Inscrição na fila de espera: os documentos serão pedidos quando a vaga for confirmada',
+      );
+    }
+    throw new BadRequestException('Documentos só podem ser enviados para matrículas ativas ou aguardando aprovação');
+  }
+
   /** Nome de documento limpo: sem caracteres de controle/quebras (o kind entra
    * em prompts e telas — controle facilitaria injeção e quebraria layout). */
   private static cleanKind(value: unknown): string {
@@ -4518,9 +5076,7 @@ export class CatechesisService {
     }
 
     const enrollment = await this.loadEnrollmentForDocument(enrollmentId, user);
-    if (enrollment.status !== 'ACTIVE' && enrollment.status !== 'PENDING_APPROVAL') {
-      throw new BadRequestException('Documentos só podem ser enviados para matrículas ativas ou aguardando aprovação');
-    }
+    CatechesisService.assertAcceptsDocuments(enrollment.status);
     const requirement = await this.findDocRequirement(enrollment.class.id, kind);
     if (!requirement) {
       throw new BadRequestException('Este documento não está na lista da turma — envie o arquivo ou fale com a coordenação');
@@ -4677,6 +5233,55 @@ export class CatechesisService {
   }
 
   /**
+   * A conferência por IA manda o documento (certidão de criança, com nome e
+   * nascimento) a um provedor nos Estados Unidos: só roda quando a PARÓQUIA
+   * ligou o recurso (Parish.catechesisAiDocCheck, padrão desligado) E a
+   * família autorizou na matrícula (aiDocCheckConsentAt) — LGPD arts. 14 e 33.
+   * Devolve o motivo de NÃO rodar (vira a nota da conferência) ou null.
+   */
+  static aiDocCheckBlockedReason(parishEnabled: boolean | null | undefined, consentAt: Date | null | undefined): string | null {
+    if (!parishEnabled) return 'Conferência automática desligada nesta paróquia — confira manualmente';
+    if (!consentAt) return 'Conferência manual — a família não autorizou a leitura por IA';
+    return null;
+  }
+
+  /** Paróquia da opção de IA: a própria (pároco) ou a informada, no escopo de quem pede. */
+  private async loadAiDocCheckParish(user: CurrentUser, parishId?: string) {
+    const targetId = typeof parishId === 'string' && parishId.trim() ? parishId.trim() : user.parishId;
+    if (!targetId) throw new BadRequestException('Informe a paróquia');
+    if (!(await this.hierarchyService.canManageParish(user.id, targetId))) {
+      throw new ForbiddenException('Somente a administração desta paróquia altera esta opção');
+    }
+    const parish = await this.prisma.parish.findUnique({
+      where: { id: targetId },
+      select: { id: true, catechesisAiDocCheck: true },
+    });
+    if (!parish) throw new NotFoundException('Paróquia não encontrada');
+    return parish;
+  }
+
+  async getAiDocCheckSetting(user: CurrentUser, parishId?: string) {
+    const parish = await this.loadAiDocCheckParish(user, parishId);
+    return { parishId: parish.id, enabled: parish.catechesisAiDocCheck };
+  }
+
+  async setAiDocCheckSetting(enabled: boolean, user: CurrentUser, parishId?: string) {
+    const parish = await this.loadAiDocCheckParish(user, parishId);
+    if (parish.catechesisAiDocCheck !== enabled) {
+      await this.prisma.parish.update({ where: { id: parish.id }, data: { catechesisAiDocCheck: enabled } });
+      await this.auditService.log({
+        actor: this.auditActor(user),
+        action: 'UPDATE',
+        entity: 'Parish',
+        entityId: parish.id,
+        before: { catechesisAiDocCheck: parish.catechesisAiDocCheck },
+        metadata: { fields: ['catechesisAiDocCheck'], catechesisAiDocCheck: enabled },
+      });
+    }
+    return { parishId: parish.id, enabled };
+  }
+
+  /**
    * Conferência automática (best-effort, assíncrona): a IA lê o arquivo e o
    * resultado (tipo do documento, nome e nascimento x cadastro) fica gravado
    * como APOIO à conferência humana — nunca aprova nem recusa sozinha.
@@ -4685,7 +5290,12 @@ export class CatechesisService {
     const document = await this.prisma.catechesisDocument.findUnique({
       where: { id: documentId },
       include: {
-        enrollment: { include: { member: { select: { fullName: true, birthDate: true } } } },
+        enrollment: {
+          include: {
+            member: { select: { fullName: true, birthDate: true } },
+            class: { select: { community: { select: { parish: { select: { catechesisAiDocCheck: true } } } } } },
+          },
+        },
       },
     });
     if (!document || !document.data || document.status !== 'SUBMITTED') return;
@@ -4696,7 +5306,13 @@ export class CatechesisService {
     let extractedBirthDate: Date | null = null;
     try {
       const apiKey = process.env.ANTHROPIC_API_KEY;
-      if (!apiKey) {
+      const blockedReason = CatechesisService.aiDocCheckBlockedReason(
+        document.enrollment.class.community.parish?.catechesisAiDocCheck,
+        document.enrollment.aiDocCheckConsentAt,
+      );
+      if (blockedReason) {
+        notes = blockedReason;
+      } else if (!apiKey) {
         notes = 'Conferência automática desativada (ANTHROPIC_API_KEY não configurada) — confira manualmente';
       } else {
         const result = await this.checkDocumentWithAI(
@@ -4872,10 +5488,12 @@ export class CatechesisService {
     }
 
     // Valores extraídos estruturados: o responsável pode corrigir o cadastro
-    // conforme o documento com um toque
-    const extractedName = String(parsed.nome).trim().slice(0, 120) || null;
+    // conforme o documento com um toque — só quando o documento É do tipo
+    // pedido (RG ou certidão de outra pessoa não renomeia o catequizando)
+    const typeOk = parsed.eh_do_tipo_esperado !== false;
+    const extractedName = typeOk ? String(parsed.nome).trim().slice(0, 120) || null : null;
     const validBirth = docBirth && /^\d{4}-\d{2}-\d{2}$/.test(docBirth) && !Number.isNaN(new Date(docBirth).getTime());
-    const extractedBirthDate = validBirth ? new Date(docBirth) : null;
+    const extractedBirthDate = typeOk && validBirth ? new Date(docBirth) : null;
 
     if (problems.length) {
       return { status: 'MISMATCH', notes: `⚠ ${problems.join('; ')}`, extractedName, extractedBirthDate };
@@ -4905,9 +5523,7 @@ export class CatechesisService {
 
     // Família do catequizando OU equipe da turma (guard já cobre os dois)
     const enrollment = await this.loadEnrollmentForDocument(enrollmentId, user);
-    if (enrollment.status !== 'ACTIVE' && enrollment.status !== 'PENDING_APPROVAL') {
-      throw new BadRequestException('Documentos só podem ser enviados para matrículas ativas ou aguardando aprovação');
-    }
+    CatechesisService.assertAcceptsDocuments(enrollment.status);
 
     // Substitui envio anterior do mesmo tipo ainda não conferido; índice único
     // parcial no banco garante 1 SUBMITTED por (matrícula, tipo) mesmo em corrida
@@ -5027,9 +5643,17 @@ export class CatechesisService {
         enrollment: {
           include: {
             member: {
-              select: { id: true, fullName: true, birthDate: true, userId: true, deletedAt: true, responsible: { select: { userId: true } } },
+              select: {
+                id: true,
+                fullName: true,
+                birthDate: true,
+                userId: true,
+                responsibleId: true,
+                deletedAt: true,
+                responsible: { select: { userId: true } },
+              },
             },
-            class: { select: { id: true } },
+            class: { select: { id: true, name: true, communityId: true } },
           },
         },
       },
@@ -5037,12 +5661,26 @@ export class CatechesisService {
     if (!document || document.enrollment.member.deletedAt) {
       throw new NotFoundException('Documento não encontrado');
     }
-    const isFamily = this.guardianUserIds(document.enrollment.member).includes(user.id);
+    const member = document.enrollment.member;
+    const isFamily = this.guardianUserIds(member).includes(user.id);
     if (!isFamily) {
       await this.assertClassOperationalAccess(document.enrollment.class.id, user);
+    } else if (member.userId === user.id && CatechesisService.needsGuardian(member)) {
+      // O cadastro de menor (ou de quem tem responsável) não é corrigido pela
+      // conta do próprio catequizando
+      throw new ForbiddenException(
+        'Quem corrige o cadastro de menor é o responsável ou a equipe da catequese',
+      );
     }
     if (document.status !== 'SUBMITTED') {
       throw new BadRequestException('Este documento já foi conferido — fale com a coordenação para corrigir o cadastro');
+    }
+    // Documento que nem é do tipo pedido (RG no lugar da certidão, certidão de
+    // outra pessoa) não serve de fonte para o cadastro
+    if (document.autoCheckNotes?.includes('parece ser "')) {
+      throw new BadRequestException(
+        'Este arquivo não parece ser o documento pedido — envie o documento certo ou peça à equipe da catequese para conferir',
+      );
     }
     const extractedName = document.extractedName ? CatechesisService.cleanKind(document.extractedName).slice(0, 120) : null;
     const extractedBirthDate = document.extractedBirthDate ?? null;
@@ -5050,7 +5688,6 @@ export class CatechesisService {
       throw new BadRequestException('A conferência automática não extraiu dados utilizáveis deste documento');
     }
 
-    const member = document.enrollment.member;
     const data: any = {};
     if (extractedName && extractedName.length >= 5 && extractedName !== member.fullName) data.fullName = extractedName;
     if (extractedBirthDate && (!member.birthDate || member.birthDate.getTime() !== extractedBirthDate.getTime())) {
@@ -5058,6 +5695,18 @@ export class CatechesisService {
     }
     if (Object.keys(data).length === 0) {
       throw new BadRequestException('O cadastro já está igual ao documento');
+    }
+    // A família corrige grafia (acento, sobrenome), não troca a pessoa: 1º
+    // nome diferente é documento de outra pessoa (irmão, o próprio pai) — só
+    // a equipe, conferindo, muda isso
+    if (isFamily && data.fullName) {
+      const [docFirst] = CatechesisService.nameTokens(data.fullName);
+      const [memberFirst] = CatechesisService.nameTokens(member.fullName);
+      if (!docFirst || docFirst !== memberFirst) {
+        throw new BadRequestException(
+          'O primeiro nome no documento é diferente do cadastro — confira se enviou o documento certo ou peça à equipe da catequese para corrigir',
+        );
+      }
     }
 
     const updated = await this.prisma.member.update({
@@ -5072,10 +5721,31 @@ export class CatechesisService {
       entityId: member.id,
       metadata: {
         correctionFromDocument: documentId,
+        byFamily: isFamily,
         before: { fullName: member.fullName, birthDate: member.birthDate },
         after: { fullName: updated.fullName, birthDate: updated.birthDate },
       },
     });
+    // Mudança feita pela família, com documento ainda NÃO conferido: a equipe
+    // fica sabendo para conferir o documento antes de aceitar
+    if (isFamily) {
+      try {
+        const teamIds = (
+          await this.classTeamUserIds(document.enrollment.class.id, document.enrollment.class.communityId)
+        ).filter((id) => id !== user.id);
+        if (teamIds.length) {
+          await this.notificationsService.notifyUsers(
+            teamIds,
+            NotificationType.CATECHESIS,
+            'Cadastro corrigido pela família',
+            `A família corrigiu o cadastro de ${updated.fullName} (${document.enrollment.class.name}) pelo documento "${document.kind}" — confira o documento antes de aceitar.`,
+            { kind: 'document', enrollmentId: document.enrollmentId, documentId },
+          );
+        }
+      } catch (error) {
+        // Aviso é conveniência
+      }
+    }
     // Reconfere: com o cadastro corrigido, o badge deve virar "confere"
     this.enqueueAutoCheck(documentId);
     return { member: updated, applied: Object.keys(data) };
@@ -5266,6 +5936,7 @@ export class CatechesisService {
             ? `"${document.kind}" de ${document.enrollment.member.fullName} foi conferido — pendência resolvida. Obrigado!`
             : `"${document.kind}" de ${document.enrollment.member.fullName} foi recusado${notes ? `: ${notes}` : ''}. Envie novamente pelo app.`,
           { kind: 'document-review', enrollmentId: document.enrollmentId, documentId },
+          { essential: true },
         );
       }
     } catch (error) {
@@ -5491,8 +6162,16 @@ export class CatechesisService {
     }
     const klass = await this.assertClassOperationalAccess(classId, user);
 
-    const fee = await this.prisma.catechesisFee.create({
-      data: { classId, description, amount, dueDate },
+    // Duplo clique não cria (nem avisa as famílias) duas vezes: descrição
+    // conferida sob uma trava por turma
+    const fee = await this.prisma.$transaction(async (tx) => {
+      await tx.$queryRaw`SELECT pg_advisory_xact_lock(hashtext(${'parish:fee-create:' + classId}))::text`;
+      const siblings = await tx.catechesisFee.findMany({ where: { classId }, select: { description: true } });
+      const norm = (value: string) => value.trim().toLowerCase();
+      if (siblings.some((sibling) => norm(sibling.description) === norm(description))) {
+        throw new BadRequestException(`Já existe a taxa "${description}" nesta turma`);
+      }
+      return tx.catechesisFee.create({ data: { classId, description, amount, dueDate } });
     });
     await this.auditService.log({
       actor: this.auditActor(user),
@@ -5501,7 +6180,21 @@ export class CatechesisService {
       entityId: fee.id,
       metadata: { classId, amount },
     });
-    // Aviso às famílias da turma (best-effort)
+    await this.notifyFeeFamilies(
+      classId,
+      'Taxa de material da catequese 💰',
+      `${klass.name}: ${this.feeSummary(description, amount, dueDate)}. Procure a coordenação para acertar.`,
+      { kind: 'fee', classId, feeId: fee.id },
+    );
+    return fee;
+  }
+
+  private feeSummary(description: string, amount: number, dueDate: Date | null) {
+    return `${description} — R$ ${amount.toFixed(2).replace('.', ',')}${dueDate ? ` até ${this.formatDayLabel(dueDate)}` : ''}`;
+  }
+
+  /** Aviso da taxa às famílias das matrículas ativas da turma (best-effort). */
+  private async notifyFeeFamilies(classId: string, title: string, body: string, data: Record<string, unknown>) {
     try {
       const enrollments = await this.prisma.catechesisEnrollment.findMany({
         where: { classId, status: 'ACTIVE', member: { deletedAt: null } },
@@ -5509,18 +6202,125 @@ export class CatechesisService {
       });
       const userIds = [...new Set(enrollments.flatMap((e) => this.guardianUserIds(e.member)))];
       if (userIds.length) {
-        await this.notificationsService.notifyUsers(
-          userIds,
-          NotificationType.CATECHESIS,
-          'Taxa de material da catequese 💰',
-          `${klass.name}: ${description} — R$ ${amount.toFixed(2).replace('.', ',')}${dueDate ? ` até ${this.formatDayLabel(dueDate)}` : ''}. Procure a coordenação para acertar.`,
-          { kind: 'fee', classId, feeId: fee.id },
-        );
+        await this.notificationsService.notifyUsers(userIds, NotificationType.CATECHESIS, title, body, data);
       }
     } catch (error) {
       // Aviso é conveniência
     }
+  }
+
+  /** Taxa com a turma, para corrigir/excluir (mesmo acesso de quem cria). */
+  private async loadFeeForChange(feeId: string, user: CurrentUser) {
+    const fee = await this.prisma.catechesisFee.findUnique({
+      where: { id: feeId },
+      include: { class: { select: { id: true, name: true, deletedAt: true } } },
+    });
+    if (!fee || fee.class.deletedAt) throw new NotFoundException('Taxa não encontrada');
+    await this.assertClassOperationalAccess(fee.class.id, user);
     return fee;
+  }
+
+  /**
+   * Corrige a taxa (descrição, valor, vencimento) enquanto NINGUÉM pagou nem
+   * foi isento — dinheiro já lançado nunca muda por baixo. As famílias
+   * recebem o aviso corrigido.
+   */
+  async updateFee(
+    feeId: string,
+    dto: { description?: string; amount?: number; dueDate?: string | null },
+    user: CurrentUser,
+  ) {
+    const fee = await this.loadFeeForChange(feeId, user);
+    const data: { description?: string; amount?: number; dueDate?: Date | null } = {};
+    if (dto.description !== undefined) {
+      const description = String(dto.description ?? '').trim();
+      if (description.length < 3 || description.length > 80) {
+        throw new BadRequestException('Descreva a taxa (ex.: "Material 2026")');
+      }
+      if (description !== fee.description) data.description = description;
+    }
+    if (dto.amount !== undefined) {
+      const amount = Math.round(Number(dto.amount) * 100) / 100;
+      if (!Number.isFinite(amount) || amount <= 0 || amount > 10000) {
+        throw new BadRequestException('Valor da taxa inválido');
+      }
+      if (amount !== fee.amount) data.amount = amount;
+    }
+    if (dto.dueDate !== undefined) {
+      let dueDate: Date | null = null;
+      if (dto.dueDate) {
+        dueDate = new Date(dto.dueDate);
+        if (Number.isNaN(dueDate.getTime())) throw new BadRequestException('Vencimento inválido');
+      }
+      if ((dueDate?.getTime() ?? null) !== (fee.dueDate?.getTime() ?? null)) data.dueDate = dueDate;
+    }
+    if (Object.keys(data).length === 0) throw new BadRequestException('Nada para corrigir');
+
+    const updated = await this.prisma.$transaction(async (tx) => {
+      await tx.$queryRaw`SELECT pg_advisory_xact_lock(hashtext(${'parish:fee-create:' + fee.class.id}))::text`;
+      const payments = await tx.catechesisFeePayment.count({ where: { feeId } });
+      if (payments > 0) {
+        throw new BadRequestException(
+          'Esta taxa já tem pagamento ou isenção lançados — para corrigir, desfaça esses lançamentos antes',
+        );
+      }
+      if (data.description) {
+        const norm = (value: string) => value.trim().toLowerCase();
+        const siblings = await tx.catechesisFee.findMany({
+          where: { classId: fee.class.id, id: { not: feeId } },
+          select: { description: true },
+        });
+        if (siblings.some((sibling) => norm(sibling.description) === norm(data.description as string))) {
+          throw new BadRequestException(`Já existe a taxa "${data.description}" nesta turma`);
+        }
+      }
+      return tx.catechesisFee.update({ where: { id: feeId }, data });
+    });
+    await this.auditService.log({
+      actor: this.auditActor(user),
+      action: 'UPDATE',
+      entity: 'CatechesisFee',
+      entityId: feeId,
+      before: { description: fee.description, amount: fee.amount, dueDate: fee.dueDate ? fee.dueDate.toISOString() : null },
+      metadata: { classId: fee.class.id, fields: Object.keys(data) },
+    });
+    await this.notifyFeeFamilies(
+      fee.class.id,
+      'Taxa da catequese corrigida',
+      `${fee.class.name}: ${this.feeSummary(updated.description, updated.amount, updated.dueDate)}. Desconsidere o aviso anterior.`,
+      { kind: 'fee', classId: fee.class.id, feeId },
+    );
+    return updated;
+  }
+
+  /** Exclui a taxa criada por engano — só sem pagamento nem isenção lançados. */
+  async deleteFee(feeId: string, user: CurrentUser) {
+    const fee = await this.loadFeeForChange(feeId, user);
+    await this.prisma.$transaction(async (tx) => {
+      await tx.$queryRaw`SELECT pg_advisory_xact_lock(hashtext(${'parish:fee-create:' + fee.class.id}))::text`;
+      const payments = await tx.catechesisFeePayment.count({ where: { feeId } });
+      if (payments > 0) {
+        throw new BadRequestException(
+          'Esta taxa já tem pagamento ou isenção lançados — para excluir, desfaça esses lançamentos antes',
+        );
+      }
+      const removed = await tx.catechesisFee.deleteMany({ where: { id: feeId } });
+      if (removed.count === 0) throw new NotFoundException('Taxa não encontrada');
+    });
+    await this.auditService.log({
+      actor: this.auditActor(user),
+      action: 'DELETE',
+      entity: 'CatechesisFee',
+      entityId: feeId,
+      before: { classId: fee.class.id, description: fee.description, amount: fee.amount, dueDate: fee.dueDate ? fee.dueDate.toISOString() : null },
+    });
+    await this.notifyFeeFamilies(
+      fee.class.id,
+      'Taxa da catequese cancelada',
+      `${fee.class.name}: a taxa "${fee.description}" foi cancelada. Desconsidere o aviso anterior.`,
+      { kind: 'fee-cancelled', classId: fee.class.id },
+    );
+    return { deleted: true };
   }
 
   /** Painel de taxas da turma: quem pagou, quem foi isento, quem falta. */
@@ -5622,34 +6422,46 @@ export class CatechesisService {
     const waived = dto.waived === true;
     const method = dto.method?.trim().slice(0, 40) || null;
 
-    const payment = await this.prisma.$transaction(async (tx) => {
-      let transactionId: string | null = null;
-      if (!waived) {
-        const financial = await tx.financialTransaction.create({
+    let payment;
+    try {
+      payment = await this.prisma.$transaction(async (tx) => {
+        let transactionId: string | null = null;
+        if (!waived) {
+          const financial = await tx.financialTransaction.create({
+            data: {
+              type: TransactionType.INCOME,
+              category: 'Catequese',
+              amount: fee.amount,
+              description: `${fee.description} — ${enrollment.member.fullName} (${fee.class.name})`,
+              // Dia civil de Brasília às 12:00Z (regra dos lançamentos): a hora
+              // real depois das 21h caía no dia — e no fim do mês, no mês — seguinte
+              date: new Date(`${todayCivil()}T12:00:00.000Z`),
+              communityId: fee.class.communityId,
+              parishId: fee.class.community.parishId,
+              dioceseId: fee.class.community.parish.dioceseId,
+            },
+          });
+          transactionId = financial.id;
+        }
+        return tx.catechesisFeePayment.create({
           data: {
-            type: TransactionType.INCOME,
-            category: 'Catequese',
-            amount: fee.amount,
-            description: `${fee.description} — ${enrollment.member.fullName} (${fee.class.name})`,
-            date: new Date(),
-            communityId: fee.class.communityId,
-            parishId: fee.class.community.parishId,
-            dioceseId: fee.class.community.parish.dioceseId,
+            feeId,
+            enrollmentId: dto.enrollmentId,
+            amount: waived ? 0 : fee.amount,
+            method: waived ? null : method,
+            waived,
+            transactionId,
           },
         });
-        transactionId = financial.id;
-      }
-      return tx.catechesisFeePayment.create({
-        data: {
-          feeId,
-          enrollmentId: dto.enrollmentId,
-          amount: waived ? 0 : fee.amount,
-          method: waived ? null : method,
-          waived,
-          transactionId,
-        },
       });
-    });
+    } catch (error: any) {
+      // Duplo clique: o segundo create bate na chave única (taxa, matrícula) e
+      // a transação inteira (receita incluída) é desfeita
+      if (error?.code === 'P2002') {
+        throw new BadRequestException('Pagamento já registrado — atualize a tela');
+      }
+      throw error;
+    }
 
     await this.auditService.log({
       actor: this.auditActor(user),
@@ -5673,6 +6485,67 @@ export class CatechesisService {
       // Aviso é conveniência
     }
     return payment;
+  }
+
+  /**
+   * Desfaz um pagamento (ou isenção) lançado por engano — coordenação da
+   * catequese. O registro sai da taxa (o aluno volta a "pendente") e a receita
+   * no financeiro é ESTORNADA (saída no mesmo valor apontando a receita), nunca
+   * apagada: o balancete de um mês já prestado não muda por baixo.
+   */
+  async removeFeePayment(paymentId: string, user: CurrentUser) {
+    const payment = await this.prisma.catechesisFeePayment.findUnique({
+      where: { id: paymentId },
+      include: { fee: { select: { id: true, description: true, class: { select: { id: true, communityId: true } } } } },
+    });
+    if (!payment) throw new NotFoundException('Pagamento não encontrado');
+    await this.assertCatechesisCoordination(payment.fee.class.communityId, user);
+
+    const reversalId = await this.prisma.$transaction(async (tx) => {
+      // Compare-and-set: duplo clique remove (e estorna) uma vez só
+      const removed = await tx.catechesisFeePayment.deleteMany({ where: { id: paymentId } });
+      if (removed.count === 0) throw new NotFoundException('Pagamento não encontrado');
+      if (!payment.transactionId) return null;
+      const income = await tx.financialTransaction.findUnique({ where: { id: payment.transactionId } });
+      if (!income) return null;
+      const already = await tx.financialTransaction.findFirst({
+        where: { reversalOfId: income.id },
+        select: { id: true },
+      });
+      if (already) return already.id;
+      const reversal = await tx.financialTransaction.create({
+        data: {
+          type: TransactionType.EXPENSE,
+          category: income.category,
+          amount: income.amount,
+          description: `Estorno — ${income.description ?? payment.fee.description}`.slice(0, 250),
+          date: new Date(`${todayCivil()}T12:00:00.000Z`),
+          communityId: income.communityId,
+          parishId: income.parishId,
+          dioceseId: income.dioceseId,
+          reversalOfId: income.id,
+        },
+      });
+      return reversal.id;
+    });
+
+    await this.auditService.log({
+      actor: this.auditActor(user),
+      action: 'DELETE',
+      entity: 'CatechesisFeePayment',
+      entityId: paymentId,
+      before: {
+        feeId: payment.feeId,
+        enrollmentId: payment.enrollmentId,
+        amount: payment.amount,
+        waived: payment.waived,
+        method: payment.method,
+        paidAt: payment.paidAt,
+        transactionId: payment.transactionId,
+      },
+      metadata: { reversalTransactionId: reversalId },
+    });
+    return { removed: true, waived: payment.waived, reversalTransactionId: reversalId };
   }
 
   /** Recibo do pagamento da taxa (PDF) — família do catequizando ou equipe. */
@@ -5831,7 +6704,7 @@ export class CatechesisService {
 
   /** Avisos já ENVIADOS às famílias da turma (histórico do catequista). */
   async listSentNotices(classId: string, user: CurrentUser) {
-    await this.assertClassOperationalAccess(classId, user);
+    const klass = await this.assertClassOperationalAccess(classId, user);
     const enrollmentIds = (
       await this.prisma.catechesisEnrollment.findMany({
         where: { classId },
@@ -5841,38 +6714,35 @@ export class CatechesisService {
 
     // Só o que a EQUIPE mandou às famílias: aviso da turma, agenda publicada,
     // remarcação — 'application' (vai para os catequistas) e os automáticos
-    // por aluno (falta, taxa, documentos...) ficam fora. Prisma JSON não tem
-    // 'in': um OR por kind.
-    const familyKinds = ['message', 'agenda', 'session-moved', 'family-message'];
-    const notices = await this.prisma.notification.findMany({
-      where: {
-        type: NotificationType.CATECHESIS,
-        AND: [
-          { data: { path: ['classId'], equals: classId } },
-          { OR: familyKinds.map((kind) => ({ data: { path: ['kind'], equals: kind } })) },
-        ],
-      },
-      select: { title: true, body: true, createdAt: true, data: true },
-      orderBy: { createdAt: 'desc' },
-      take: 400,
-    });
+    // por aluno (falta, taxa, documentos...) ficam fora.
+    // Coluna "classId" (cópia de data.classId com índice (classId, createdAt))
+    // e recorte de data: aviso desta turma não é anterior à turma, e o
+    // histórico mostrado é o do último ano — sem isso a consulta varria todas
+    // as notificações de catequese do país, para sempre
+    const yearAgo = new Date(Date.now() - 1000 * 60 * 60 * 24 * 366);
+    const since = klass.createdAt && klass.createdAt > yearAgo ? klass.createdAt : yearAgo;
+    const notices = await this.prisma.$queryRaw<Array<{ title: string; body: string; createdAt: Date; kind: string | null }>>`
+      SELECT title, body, "createdAt", data->>'kind' AS kind
+      FROM notifications
+      WHERE "classId" = ${classId}
+        AND type = 'CATECHESIS'
+        AND data->>'kind' IN ('message', 'agenda', 'session-moved', 'family-message')
+        AND "createdAt" >= ${since}
+      ORDER BY "createdAt" DESC
+      LIMIT 400`;
     // family-message anteriores (sem classId no data): recorte por matrícula
     // NO BANCO — um take global cortava o histórico desta turma pelo volume
     // das outras paróquias
     const familyNotices = enrollmentIds.length
-      ? await this.prisma.notification.findMany({
-          where: {
-            type: NotificationType.CATECHESIS,
-            AND: [
-              { data: { path: ['kind'], equals: 'family-message' } },
-              { OR: enrollmentIds.map((id) => ({ data: { path: ['enrollmentId'], equals: id } })) },
-            ],
-            createdAt: { gte: new Date(Date.now() - 1000 * 60 * 60 * 24 * 180) },
-          },
-          select: { title: true, body: true, createdAt: true, data: true },
-          orderBy: { createdAt: 'desc' },
-          take: 400,
-        })
+      ? await this.prisma.$queryRaw<Array<{ title: string; body: string; createdAt: Date; kind: string | null }>>`
+          SELECT title, body, "createdAt", data->>'kind' AS kind
+          FROM notifications
+          WHERE type = 'CATECHESIS'
+            AND data->>'kind' = 'family-message'
+            AND data->>'enrollmentId' = ANY(${enrollmentIds}::text[])
+            AND "createdAt" >= ${new Date(Date.now() - 1000 * 60 * 60 * 24 * 180)}
+          ORDER BY "createdAt" DESC
+          LIMIT 400`
       : [];
     const all = [...notices, ...familyNotices];
     const seen = new Set<string>();
@@ -5885,7 +6755,7 @@ export class CatechesisService {
         title: notice.title,
         body: notice.body,
         sentAt: notice.createdAt,
-        kind: ((notice.data as any) ?? {}).kind ?? 'aviso',
+        kind: notice.kind ?? 'aviso',
       });
     }
     grouped.sort((a, b) => b.sentAt.getTime() - a.sentAt.getTime());
@@ -6091,9 +6961,41 @@ export class CatechesisService {
     return communityCoordinators.map((u) => u.id);
   }
 
+  /** Contas (entre `userIds`) que silenciaram os avisos da conversa desta matrícula. */
+  private async mutedConversationUserIds(enrollmentId: string, userIds: string[]): Promise<Set<string>> {
+    const rows = await this.prisma.catechesisConversationMute.findMany({
+      where: { enrollmentId, userId: { in: userIds } },
+      select: { userId: true },
+    });
+    return new Set(rows.map((row) => row.userId));
+  }
+
+  /**
+   * "Silenciar avisos desta conversa" (só a família): as mensagens da equipe
+   * continuam chegando à conversa, mas sem push/e-mail/SMS para esta conta.
+   * Não bloqueia a equipe — afastar um catequista é decisão da coordenação.
+   */
+  async setConversationMute(enrollmentId: string, muted: boolean, user: CurrentUser) {
+    const { isTeam } = await this.resolveConversationSide(enrollmentId, user);
+    if (isTeam) {
+      throw new BadRequestException('Só a família pode silenciar os avisos desta conversa');
+    }
+    if (muted) {
+      await this.prisma.catechesisConversationMute.upsert({
+        where: { userId_enrollmentId: { userId: user.id, enrollmentId } },
+        create: { userId: user.id, enrollmentId },
+        update: {},
+      });
+    } else {
+      await this.prisma.catechesisConversationMute.deleteMany({ where: { userId: user.id, enrollmentId } });
+    }
+    return { enrollmentId, muted };
+  }
+
   /** Abre a conversa (família ou equipe) e marca como lidas as mensagens do outro lado. */
   async listMessages(enrollmentId: string, user: CurrentUser) {
     const { enrollment, isTeam } = await this.resolveConversationSide(enrollmentId, user);
+    const muted = isTeam ? false : (await this.mutedConversationUserIds(enrollmentId, [user.id])).has(user.id);
     const messages = await this.prisma.catechesisMessage.findMany({
       where: { enrollmentId },
       include: { author: { select: { name: true } } },
@@ -6110,6 +7012,8 @@ export class CatechesisService {
       student: enrollment.member.fullName,
       className: enrollment.class.name,
       canWrite: enrollment.status === 'ACTIVE' || enrollment.status === 'PENDING_APPROVAL',
+      // Família: avisos desta conversa silenciados por esta conta (equipe: sempre false)
+      muted,
       messages: messages.reverse().map((m) => ({
         id: m.id,
         body: m.body,
@@ -6169,7 +7073,11 @@ export class CatechesisService {
       const recipients = isTeam
         ? this.guardianUserIds(enrollment.member)
         : await this.classTeamUserIds(enrollment.classId, enrollment.class.communityId);
-      const targets = recipients.filter((id) => id !== user.id);
+      const others = recipients.filter((id) => id !== user.id);
+      // Família que silenciou os avisos desta conversa não recebe o push; a
+      // mensagem continua na conversa (conta como entregue)
+      const muted = isTeam && others.length ? await this.mutedConversationUserIds(enrollmentId, others) : new Set<string>();
+      const targets = others.filter((id) => !muted.has(id));
       if (targets.length) {
         const preview = body.length > 120 ? `${body.slice(0, 117)}…` : body;
         await this.notificationsService.notifyUsers(
@@ -6180,8 +7088,12 @@ export class CatechesisService {
             : `Mensagem da família — ${enrollment.member.fullName}`,
           preview,
           { kind: 'chat', enrollmentId, classId: enrollment.classId },
+          // Conversa direta sobre o catequizando: o opt-out de comunicações não corta
+          { essential: true },
         );
-        // Notificação criada para o outro lado = entregue (tick duplo)
+      }
+      if (others.length) {
+        // Notificação criada para o outro lado (ou silenciada por ele) = entregue (tick duplo)
         deliveredAt = new Date();
         await this.prisma.catechesisMessage.update({
           where: { id: message.id },
@@ -6202,6 +7114,98 @@ export class CatechesisService {
       readAt: null,
       deliveredAt,
     };
+  }
+
+  /**
+   * Denúncia de UMA mensagem recebida na conversa da matrícula (família ou
+   * equipe — o mesmo acesso da conversa). Vai à coordenação da catequese da
+   * comunidade, à administração da paróquia E à plataforma: quem abusa pode
+   * ser da própria coordenação. Fica na auditoria (uma por pessoa e mensagem).
+   */
+  async reportMessage(messageId: string, rawReason: unknown, user: CurrentUser) {
+    const reason = this.parseOptionalReason(rawReason);
+    const message = await this.prisma.catechesisMessage.findUnique({
+      where: { id: messageId },
+      select: { id: true, enrollmentId: true, authorUserId: true, fromTeam: true },
+    });
+    if (!message) throw new NotFoundException('Mensagem não encontrada');
+    const { enrollment, isTeam } = await this.resolveConversationSide(message.enrollmentId, user);
+    if (message.authorUserId === user.id || message.fromTeam === isTeam) {
+      throw new BadRequestException('Só dá para denunciar mensagem recebida do outro lado da conversa');
+    }
+    const already = await this.prisma.auditLog.findFirst({
+      where: { entity: 'CatechesisMessageReport', entityId: messageId, actorUserId: user.id },
+      select: { id: true },
+    });
+    if (already) return { reported: true, alreadyReported: true };
+    const since = new Date(Date.now() - 24 * 60 * 60 * 1000);
+    const reportsToday = await this.prisma.auditLog.count({
+      where: { entity: 'CatechesisMessageReport', actorUserId: user.id, createdAt: { gte: since } },
+    });
+    if (reportsToday >= 20) {
+      throw new BadRequestException('Limite de denúncias por dia atingido — fale com a coordenação da catequese');
+    }
+    const community = await this.prisma.community.findUnique({
+      where: { id: enrollment.class.communityId },
+      select: { parishId: true },
+    });
+    await this.auditService.log({
+      actor: this.auditActor(user),
+      action: 'CREATE',
+      entity: 'CatechesisMessageReport',
+      entityId: messageId,
+      metadata: {
+        enrollmentId: enrollment.id,
+        classId: enrollment.class.id,
+        communityId: enrollment.class.communityId,
+        parishId: community?.parishId ?? null,
+        reportedUserId: message.authorUserId,
+        reportedFromTeam: message.fromTeam,
+        reason,
+      },
+    });
+    try {
+      const [coordinators, managers] = await Promise.all([
+        this.prisma.pastoralCoordinator.findMany({
+          where: {
+            isCurrent: true,
+            member: { deletedAt: null },
+            communityPastoral: CatechesisService.catechesisPastoralWhere(enrollment.class.communityId),
+          },
+          select: { member: { select: { userId: true } } },
+        }),
+        this.prisma.user.findMany({
+          where: {
+            isActive: true,
+            OR: [
+              { role: UserRole.SYSTEM_ADMIN },
+              { role: UserRole.COMMUNITY_COORDINATOR, communityId: enrollment.class.communityId },
+              ...(community?.parishId ? [{ role: UserRole.PARISH_ADMIN, parishId: community.parishId }] : []),
+            ],
+          },
+          select: { id: true },
+        }),
+      ]);
+      const targets = [
+        ...new Set([
+          ...coordinators.map((c) => c.member.userId).filter((id): id is string => !!id),
+          ...managers.map((u) => u.id),
+        ]),
+      ].filter((id) => id !== user.id && id !== message.authorUserId);
+      if (targets.length) {
+        // Sem o texto nem o nome da criança no aviso: o conteúdo fica na conversa
+        await this.notificationsService.notifyUsers(
+          targets,
+          NotificationType.CATECHESIS,
+          'Mensagem denunciada na catequese',
+          `Uma mensagem da conversa da ${enrollment.class.name} foi denunciada por ${isTeam ? 'alguém da equipe' : 'uma família'}. Confira a conversa da matrícula.`,
+          { kind: 'chat-report', enrollmentId: enrollment.id, classId: enrollment.class.id, messageId },
+        );
+      }
+    } catch (error) {
+      // A denúncia já está registrada na auditoria
+    }
+    return { reported: true, alreadyReported: false };
   }
 
   /** Conversas da turma (equipe): última mensagem e não lidas por matrícula. */
@@ -6420,6 +7424,10 @@ export class CatechesisService {
       ? await this.waitlistPositionsFor([classId])
       : new Map<string, number>();
 
+    const neverEnrolled = await this.dropoutsNeverEnrolled(
+      enrollments.filter((e) => e.status === 'DROPPED_OUT').map((e) => e.id),
+    );
+
     const rows = enrollments.map((e) => {
       const total = e.attendances.length;
       const present = e.attendances.filter((a) => a.present).length;
@@ -6436,6 +7444,9 @@ export class CatechesisService {
             ? { name: null, phone: e.member.phone }
             : null,
         status: e.status,
+        // DESISTENTE que nunca foi matriculado: a inscrição foi cancelada
+        // (pela família ou pela coordenação) ainda pendente ou na fila
+        cancelledBeforeApproval: neverEnrolled.has(e.id),
         pendingDocuments: e.pendingDocuments,
         rejectionReason: e.rejectionReason,
         waitlistPosition: e.status === 'WAITLISTED' ? waitlistPositions.get(e.id) ?? null : null,
@@ -6468,10 +7479,11 @@ export class CatechesisService {
         fullName: link.member.fullName,
         role: link.role ?? 'Catequista',
       })),
-      // Recusadas/fila nunca foram matrículas — ficam fora do total (mas na lista)
-      total: rows.filter((r) => r.status !== 'REJECTED' && r.status !== 'WAITLISTED').length,
+      // Recusadas/fila/inscrição cancelada nunca foram matrículas — ficam fora
+      // do total e das desistências (mas na lista)
+      total: rows.filter((r) => r.status !== 'REJECTED' && r.status !== 'WAITLISTED' && !r.cancelledBeforeApproval).length,
       active: rows.filter((r) => r.status === 'ACTIVE').length,
-      dropouts: rows.filter((r) => r.status === 'DROPPED_OUT').length,
+      dropouts: rows.filter((r) => r.status === 'DROPPED_OUT' && !r.cancelledBeforeApproval).length,
       completed: rows.filter((r) => r.status === 'COMPLETED').length,
       pending: rows.filter((r) => r.status === 'PENDING_APPROVAL').length,
       waitlisted: rows.filter((r) => r.status === 'WAITLISTED').length,

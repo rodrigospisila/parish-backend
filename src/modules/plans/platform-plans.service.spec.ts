@@ -47,6 +47,26 @@ describe('planTransition — ações do PATCH /platform/plans/:communityId', () 
     expect(() => planTransition(null, { action: 'START_TRIAL', until: 'amanhã' }, null, now)).toThrow(BadRequestException);
   });
 
+  it('until só com o dia (campo de data do painel) vale até o fim desse dia em Brasília; hoje é aceito', () => {
+    const r = planTransition(null, { action: 'START_TRIAL', until: '2026-12-31' }, null, now);
+    expect(r.data.trialEndsAt!.toISOString()).toBe('2027-01-01T02:59:59.000Z');
+    // now = 24/09 às 9h em Brasília: escolher o próprio dia 24 passa
+    expect(planTransition(null, { action: 'START_TRIAL', until: '2026-09-24' }, null, now).data.trialEndsAt!.toISOString()).toBe(
+      '2026-09-25T02:59:59.000Z',
+    );
+    expect(() => planTransition(null, { action: 'START_TRIAL', until: '2026-09-23' }, null, now)).toThrow(BadRequestException);
+  });
+
+  it('ACTIVATE em plano ACTIVE em dia (mudar faixa/preço) mantém o período; vencido começa um ciclo novo', () => {
+    const ativo = plan({ status: 'ACTIVE', tierId: capela.id, tier: capela, billingCycle: 'MONTHLY', currentPeriodEnd: at(12) });
+    const r = planTransition(ativo, { action: 'ACTIVATE', billingCycle: 'MONTHLY', priceCents: 3900 }, capela, now);
+    expect(r.data).toMatchObject({ status: 'ACTIVE', priceCents: 3900, currentPeriodEnd: at(12) });
+    const vencido = planTransition({ ...ativo, currentPeriodEnd: at(-1) }, { action: 'ACTIVATE', billingCycle: 'MONTHLY' }, capela, now);
+    expect(vencido.data.currentPeriodEnd!.toISOString()).toBe('2026-10-24T12:00:00.000Z');
+    const pastDue = planTransition({ ...ativo, status: 'PAST_DUE', currentPeriodEnd: at(-3) }, { action: 'ACTIVATE', billingCycle: 'MONTHLY' }, capela, now);
+    expect(pastDue.data.currentPeriodEnd!.toISOString()).toBe('2026-10-24T12:00:00.000Z');
+  });
+
   it('ACTIVATE exige faixa (ativa) e ciclo; preço e período padrão', () => {
     expect(() => planTransition(null, { action: 'ACTIVATE', billingCycle: 'MONTHLY' }, null, now)).toThrow(BadRequestException);
     expect(() => planTransition(null, { action: 'ACTIVATE' }, capela, now)).toThrow(BadRequestException);
@@ -233,6 +253,116 @@ describe('PlatformPlansService.update — grava plano + evento', () => {
   });
 });
 
+describe('PlatformPlansService.list — filtros, piloto e assinatura', () => {
+  let prisma: any;
+  let service: PlatformPlansService;
+  const row = (over: Record<string, unknown> = {}) => ({
+    id: 'nova',
+    name: 'Capela nova',
+    city: 'Imbituva',
+    state: 'PR',
+    parish: { id: 'P-PILOTO', name: 'Paróquia piloto', diocese: null },
+    communityPlan: null,
+    _count: { memberLinks: 0 },
+    ...over,
+  });
+
+  beforeEach(() => {
+    prisma = {
+      community: { count: jest.fn().mockResolvedValue(1), findMany: jest.fn().mockResolvedValue([row()]) },
+      parish: { findMany: jest.fn().mockResolvedValue([{ id: 'P-PILOTO' }]) },
+      member: { count: jest.fn().mockResolvedValue(0) },
+    };
+    service = new PlatformPlansService(prisma, { invalidate: jest.fn() } as unknown as PlanAccessService);
+  });
+
+  it('sem busca: só comunidades com plano/uso; com busca: também as de paróquia gerida; com parishId: todas da paróquia', async () => {
+    await service.list({});
+    const base = prisma.community.findMany.mock.calls[0][0].where.AND[0].OR;
+    expect(base).not.toContainEqual({ parish: { managedAt: { not: null } } });
+
+    await service.list({ search: 'São José' });
+    expect(prisma.community.findMany.mock.calls[1][0].where.AND[0].OR).toContainEqual({ parish: { managedAt: { not: null } } });
+
+    await service.list({ parishId: 'P1' });
+    expect(prisma.community.findMany.mock.calls[2][0].where.AND[0]).toEqual({ parishId: 'P1' });
+  });
+
+  it('comunidade nova de paróquia do piloto: pilot e paidAccess verdadeiros, mesmo sem plano', async () => {
+    const res = await service.list({});
+    expect(res.items[0]).toMatchObject({ pilot: true, paidAccess: true, plan: null });
+    prisma.parish.findMany.mockResolvedValue([]);
+    expect((await service.list({})).items[0]).toMatchObject({ pilot: false, paidAccess: false });
+  });
+
+  it('endingInDays filtra testes que acabam no prazo e ordena pelo fim; overdue = PAST_DUE ou ACTIVE vencido', async () => {
+    await service.list({ endingInDays: 7 });
+    const args = prisma.community.findMany.mock.calls[0][0];
+    expect(args.where.AND).toContainEqual({
+      communityPlan: { is: { status: 'TRIAL', trialEndsAt: { gt: expect.any(Date), lte: expect.any(Date) } } },
+    });
+    expect(args.orderBy[0]).toEqual({ communityPlan: { trialEndsAt: 'asc' } });
+
+    await service.list({ overdue: true });
+    const overdue = prisma.community.findMany.mock.calls[1][0];
+    expect(overdue.where.AND).toContainEqual({
+      OR: [
+        { communityPlan: { is: { status: 'PAST_DUE' } } },
+        { communityPlan: { is: { status: 'ACTIVE', currentPeriodEnd: { lte: expect.any(Date) } } } },
+      ],
+    });
+    expect(overdue.orderBy[0]).toEqual({ communityPlan: { currentPeriodEnd: 'asc' } });
+
+    await expect(service.list({ endingInDays: 400 })).rejects.toBeInstanceOf(BadRequestException);
+  });
+
+  it('assinatura que paga o plano: situação e próxima cobrança, `live` quando ainda cobra', async () => {
+    const nextDueDate = new Date('2027-01-10T12:00:00.000Z');
+    prisma.community.findMany.mockResolvedValue([
+      row({
+        communityPlan: {
+          status: 'SUSPENDED',
+          billingCycle: 'MONTHLY',
+          priceCents: 4900,
+          trialEndsAt: null,
+          currentPeriodEnd: null,
+          graceDays: 15,
+          suspendedAt: null,
+          notes: null,
+          updatedAt: new Date(),
+          tier: null,
+          billingAccountId: 'acc1',
+          billingAccount: { status: 'ACTIVE', nextDueDate },
+        },
+      }),
+    ]);
+    const res = await service.list({});
+    expect(res.items[0].plan?.subscription).toEqual({ billingAccountId: 'acc1', status: 'ACTIVE', nextDueDate, live: true });
+  });
+
+  it('teste acabado com a 1ª cobrança compensando (PENDING): acesso na carência, como no guarda', async () => {
+    prisma.parish.findMany.mockResolvedValue([]);
+    const trialPlan = (status: string) => ({
+      status: 'TRIAL',
+      billingCycle: 'MONTHLY',
+      priceCents: 4900,
+      trialEndsAt: new Date(Date.now() - 2 * 24 * 60 * 60 * 1000),
+      currentPeriodEnd: null,
+      graceDays: 15,
+      suspendedAt: null,
+      notes: null,
+      updatedAt: new Date(),
+      tier: null,
+      billingAccountId: 'acc1',
+      billingAccount: { status, nextDueDate: null },
+    });
+    prisma.community.findMany.mockResolvedValue([row({ communityPlan: trialPlan('PENDING') })]);
+    expect((await service.list({})).items[0]).toMatchObject({ paidAccess: true });
+    prisma.community.findMany.mockResolvedValue([row({ communityPlan: trialPlan('CANCELED') })]);
+    expect((await service.list({})).items[0]).toMatchObject({ paidAccess: false });
+  });
+});
+
 describe('PlatformPlansService — vencimento e MRR (M38)', () => {
   let prisma: any;
   let access: { invalidate: jest.Mock };
@@ -301,5 +431,16 @@ describe('PlatformPlansService — vencimento e MRR (M38)', () => {
     expect(summary.mrrCents).toBe(9900 + 10000);
     expect(summary.overdueMrrCents).toBe(4900);
     expect(summary.periodOverdue).toBe(2);
+    expect(summary).toMatchObject({ activePaying: 3, activeCourtesy: 0 });
+  });
+
+  it('summary: piloto e cortesia (ACTIVE com preço 0) não contam como pagantes', async () => {
+    prisma.communityPlan.findMany.mockResolvedValue([
+      { status: 'ACTIVE', priceCents: 9900, billingCycle: 'MONTHLY', currentPeriodEnd: day(10), graceDays: 15, tier: null },
+      { status: 'ACTIVE', priceCents: 0, billingCycle: null, currentPeriodEnd: null, graceDays: 15, tier: null },
+      { status: 'ACTIVE', priceCents: 0, billingCycle: 'MONTHLY', currentPeriodEnd: day(20), graceDays: 15, tier: null },
+    ]);
+    const summary = await service.summary();
+    expect(summary).toMatchObject({ activePaying: 1, activeCourtesy: 2, mrrCents: 9900 });
   });
 });

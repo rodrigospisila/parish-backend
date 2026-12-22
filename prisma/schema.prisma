@@ -287,6 +287,9 @@ model User {
   // Push notifications (Expo push token)
   pushToken          String?
   pushTokenUpdatedAt DateTime?
+  // Sistema do aparelho do token ('ios' | 'android'; null = app antigo, não informa).
+  // No iOS o dízimo fica escondido na loja: push de dízimo não vai a iPhone (TITHE_PUSH_IOS)
+  pushPlatform       String?
 
   // Aceite de termos de uso / politica de privacidade (LGPD)
   acceptedTermsAt      DateTime?
@@ -334,6 +337,13 @@ model User {
 
   // Propostas de dados (fila de aprovação do SYSTEM_ADMIN) revisadas por este usuário
   dataProposalsReviewed DataProposal[] @relation("DataProposalReviewer")
+
+  // Mural de oração: denúncias feitas e autores bloqueados por este usuário
+  prayerRequestReports      PrayerRequestReport[]
+  prayerRequestAuthorBlocks PrayerRequestAuthorBlock[]
+
+  // Conversas da catequese silenciadas por este usuário
+  catechesisConversationMutes CatechesisConversationMute[]
 
   @@index([email])
   @@index([role])
@@ -553,6 +563,8 @@ model Parish {
   closureRequestedAt       DateTime?
   closureRequestedByUserId String?
   closureEffectiveAt       DateTime?
+  /// Conferência dos documentos da catequese por IA (a paróquia liga; desligada por padrão — DPA 4.4)
+  catechesisAiDocCheck     Boolean   @default(false)
 
   feePolicy           String                @default("ABSORB") // ABSORB | PASS_THROUGH
   feeFixed            Float                 @default(0)
@@ -672,6 +684,8 @@ model Community {
   @@index([deletedAt])
   @@index([geoPrecision])
   @@index([geoSource])
+  // Mapa público: retângulo da tela (latitude/longitude entre limites) — BAGE-10
+  @@index([latitude, longitude])
   @@map("communities")
 }
 
@@ -1130,7 +1144,9 @@ model Member {
   sacraments Sacrament[]
 
   // Prayer Requests
-  prayerRequests PrayerRequest[]
+  prayerRequests            PrayerRequest[]
+  // Usuários que bloquearam este membro como autor no mural de oração
+  prayerRequestAuthorBlocks PrayerRequestAuthorBlock[]
 
   // Schedule Assignments
   scheduleAssignments ScheduleAssignment[]
@@ -1726,6 +1742,8 @@ model PrayerRequest {
   memberId    String?
   member      Member?   @relation(fields: [memberId], references: [id], onDelete: SetNull)
 
+  reports PrayerRequestReport[]
+
   // Audit
   createdAt DateTime @default(now())
   updatedAt DateTime @updatedAt
@@ -1734,6 +1752,36 @@ model PrayerRequest {
   @@index([status])
   @@index([category])
   @@map("prayer_requests")
+}
+
+// Denúncia de um pedido do mural de oração (uma por pessoa e pedido)
+model PrayerRequestReport {
+  id              String        @id @default(cuid())
+  prayerRequestId String
+  prayerRequest   PrayerRequest @relation(fields: [prayerRequestId], references: [id], onDelete: Cascade)
+  reporterUserId  String
+  reporter        User          @relation(fields: [reporterUserId], references: [id], onDelete: Cascade)
+  reason          String?
+  createdAt       DateTime      @default(now())
+
+  @@unique([prayerRequestId, reporterUserId])
+  @@index([reporterUserId])
+  @@map("prayer_request_reports")
+}
+
+// Autor do mural de oração bloqueado por um usuário (vale também para pedido
+// anônimo: o servidor filtra sem expor quem é o autor)
+model PrayerRequestAuthorBlock {
+  id              String   @id @default(cuid())
+  userId          String
+  user            User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  blockedMemberId String
+  blockedMember   Member   @relation(fields: [blockedMemberId], references: [id], onDelete: Cascade)
+  createdAt       DateTime @default(now())
+
+  @@unique([userId, blockedMemberId])
+  @@index([blockedMemberId])
+  @@map("prayer_request_author_blocks")
 }
 
 // ============================================
@@ -1804,6 +1852,7 @@ model FinancialTransaction {
   @@index([campaignId])
   @@index([titheIntentId])
   @@index([guestGiftId])
+  @@index([reversalOfId])
   @@index([parishId, date])
   @@map("financial_transactions")
 }
@@ -1865,6 +1914,11 @@ model Notification {
   isSent Boolean   @default(false)
   sentAt DateTime?
 
+  // Turma da catequese do aviso (cópia de data.classId, gravada pelo
+  // NotificationsService): o histórico "Avisos enviados" filtra por coluna
+  // com índice, não por JSON
+  classId String?
+
   // Audit
   createdAt DateTime @default(now())
 
@@ -1872,6 +1926,8 @@ model Notification {
   @@index([userId, createdAt])
   @@index([isSent])
   @@index([type])
+  @@index([type, createdAt])
+  @@index([classId, createdAt])
   @@map("notifications")
 }
 
@@ -2124,6 +2180,9 @@ model CatechesisEnrollment {
   guardianConsentVersion  String? // versão da política vigente no aceite (APP)
   guardianConsentByUserId String? // quem registrou (responsável ou membro da equipe)
   guardianConsentMemberId String? // membro que consentiu (responsável ou o próprio adulto)
+  // Autorização da família para a IA conferir os documentos desta matrícula
+  // (desmarcada por padrão; só vale com Parish.catechesisAiDocCheck ligado)
+  aiDocCheckConsentAt     DateTime?
   enrolledAt              DateTime                   @default(now())
   completedAt             DateTime?
 
@@ -2132,9 +2191,10 @@ model CatechesisEnrollment {
   feePayments CatechesisFeePayment[]
   documents   CatechesisDocument[]
 
-  createdAt DateTime            @default(now())
-  updatedAt DateTime            @updatedAt
+  createdAt DateTime                     @default(now())
+  updatedAt DateTime                     @updatedAt
   messages  CatechesisMessage[]
+  mutes     CatechesisConversationMute[]
 
   @@unique([classId, memberId])
   @@index([classId])
@@ -2307,6 +2367,7 @@ model CatechesisFeePayment {
 
   @@unique([feeId, enrollmentId])
   @@index([enrollmentId])
+  @@index([transactionId])
   @@map("catechesis_fee_payments")
 }
 
@@ -2673,6 +2734,7 @@ model TitheContribution {
 
   @@index([titherId])
   @@index([referenceMonth])
+  @@index([financialTransactionId])
   @@map("tithe_contributions")
 }
 
@@ -3066,6 +3128,20 @@ model CatechesisMessage {
   @@index([enrollmentId, createdAt])
   @@index([enrollmentId, fromTeam, readAt])
   @@map("catechesis_messages")
+}
+
+// "Silenciar avisos desta conversa" da catequese (uma linha por pessoa e matrícula)
+model CatechesisConversationMute {
+  id           String               @id @default(cuid())
+  userId       String
+  user         User                 @relation(fields: [userId], references: [id], onDelete: Cascade)
+  enrollmentId String
+  enrollment   CatechesisEnrollment @relation(fields: [enrollmentId], references: [id], onDelete: Cascade)
+  createdAt    DateTime             @default(now())
+
+  @@unique([userId, enrollmentId])
+  @@index([enrollmentId])
+  @@map("catechesis_conversation_mutes")
 }
 
 // ============================================

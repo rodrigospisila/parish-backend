@@ -11,7 +11,7 @@ import { PrismaService } from '../../database/prisma.service';
 import { CreateUserDto } from './dto/create-user.dto';
 import { UpdateUserDto } from './dto/update-user.dto';
 import { ChangePasswordDto } from './dto/change-password.dto';
-import { Prisma, UserRole } from '@prisma/client';
+import { ConsentType, Prisma, UserRole } from '@prisma/client';
 import * as bcrypt from 'bcrypt';
 import { randomBytes, randomInt } from 'crypto';
 import { MembersService } from '../members/members.service';
@@ -22,9 +22,33 @@ import { COORDINATOR_MEMBER_ROLES, pickCoordinatedPastoralIds } from '../pastora
 import { TERMS_VERSION, isTermsAcceptanceRequired } from './terms.constants';
 import { ACCOUNT_DELETION_RECENT_AUTH_MS, SessionSecurityService } from '../auth/session-security.service';
 import { lockUserRow } from '../auth/session-lock';
+import { OtpService } from '../auth/otp.service';
+import { isTechnicalEmail } from '../invites/invite-token';
+import { UpdateMeDto } from './dto/update-me.dto';
 import { normalizeBrazilianPhone } from '../messaging/log-mask';
 import { findUserIdsByPhoneDigits } from '../auth/phone-lookup';
 import { adoptMember, resolveAdoption } from '../auth/phone-adoption';
+import { CURRENT_POLICY_VERSION } from '../consents/consent.constants';
+
+/** GET /users sem `page` (painel atual): teto de segurança da lista inteira. */
+const USERS_LIST_MAX = 2000;
+/** GET /users com `page`: tamanho padrão e máximo da página. */
+const USERS_PAGE_DEFAULT = 50;
+const USERS_PAGE_MAX = 200;
+/** Colunas aceitas em `sort` no GET /users (as mesmas da tabela do painel). */
+const USERS_SORT_FIELDS = ['name', 'email', 'role', 'createdAt'] as const;
+
+/** Query do GET /users (texto cru da URL; validado em findAll). */
+export interface UsersListQuery {
+  q?: string;
+  page?: string | number;
+  pageSize?: string | number;
+  role?: string;
+  isActive?: string;
+  communityId?: string;
+  sort?: string;
+  dir?: string;
+}
 
 /** Senha provisória: sem caracteres que se confundem ao ler/ditar (0/O, 1/l/I). */
 const TEMP_PASSWORD_ALPHABET = 'abcdefghjkmnpqrstuvwxyz23456789';
@@ -103,6 +127,8 @@ export class UsersService {
     private readonly auditService: AuditService,
     // Conferência da senha com o freio da conta (#42); opcional só para specs antigos
     @Optional() private readonly security?: SessionSecurityService,
+    // Celular novo confirmado por SMS em PATCH /users/me (WACE-10)
+    @Optional() private readonly otpService?: OtpService,
   ) {}
 
   // Fonte única da hierarquia: src/modules/auth/constants/role-hierarchy.ts
@@ -278,7 +304,7 @@ export class UsersService {
     });
 
     if (pastorals.length !== normalizedIds.length) {
-      throw new BadRequestException('Uma ou mais pastorais selecionadas nao foram encontradas');
+      throw new BadRequestException('Uma ou mais pastorais selecionadas não foram encontradas');
     }
 
     const communityIds = [...new Set(pastorals.map((pastoral) => pastoral.communityId))];
@@ -306,13 +332,13 @@ export class UsersService {
     });
 
     if (communities.length !== normalizedIds.length) {
-      throw new BadRequestException('Uma ou mais comunidades selecionadas nao foram encontradas');
+      throw new BadRequestException('Uma ou mais comunidades selecionadas não foram encontradas');
     }
 
     const parishIds = [...new Set(communities.map((community) => community.parishId))];
     if (parishIds.length > 1) {
       throw new BadRequestException(
-        'Coordenador de comunidade deve estar vinculado a comunidades da mesma paroquia',
+        'Coordenador de comunidade deve estar vinculado a comunidades da mesma paróquia',
       );
     }
 
@@ -329,7 +355,7 @@ export class UsersService {
         (pastoral) => pastoral.community.parish.dioceseId !== currentUser.dioceseId,
       );
       if (isOutOfScope) {
-        throw new ForbiddenException('Voce so pode vincular pastorais da sua diocese');
+        throw new ForbiddenException('Você só pode vincular pastorais da sua diocese');
       }
     }
 
@@ -338,7 +364,7 @@ export class UsersService {
         (pastoral) => pastoral.community.parishId !== currentUser.parishId,
       );
       if (isOutOfScope) {
-        throw new ForbiddenException('Voce so pode vincular pastorais da sua paroquia');
+        throw new ForbiddenException('Você só pode vincular pastorais da sua paróquia');
       }
     }
 
@@ -347,7 +373,7 @@ export class UsersService {
         (pastoral) => pastoral.communityId !== currentUser.communityId,
       );
       if (isOutOfScope) {
-        throw new ForbiddenException('Voce so pode vincular pastorais da sua comunidade');
+        throw new ForbiddenException('Você só pode vincular pastorais da sua comunidade');
       }
     }
   }
@@ -362,7 +388,7 @@ export class UsersService {
         (community) => community.parish.dioceseId !== currentUser.dioceseId,
       );
       if (isOutOfScope) {
-        throw new ForbiddenException('Voce so pode vincular comunidades da sua diocese');
+        throw new ForbiddenException('Você só pode vincular comunidades da sua diocese');
       }
     }
 
@@ -371,14 +397,14 @@ export class UsersService {
         (community) => community.parishId !== currentUser.parishId,
       );
       if (isOutOfScope) {
-        throw new ForbiddenException('Voce so pode vincular comunidades da sua paroquia');
+        throw new ForbiddenException('Você só pode vincular comunidades da sua paróquia');
       }
     }
 
     if (currentUser.role === UserRole.COMMUNITY_COORDINATOR) {
       const isOutOfScope = communities.some((community) => community.id !== currentUser.communityId);
       if (isOutOfScope) {
-        throw new ForbiddenException('Voce so pode vincular a sua comunidade');
+        throw new ForbiddenException('Você só pode vincular a sua comunidade');
       }
     }
   }
@@ -397,7 +423,7 @@ export class UsersService {
     options: { allowSelf?: boolean; holderPeer?: boolean } = {},
   ) {
     if (!currentUser?.role) {
-      throw new ForbiddenException('Voce nao tem permissao para gerenciar este usuario');
+      throw new ForbiddenException('Você não tem permissão para gerenciar este usuário');
     }
 
     if (currentUser.role === UserRole.SYSTEM_ADMIN) {
@@ -408,7 +434,7 @@ export class UsersService {
       if (options.allowSelf) {
         return;
       }
-      throw new ForbiddenException('Use as opcoes da sua conta para alterar os seus proprios dados');
+      throw new ForbiddenException('Use as opções da sua conta para alterar os seus próprios dados');
     }
 
     // Titular da paróquia → outro PARISH_ADMIN NÃO titular da mesma paróquia
@@ -420,27 +446,27 @@ export class UsersService {
     const actorLevel = this.roleHierarchy[currentUser.role as UserRole];
     const targetLevel = this.roleHierarchy[targetUser.role as UserRole];
     if (actorLevel === undefined || targetLevel === undefined || targetLevel <= actorLevel) {
-      throw new ForbiddenException('Voce nao tem permissao para gerenciar este usuario');
+      throw new ForbiddenException('Você não tem permissão para gerenciar este usuário');
     }
 
     switch (currentUser.role) {
       case UserRole.DIOCESAN_ADMIN:
         if (!currentUser.dioceseId || targetUser.dioceseId !== currentUser.dioceseId) {
-          throw new ForbiddenException('Voce so pode gerenciar usuarios da sua diocese');
+          throw new ForbiddenException('Você só pode gerenciar usuários da sua diocese');
         }
         return;
       case UserRole.PARISH_ADMIN:
         if (!currentUser.parishId || targetUser.parishId !== currentUser.parishId) {
-          throw new ForbiddenException('Voce so pode gerenciar usuarios da sua paroquia');
+          throw new ForbiddenException('Você só pode gerenciar usuários da sua paróquia');
         }
         return;
       case UserRole.COMMUNITY_COORDINATOR:
         if (!currentUser.communityId || targetUser.communityId !== currentUser.communityId) {
-          throw new ForbiddenException('Voce so pode gerenciar usuarios da sua comunidade');
+          throw new ForbiddenException('Você só pode gerenciar usuários da sua comunidade');
         }
         return;
       default:
-        throw new ForbiddenException('Voce nao tem permissao para gerenciar usuarios');
+        throw new ForbiddenException('Você não tem permissão para gerenciar usuários');
     }
   }
 
@@ -502,7 +528,7 @@ export class UsersService {
     if (next.dioceseId !== targetUser.dioceseId) {
       const actorDioceseId = await this.resolveActorDioceseId(currentUser);
       if (!actorDioceseId || next.dioceseId !== actorDioceseId) {
-        throw new ForbiddenException('Voce so pode vincular usuarios a sua diocese');
+        throw new ForbiddenException('Você só pode vincular usuários à sua diocese');
       }
     }
 
@@ -513,16 +539,16 @@ export class UsersService {
           select: { dioceseId: true },
         });
         if (!parish) {
-          throw new BadRequestException('Paroquia nao encontrada');
+          throw new BadRequestException('Paróquia não encontrada');
         }
         if (!currentUser.dioceseId || parish.dioceseId !== currentUser.dioceseId) {
-          throw new ForbiddenException('Voce so pode vincular usuarios a paroquias da sua diocese');
+          throw new ForbiddenException('Você só pode vincular usuários a paróquias da sua diocese');
         }
         if (next.dioceseId && next.dioceseId !== parish.dioceseId) {
-          throw new BadRequestException('A paroquia nao pertence a diocese informada');
+          throw new BadRequestException('A paróquia não pertence à diocese informada');
         }
       } else if (!currentUser.parishId || next.parishId !== currentUser.parishId) {
-        throw new ForbiddenException('Voce so pode vincular usuarios a sua paroquia');
+        throw new ForbiddenException('Você só pode vincular usuários à sua paróquia');
       }
     }
 
@@ -530,7 +556,7 @@ export class UsersService {
       const communities = await this.loadCommunitiesByIds([next.communityId]);
       this.assertCommunityScope(currentUser, communities);
       if (next.parishId && communities[0].parishId !== next.parishId) {
-        throw new BadRequestException('A comunidade nao pertence a paroquia informada');
+        throw new BadRequestException('A comunidade não pertence à paróquia informada');
       }
     }
   }
@@ -555,14 +581,14 @@ export class UsersService {
         include: { parish: true },
       });
       if (!community) {
-        throw new NotFoundException('Comunidade nao encontrada');
+        throw new NotFoundException('Comunidade não encontrada');
       }
       this.assertCommunityScope(currentUser, [community]);
       if (parishId && parishId !== community.parishId) {
-        throw new BadRequestException('A comunidade nao pertence a paroquia informada');
+        throw new BadRequestException('A comunidade não pertence à paróquia informada');
       }
       if (dioceseId && dioceseId !== community.parish.dioceseId) {
-        throw new BadRequestException('A comunidade nao pertence a diocese informada');
+        throw new BadRequestException('A comunidade não pertence à diocese informada');
       }
       parishId = community.parishId;
       dioceseId = community.parish.dioceseId;
@@ -572,16 +598,16 @@ export class UsersService {
         select: { id: true, dioceseId: true },
       });
       if (!parish) {
-        throw new NotFoundException('Paroquia nao encontrada');
+        throw new NotFoundException('Paróquia não encontrada');
       }
       if (
         currentUser.role === UserRole.DIOCESAN_ADMIN &&
         (!currentUser.dioceseId || parish.dioceseId !== currentUser.dioceseId)
       ) {
-        throw new ForbiddenException('Voce so pode vincular usuarios a paroquias da sua diocese');
+        throw new ForbiddenException('Você só pode vincular usuários a paróquias da sua diocese');
       }
       if (dioceseId && dioceseId !== parish.dioceseId) {
-        throw new BadRequestException('A paroquia nao pertence a diocese informada');
+        throw new BadRequestException('A paróquia não pertence à diocese informada');
       }
       dioceseId = parish.dioceseId;
     } else if (dioceseId && currentUser.role === UserRole.SYSTEM_ADMIN) {
@@ -591,7 +617,7 @@ export class UsersService {
         select: { id: true },
       });
       if (!diocese) {
-        throw new NotFoundException('Diocese nao encontrada');
+        throw new NotFoundException('Diocese não encontrada');
       }
     }
 
@@ -657,7 +683,7 @@ export class UsersService {
       (dto.pastoralIds !== undefined && !sameSet(dto.pastoralIds, coordinatedPastoralIds))
     ) {
       throw new ForbiddenException(
-        'Voce nao pode alterar o proprio papel, cargo, situacao ou vinculos — solicite a um superior',
+        'Você não pode alterar o próprio papel, cargo, situação ou vínculos — peça a um superior',
       );
     }
   }
@@ -773,7 +799,7 @@ export class UsersService {
 
     if (!member) {
       throw new BadRequestException(
-        'Coordenador de pastoral precisa estar vinculado a uma comunidade valida',
+        'Coordenador de pastoral precisa estar vinculado a uma comunidade válida',
       );
     }
 
@@ -976,22 +1002,22 @@ export class UsersService {
       newUserLevel === undefined ||
       (newUserLevel <= currentUserLevel && !holderCreatingPeer)
     ) {
-      throw new ForbiddenException('Voce nao pode criar usuarios de nivel superior ou igual ao seu');
+      throw new ForbiddenException('Você não pode criar usuários de nível superior ou igual ao seu');
     }
 
     if (currentUser.role === UserRole.DIOCESAN_ADMIN) {
       if (!currentUser.dioceseId) {
-        throw new ForbiddenException('Seu usuario nao esta vinculado a uma diocese');
+        throw new ForbiddenException('Seu usuário não está vinculado a uma diocese');
       }
       if (dioceseId && dioceseId !== currentUser.dioceseId) {
-        throw new ForbiddenException('Voce so pode criar usuarios para sua diocese');
+        throw new ForbiddenException('Você só pode criar usuários para a sua diocese');
       }
       dioceseId = currentUser.dioceseId;
     }
 
     if (currentUser.role === UserRole.PARISH_ADMIN) {
       if (!currentUser.dioceseId || !currentUser.parishId) {
-        throw new ForbiddenException('Seu usuario nao esta vinculado a uma diocese ou paroquia');
+        throw new ForbiddenException('Seu usuário não está vinculado a uma diocese ou paróquia');
       }
       dioceseId = currentUser.dioceseId;
       parishId = currentUser.parishId;
@@ -999,7 +1025,7 @@ export class UsersService {
 
     if (currentUser.role === UserRole.COMMUNITY_COORDINATOR) {
       if (!currentUser.dioceseId || !currentUser.parishId || !currentUser.communityId) {
-        throw new ForbiddenException('Seu usuario nao esta vinculado a uma diocese, paroquia e comunidade');
+        throw new ForbiddenException('Seu usuário não está vinculado a uma diocese, paróquia e comunidade');
       }
       dioceseId = currentUser.dioceseId;
       parishId = currentUser.parishId;
@@ -1008,21 +1034,21 @@ export class UsersService {
     }
 
     if (role === UserRole.DIOCESAN_ADMIN && !dioceseId) {
-      throw new BadRequestException('DIOCESAN_ADMIN deve ter uma diocese vinculada');
+      throw new BadRequestException('Administrador diocesano precisa ter uma diocese vinculada');
     }
 
     if (role === UserRole.PARISH_ADMIN && (!dioceseId || !parishId)) {
-      throw new BadRequestException('PARISH_ADMIN deve ter uma diocese e paroquia vinculadas');
+      throw new BadRequestException('Administrador paroquial precisa ter uma diocese e uma paróquia vinculadas');
     }
 
     if (role === UserRole.COMMUNITY_COORDINATOR && (!dioceseId || !parishId)) {
-      throw new BadRequestException('COMMUNITY_COORDINATOR deve ter uma diocese e paroquia vinculadas');
+      throw new BadRequestException('Coordenador de comunidade precisa ter uma diocese e uma paróquia vinculadas');
     }
 
     if (role === UserRole.COMMUNITY_COORDINATOR) {
       if (!communityIds?.length) {
         throw new BadRequestException(
-          'COMMUNITY_COORDINATOR deve ter pelo menos uma comunidade vinculada',
+          'Coordenador de comunidade precisa ter pelo menos uma comunidade vinculada',
         );
       }
 
@@ -1036,7 +1062,7 @@ export class UsersService {
     if (role === UserRole.PASTORAL_COORDINATOR) {
       if (!pastoralIds?.length) {
         throw new BadRequestException(
-          'PASTORAL_COORDINATOR deve ter pelo menos uma pastoral vinculada',
+          'Coordenador de pastoral precisa ter pelo menos uma pastoral vinculada',
         );
       }
 
@@ -1094,11 +1120,11 @@ export class UsersService {
     });
 
     if (existingUser) {
-      throw new ConflictException('Email ja esta em uso');
+      throw new ConflictException('Este e-mail já está em uso');
     }
 
     if (rest.phone && (await this.isPhoneTakenByOther(rest.phone))) {
-      throw new ConflictException('Telefone ja esta em uso por outro usuario');
+      throw new ConflictException('Este telefone já está em uso por outro usuário');
     }
 
     // Papel e escopo (mesma régua do convite — POST /invites)
@@ -1179,9 +1205,93 @@ export class UsersService {
     return this.serializeUser(createdUser);
   }
 
-  async findAll(currentUser: any) {
-    // Negar por padrão: sem a âncora do escopo (diocese/paróquia/comunidade) a
-    // lista é vazia — antes um filtro `undefined` virava "todos os usuários"
+  /**
+   * GET /users. Sem `page`: a lista inteira do escopo, como o painel atual
+   * espera, com um teto de segurança (USERS_LIST_MAX). Com `page`: só a página
+   * pedida, em envelope `{ items, total, page, pageSize }` (BAUT-07). `q` busca
+   * por nome, e-mail ou celular nos dois formatos. Filtros (WROB-04), sempre
+   * dentro do escopo: `role`, `isActive` ('true'/'false'), `communityId`
+   * (vínculo ativo; `none` = sem nenhum vínculo) e `sort`/`dir`. Ordem
+   * padrão: com `page`, nome A→Z; sem `page`, as mais recentes primeiro.
+   */
+  async findAll(currentUser: any, query: UsersListQuery = {}) {
+    const paged = query.page !== undefined && query.page !== '';
+    const page = Math.max(1, Math.floor(Number(query.page)) || 1);
+    const pageSize = paged
+      ? Math.min(USERS_PAGE_MAX, Math.max(1, Math.floor(Number(query.pageSize)) || USERS_PAGE_DEFAULT))
+      : USERS_LIST_MAX;
+
+    const scopeWhere = this.userListWhere(currentUser);
+    if (!scopeWhere) {
+      return paged ? { items: [], total: 0, page, pageSize } : [];
+    }
+
+    const term = typeof query.q === 'string' ? query.q.trim().slice(0, 100) : '';
+    const digits = term.replace(/\D/g, '');
+    const filters: Prisma.UserWhereInput[] = [];
+    if (term) {
+      filters.push({
+        OR: [
+          { name: { contains: term, mode: 'insensitive' } },
+          { email: { contains: term, mode: 'insensitive' } },
+          ...(digits.length >= 4 ? [{ phone: { contains: digits } }] : []),
+        ],
+      });
+    }
+    if (typeof query.role === 'string' && query.role) {
+      if (!(Object.values(UserRole) as string[]).includes(query.role)) {
+        throw new BadRequestException('Perfil inválido');
+      }
+      filters.push({ role: query.role as UserRole });
+    }
+    if (query.isActive === 'true' || query.isActive === 'false') {
+      filters.push({ isActive: query.isActive === 'true' });
+    }
+    if (typeof query.communityId === 'string' && query.communityId) {
+      filters.push(
+        query.communityId === 'none'
+          ? { communities: { none: { isActive: true } } }
+          : { communities: { some: { communityId: query.communityId.slice(0, 100), isActive: true } } },
+      );
+    }
+    // AND separado: o escopo do coordenador já filtra `role` e não pode ser sobrescrito
+    const where: Prisma.UserWhereInput = {
+      ...scopeWhere,
+      // Contas removidas pela gestão (anonimizadas) não aparecem mais na lista
+      anonymizedAt: null,
+      ...(filters.length ? { AND: filters } : {}),
+    };
+
+    const sortField = USERS_SORT_FIELDS.find((field) => field === query.sort);
+    const direction: Prisma.SortOrder =
+      query.dir === 'asc' || query.dir === 'desc' ? query.dir : sortField === 'createdAt' ? 'desc' : 'asc';
+    const orderBy: Prisma.UserOrderByWithRelationInput[] = sortField
+      ? [{ [sortField]: direction }, { id: 'asc' }]
+      : paged
+        ? [{ name: 'asc' }, { id: 'asc' }]
+        : [{ createdAt: 'desc' }];
+
+    const [users, total] = await Promise.all([
+      this.prisma.user.findMany({
+        where,
+        select: this.getUserSelect(),
+        orderBy,
+        skip: (page - 1) * pageSize,
+        take: pageSize,
+      }),
+      paged ? this.prisma.user.count({ where }) : Promise.resolve(0),
+    ]);
+
+    const items = users.map((user) => this.serializeUser(user));
+    return paged ? { items, total, page, pageSize } : items;
+  }
+
+  /**
+   * Escopo da lista de usuários; `null` = lista vazia. Negar por padrão: sem a
+   * âncora do escopo (diocese/paróquia/comunidade) não há lista — antes um
+   * filtro `undefined` virava "todos os usuários".
+   */
+  private userListWhere(currentUser: any): Prisma.UserWhereInput | null {
     const lowerThanCoordinator = {
       in: [
         UserRole.COMMUNITY_COORDINATOR,
@@ -1190,54 +1300,26 @@ export class UsersService {
         UserRole.FAITHFUL,
       ],
     };
-    let where: any;
-
     switch (currentUser?.role) {
       case UserRole.SYSTEM_ADMIN:
-        where = {};
-        break;
+        return {};
       case UserRole.DIOCESAN_ADMIN:
-        if (!currentUser.dioceseId) return [];
-        where = { dioceseId: currentUser.dioceseId };
-        break;
+        return currentUser.dioceseId ? { dioceseId: currentUser.dioceseId } : null;
       case UserRole.PARISH_ADMIN:
-        if (!currentUser.parishId) return [];
-        where = { parishId: currentUser.parishId };
-        break;
+        return currentUser.parishId ? { parishId: currentUser.parishId } : null;
       case UserRole.COMMUNITY_COORDINATOR:
-        if (currentUser.communityId) {
-          where = {
-            communities: {
-              some: {
-                communityId: currentUser.communityId,
-                isActive: true,
-              },
-            },
-            role: lowerThanCoordinator,
-          };
-        } else if (currentUser.parishId) {
-          where = { parishId: currentUser.parishId, role: lowerThanCoordinator };
-        } else {
-          return [];
-        }
-        break;
+        // Mesma regra da gestão (assertUserScope): a comunidade PRINCIPAL da
+        // conta. O vínculo de fé (secundário) que o fiel cria no app não põe o
+        // contato dele na lista da coordenação (BAUT-12)
+        return currentUser.communityId
+          ? { communityId: currentUser.communityId, role: lowerThanCoordinator }
+          : null;
       default:
         // Negar por padrão (coordenador de pastoral, voluntário, fiel, papel desconhecido)
         throw new ForbiddenException(
           'Somente a administração (diocese/paróquia) e a coordenação de comunidade listam usuários',
         );
     }
-
-    const users = await this.prisma.user.findMany({
-      // Contas removidas pela gestão (anonimizadas) não aparecem mais na lista
-      where: { ...where, anonymizedAt: null },
-      select: this.getUserSelect(),
-      orderBy: {
-        createdAt: 'desc',
-      },
-    });
-
-    return users.map((user) => this.serializeUser(user));
   }
 
   /**
@@ -1252,7 +1334,7 @@ export class UsersService {
     });
 
     if (!user) {
-      throw new NotFoundException(`Usuario com ID ${id} nao encontrado`);
+      throw new NotFoundException('Usuário não encontrado');
     }
 
     this.assertUserScope(currentUser, user, {
@@ -1275,7 +1357,7 @@ export class UsersService {
     });
 
     if (!user) {
-      throw new NotFoundException(`Usuario com ID ${userId} nao encontrado`);
+      throw new NotFoundException('Usuário não encontrado');
     }
 
     return this.presentSelf(user);
@@ -1341,7 +1423,7 @@ export class UsersService {
 
     // Conta removida pela gestão (anonimizada) não volta a ser editada (M34)
     if (!user || user.anonymizedAt) {
-      throw new NotFoundException(`Usuario com ID ${id} nao encontrado`);
+      throw new NotFoundException('Usuário não encontrado');
     }
 
     // Alvo: o próprio usuário ou alguém de papel estritamente inferior no escopo (C2);
@@ -1360,6 +1442,18 @@ export class UsersService {
         await this.getCurrentCoordinatorPastoralIds(id),
       );
       return this.updateOwnBasicData(id, user, updateUserDto, currentUser);
+    }
+
+    // WPES-15: o SYSTEM_ADMIN edita a própria conta por aqui, mas não se
+    // desativa nem tira o próprio papel — um clique errado (ou a desativação
+    // em lote) deixava a plataforma sem administrador, com volta só pelo banco
+    if (isSelf && isSystemAdmin) {
+      if (updateUserDto.isActive === false && user.isActive) {
+        throw new ForbiddenException('Você não pode desativar a sua própria conta');
+      }
+      if (updateUserDto.role !== undefined && updateUserDto.role !== user.role) {
+        throw new ForbiddenException('Você não pode mudar o seu próprio perfil de acesso');
+      }
     }
 
     const {
@@ -1391,7 +1485,7 @@ export class UsersService {
         });
 
         if (existingEmail) {
-          throw new ConflictException('Email ja esta em uso');
+          throw new ConflictException('Este e-mail já está em uso');
         }
         updateData.email = nextEmail;
       }
@@ -1400,7 +1494,7 @@ export class UsersService {
     updateData.phone = this.normalizeOptionalPhone(updateData.phone, user.phone);
     if (updateData.phone === undefined) delete updateData.phone;
     if (updateData.phone && updateData.phone !== user.phone && (await this.isPhoneTakenByOther(updateData.phone, id))) {
-      throw new ConflictException('Telefone ja esta em uso por outro usuario');
+      throw new ConflictException('Este telefone já está em uso por outro usuário');
     }
 
     let nextDioceseId = updateData.dioceseId ?? user.dioceseId;
@@ -1415,7 +1509,7 @@ export class UsersService {
       const nextLevel = this.roleHierarchy[nextRole];
       const holderKeepsPeer = holderPeer && nextRole === UserRole.PARISH_ADMIN;
       if (actorLevel === undefined || nextLevel === undefined || (nextLevel <= actorLevel && !holderKeepsPeer)) {
-        throw new ForbiddenException('Voce so pode atribuir papeis abaixo do seu');
+        throw new ForbiddenException('Você só pode atribuir papéis abaixo do seu');
       }
     }
 
@@ -1428,7 +1522,7 @@ export class UsersService {
 
       if (!targetCommunityIds.length) {
         throw new BadRequestException(
-          'COMMUNITY_COORDINATOR deve ter pelo menos uma comunidade vinculada',
+          'Coordenador de comunidade precisa ter pelo menos uma comunidade vinculada',
         );
       }
 
@@ -1475,7 +1569,7 @@ export class UsersService {
     if (nextRole === UserRole.PASTORAL_COORDINATOR) {
       if (!resolvedPastoralIds.length) {
         throw new BadRequestException(
-          'PASTORAL_COORDINATOR deve ter pelo menos uma pastoral vinculada',
+          'Coordenador de pastoral precisa ter pelo menos uma pastoral vinculada',
         );
       }
 
@@ -1497,10 +1591,10 @@ export class UsersService {
 
     if (nextRole !== user.role) {
       if (nextRole === UserRole.DIOCESAN_ADMIN && !nextDioceseId) {
-        throw new BadRequestException('DIOCESAN_ADMIN deve ter uma diocese vinculada');
+        throw new BadRequestException('Administrador diocesano precisa ter uma diocese vinculada');
       }
       if (nextRole === UserRole.PARISH_ADMIN && (!nextDioceseId || !nextParishId)) {
-        throw new BadRequestException('PARISH_ADMIN deve ter uma diocese e paroquia vinculadas');
+        throw new BadRequestException('Administrador paroquial precisa ter uma diocese e uma paróquia vinculadas');
       }
     }
 
@@ -1508,7 +1602,7 @@ export class UsersService {
     // paróquia sem remarcar desfaz o titular (não carrega o poder para outro lugar)
     let nextHolder: boolean = requestedHolder ?? !!user.parishHolder;
     if (requestedHolder === true && (nextRole !== UserRole.PARISH_ADMIN || !nextParishId)) {
-      throw new BadRequestException('Titular da paróquia precisa ser administrador paroquial (PARISH_ADMIN) com paróquia');
+      throw new BadRequestException('Titular da paróquia precisa ser administrador paroquial com paróquia');
     }
     if (nextRole !== UserRole.PARISH_ADMIN || !nextParishId) nextHolder = false;
     if (requestedHolder === undefined && nextParishId !== user.parishId) nextHolder = false;
@@ -1581,7 +1675,7 @@ export class UsersService {
     });
 
     if (!finalUser) {
-      throw new NotFoundException(`Usuario com ID ${id} nao encontrado`);
+      throw new NotFoundException('Usuário não encontrado');
     }
 
     await this.auditService.log({
@@ -1593,40 +1687,29 @@ export class UsersService {
       after: { role: finalUser.role, communityId: finalUser.communityId },
       metadata: { changedFields: Object.keys(updateData) },
     });
+    this.notifyContactChange(user, updateData.email, updateData.phone);
 
     return this.serializeUser(finalUser);
   }
 
   /**
-   * Edição dos próprios dados básicos (nome, e-mail, telefone) pelo PATCH
-   * /users/:id — sem tocar em papel, escopo, vínculos ou pastorais. E-mail e
-   * telefone já foram normalizados e conferidos contra duplicidade.
+   * Edição do próprio nome pelo PATCH /users/:id — sem tocar em papel, escopo,
+   * vínculos ou pastorais. E-mail e celular são login e canal de recuperação:
+   * a troca só passa pelo PATCH /users/me, que pede a senha atual e o celular
+   * verificado por SMS (RB-AUTH-01). Reenviar os mesmos valores (formulário de
+   * Usuários do painel) não é troca e segue aceito.
    */
   private async updateOwnBasicData(id: string, user: any, dto: UpdateUserDto, currentUser: any) {
-    const data: { name?: string; email?: string; phone?: string | null } = {};
-    if (dto.name !== undefined) data.name = dto.name;
-
-    if (dto.email !== undefined) {
-      const nextEmail = normalizeEmail(dto.email);
-      if (nextEmail !== user.email.toLowerCase()) {
-        const existingEmail = await this.prisma.user.findFirst({
-          where: { email: emailInsensitive(nextEmail), id: { not: id } },
-          select: { id: true },
-        });
-        if (existingEmail) {
-          throw new ConflictException('Email ja esta em uso');
-        }
-        data.email = nextEmail;
-      }
-    }
-
+    const emailChanged = dto.email !== undefined && normalizeEmail(dto.email) !== user.email.toLowerCase();
     const phone = this.normalizeOptionalPhone(dto.phone, user.phone);
-    if (phone !== undefined) {
-      if (phone && phone !== user.phone && (await this.isPhoneTakenByOther(phone, id))) {
-        throw new ConflictException('Telefone ja esta em uso por outro usuario');
-      }
-      data.phone = phone;
+    if (emailChanged || (phone !== undefined && phone !== user.phone)) {
+      throw new BadRequestException(
+        'Para trocar o seu e-mail ou o seu celular, use Minha conta — lá a troca pede a sua senha atual',
+      );
     }
+
+    const data: { name?: string } = {};
+    if (dto.name !== undefined) data.name = dto.name;
 
     const updated = await this.prisma.user.update({
       where: { id },
@@ -1643,6 +1726,119 @@ export class UsersService {
     });
 
     return this.serializeUser(updated);
+  }
+
+  /**
+   * PATCH /users/me — qualquer conta corrige o próprio nome, e-mail e celular
+   * (WACE-10; LGPD art. 18, III). Papel, escopo e vínculos não passam por
+   * aqui. E-mail e celular são login e canal de recuperação: trocar exige a
+   * senha atual (no freio de senha da conta), e o celular só entra verificado
+   * por SMS — número digitado à mão ocuparia o de outra pessoa (M7). O aviso
+   * vai ao e-mail ANTIGO (notifyContactChange). E-mail e celular novos são
+   * copiados para o cadastro de membro da conta.
+   */
+  async updateMe(userId: string, dto: UpdateMeDto, meta: { ip?: string | null } = {}) {
+    const user = await this.prisma.user.findUnique({
+      where: { id: userId },
+      select: { id: true, email: true, name: true, phone: true, role: true, anonymizedAt: true },
+    });
+    if (!user || user.anonymizedAt) throw new NotFoundException('Usuário não encontrado');
+
+    const data: { name?: string; email?: string; phone?: string } = {};
+    if (dto.name !== undefined) {
+      const name = dto.name.replace(/\s+/g, ' ').trim();
+      if (!name) throw new BadRequestException('Informe o nome');
+      if (name !== user.name) data.name = name;
+    }
+
+    if (dto.email !== undefined) {
+      const nextEmail = normalizeEmail(dto.email);
+      if (isTechnicalEmail(nextEmail)) throw new BadRequestException('E-mail inválido');
+      if (nextEmail !== user.email.toLowerCase()) {
+        const existingEmail = await this.prisma.user.findFirst({
+          where: { email: emailInsensitive(nextEmail), id: { not: userId } },
+          select: { id: true },
+        });
+        if (existingEmail) throw new ConflictException('Este e-mail já é usado por outra conta');
+        data.email = nextEmail;
+      }
+    }
+
+    if (dto.verifiedPhoneToken !== undefined) {
+      if (!this.otpService) throw new BadRequestException('Troca de celular indisponível no momento');
+      // Já em E.164 (o OTP normaliza antes de enviar o SMS)
+      const phone = this.otpService.decodeVerifiedPhoneToken(dto.verifiedPhoneToken);
+      if (phone !== user.phone) {
+        if (await this.isPhoneTakenByOther(phone, userId)) {
+          throw new ConflictException('Este celular já é usado por outra conta');
+        }
+        data.phone = phone;
+      }
+    }
+
+    if (data.email !== undefined || data.phone !== undefined) {
+      if (!dto.currentPassword) {
+        throw new BadRequestException('Digite a sua senha atual para trocar o e-mail ou o celular');
+      }
+      if (this.security) {
+        await this.security.assertPassword(userId, dto.currentPassword, { ip: meta.ip ?? null });
+      } else {
+        const row = await this.prisma.user.findUnique({ where: { id: userId }, select: { password: true } });
+        if (!row || !(await bcrypt.compare(String(dto.currentPassword), row.password))) {
+          throw new BadRequestException('Senha atual incorreta');
+        }
+      }
+    }
+
+    if (!Object.keys(data).length) return this.findMe(userId);
+
+    // E-mail e celular novos valem também no cadastro de membro ligado à conta:
+    // o dízimo e o WhatsApp leem Member.email/phone (ADIZ-08). O nome do
+    // cadastro (registro da paróquia) segue com a secretaria.
+    const memberData = {
+      ...(data.email !== undefined ? { email: data.email } : {}),
+      ...(data.phone !== undefined ? { phone: data.phone } : {}),
+    };
+    await this.prisma.$transaction(async (tx) => {
+      await tx.user.update({ where: { id: userId }, data, select: { id: true } });
+      if (Object.keys(memberData).length) {
+        await tx.member.updateMany({ where: { userId, deletedAt: null }, data: memberData });
+      }
+    });
+    await this.auditService.log({
+      actor: { id: userId, email: user.email, role: user.role },
+      action: 'UPDATE',
+      entity: 'User',
+      entityId: userId,
+      metadata: { changedFields: Object.keys(data), selfService: true },
+    });
+    this.notifyContactChange(user, data.email, data.phone);
+
+    return this.findMe(userId);
+  }
+
+  /**
+   * BAUT-06: troca de e-mail ou celular da conta avisa o titular — no e-mail
+   * ANTIGO, que é o canal de recuperação que a pessoa ainda controla.
+   */
+  private notifyContactChange(
+    user: { id: string; email: string; name: string; phone: string | null },
+    nextEmail: string | undefined,
+    nextPhone: string | null | undefined,
+  ) {
+    const emailChanged = nextEmail !== undefined && nextEmail !== user.email;
+    const phoneChanged = nextPhone !== undefined && nextPhone !== user.phone;
+    if (!emailChanged && !phoneChanged) return;
+    const what =
+      emailChanged && phoneChanged
+        ? 'O e-mail e o celular da sua conta Parish foram alterados'
+        : `${emailChanged ? 'O e-mail' : 'O celular'} da sua conta Parish foi alterado`;
+    this.security?.notifyAccountChange(
+      user,
+      'Dados de acesso alterados',
+      `${what}. Se não foi você nem a secretaria a seu pedido, fale com a secretaria agora.`,
+      { emailTo: user.email },
+    );
   }
 
   /**
@@ -1666,11 +1862,13 @@ export class UsersService {
         communityId: true,
         anonymizedAt: true,
         parishHolder: true,
+        name: true,
+        member: { select: { id: true } },
       },
     });
 
     if (!user || user.anonymizedAt) {
-      throw new NotFoundException(`Usuario com ID ${id} nao encontrado`);
+      throw new NotFoundException('Usuário não encontrado');
     }
 
     // Revisão #28: o assertUserScope libera tudo ao SYSTEM_ADMIN — mas nem
@@ -1689,6 +1887,15 @@ export class UsersService {
     // (eng-acessos-03). Titular nunca é removido por um par.
     this.assertUserScope(currentUser, user, { holderPeer: await this.canHolderManage(currentUser, user) });
 
+    // BAUT-11: sem a conta, o fiel não teria como ver nem cancelar as cobranças
+    // do dízimo automático, que seguiriam no provedor
+    if (user.member) {
+      await this.membersService.assertNoOpenTitheSchedule(
+        user.member.id,
+        'Esta pessoa tem dízimo automático ativo. Peça para cancelar no app, ou anonimize o cadastro em Membros (o que cancela o dízimo automático), antes de remover a conta.',
+      );
+    }
+
     await this.prisma.$transaction(async (tx) => {
       await this.anonymizeUserAccount(tx, id);
       // Cadastro de membro fica com a paróquia, sem a conta
@@ -1705,6 +1912,12 @@ export class UsersService {
     });
     // Registros anteriores perdem o e-mail e os dados pessoais (M49)
     await this.auditService.pseudonymizeSubject({ userId: id, email: user.email });
+    this.security?.notifyAccountChange(
+      user,
+      'Sua conta foi removida',
+      'A gestão da sua paróquia removeu a sua conta Parish. Se você não pediu isso, fale com a secretaria.',
+      { push: false },
+    );
 
     return { message: 'Usuario excluido com sucesso' };
   }
@@ -1934,7 +2147,7 @@ export class UsersService {
 
   async changePassword(id: string, changePasswordDto: ChangePasswordDto, currentUser: any) {
     if (currentUser.id !== id && currentUser.role !== UserRole.SYSTEM_ADMIN) {
-      throw new ForbiddenException('Voce so pode trocar sua propria senha');
+      throw new ForbiddenException('Você só pode trocar a sua própria senha');
     }
 
     const user = await this.prisma.user.findUnique({
@@ -1943,7 +2156,7 @@ export class UsersService {
     });
 
     if (!user) {
-      throw new NotFoundException(`Usuario com ID ${id} nao encontrado`);
+      throw new NotFoundException('Usuário não encontrado');
     }
 
     const isPasswordValid = await bcrypt.compare(changePasswordDto.currentPassword, user.password);
@@ -1992,6 +2205,11 @@ export class UsersService {
       entityId: id,
       metadata: { otherSessionsRevoked: true, keptCurrentSession: !!keepSessionId },
     });
+    this.security?.notifyAccountChange(
+      user,
+      'Sua senha foi alterada',
+      'A senha da sua conta Parish foi alterada e as sessões nos outros aparelhos foram encerradas. Se não foi você, use "Esqueci a senha" agora e avise a secretaria.',
+    );
 
     return { message: 'Senha alterada com sucesso', sessionsRevoked: true, keptCurrentSession: !!keepSessionId };
   }
@@ -2005,7 +2223,7 @@ export class UsersService {
     });
 
     if (!community || community.deletedAt) {
-      throw new NotFoundException(`Comunidade com ID ${communityId} nao encontrada`);
+      throw new NotFoundException('Comunidade não encontrada');
     }
 
     const currentUser = await this.prisma.user.findUnique({
@@ -2016,7 +2234,7 @@ export class UsersService {
     });
 
     if (!currentUser) {
-      throw new NotFoundException(`Usuario com ID ${userId} nao encontrado`);
+      throw new NotFoundException('Usuário não encontrado');
     }
 
     // SEGURANÇA (C3): papéis de gestão nunca mudam o PRÓPRIO escopo por aqui —
@@ -2025,6 +2243,10 @@ export class UsersService {
     // por um superior via /users.
     if (this.isManagementRole(currentUser.role)) {
       return this.updateManagerFaithCommunity(currentUser, community, consentGiven);
+    }
+
+    if (currentUser.member) {
+      await this.assertNoTitheHistoryLeavesParish(currentUser.member, community.parishId);
     }
 
     // Telefone confirmado por SMS no cadastro + membro sem conta com o mesmo
@@ -2079,7 +2301,8 @@ export class UsersService {
       ];
       await this.syncUserCommunities(tx, userId, currentUser.role, nextCommunityIds, communityId);
 
-      await this.membersService.ensureProfileForUser(
+      const effectiveConsent = this.consentOnCommunityChoice(currentUser, consentGiven);
+      const member = await this.membersService.ensureProfileForUser(
         tx,
         {
           userId,
@@ -2088,10 +2311,13 @@ export class UsersService {
           email: currentUser.email,
           phone: currentUser.phone,
           communityId,
-          consentGiven,
+          consentGiven: effectiveConsent,
         },
         memberId,
       );
+      if (member && effectiveConsent === true) {
+        await this.recordInitialDataConsent(tx, member.id, userId);
+      }
 
       return tx.user.findUnique({
         where: { id: userId },
@@ -2133,6 +2359,74 @@ export class UsersService {
     return metadata.phone === this.auditService.pseudonymize(phone);
   }
 
+  /**
+   * Consentimento na escolha de comunidade (AACE-12): só a PRIMEIRA escolha (o
+   * assistente do app, que mostra a caixa) grava o aceite. Na troca, quem já
+   * tem cadastro de membro mantém o que respondeu — o app 1.2.0 manda `true`
+   * sem mostrar a pergunta, e a data do aceite não pode ser reescrita assim.
+   */
+  private consentOnCommunityChoice(
+    currentUser: { communityId?: string | null; member?: { communityId?: string | null } | null },
+    consentGiven?: boolean,
+  ): boolean | undefined {
+    const isChange = !!currentUser.member && (!!currentUser.communityId || !!currentUser.member.communityId);
+    return isChange ? undefined : consentGiven;
+  }
+
+  /**
+   * BAUT-04: o cadastro pelo app chega sem comunidade e o membro nasce na
+   * escolha dela — grava a prova granular do aceite (Consent DATA_PROCESSING),
+   * como o register faz quando já vem com comunidade. Só cria: um registro
+   * existente (inclusive uma revogação) fica como está.
+   */
+  private async recordInitialDataConsent(tx: Prisma.TransactionClient, memberId: string, userId: string) {
+    const now = new Date();
+    await tx.consent.upsert({
+      where: { memberId_type: { memberId, type: ConsentType.DATA_PROCESSING } },
+      create: {
+        memberId,
+        type: ConsentType.DATA_PROCESSING,
+        granted: true,
+        policyVersion: CURRENT_POLICY_VERSION,
+        grantedByUserId: userId,
+        grantedAt: now,
+      },
+      update: {},
+    });
+  }
+
+  /**
+   * BAUT-01: o cadastro de membro carrega o histórico do dízimo, e os relatórios
+   * apuram as contribuições pela comunidade ATUAL do membro. Levá-lo para outra
+   * paróquia tiraria esse histórico da paróquia de origem (e o mostraria à nova).
+   * Com dízimo registrado, a comunidade principal não muda de paróquia por aqui
+   * (a secretaria também não move o cadastro entre paróquias, então a mensagem
+   * não manda procurá-la — RB-AUTH-02); dentro da mesma paróquia segue livre.
+   */
+  private async assertNoTitheHistoryLeavesParish(
+    member: { id: string; communityId?: string | null },
+    targetParishId: string,
+  ) {
+    if (!member.communityId) return;
+    const current = await this.prisma.community.findUnique({
+      where: { id: member.communityId },
+      select: { parishId: true },
+    });
+    if (!current || current.parishId === targetParishId) return;
+
+    const [contribution, schedule] = await Promise.all([
+      this.prisma.titheContribution.findFirst({ where: { tither: { memberId: member.id } }, select: { id: true } }),
+      this.prisma.titheSchedule.findFirst({
+        where: { memberId: member.id, status: { in: ['PENDING_AUTHORIZATION', 'ACTIVE', 'PAUSED'] } },
+        select: { id: true },
+      }),
+    ]);
+    if (contribution || schedule) {
+      throw new ConflictException(
+        'Você tem dízimo registrado na sua paróquia atual, por isso a sua comunidade principal não pode passar para outra paróquia por aqui. Você pode acompanhar a nova comunidade em Minhas comunidades, no seu perfil.',
+      );
+    }
+  }
 
   /**
    * Comunidade de FÉ de um gestor (papel acima de VOLUNTEER), sem tocar em
@@ -2179,7 +2473,8 @@ export class UsersService {
     let persisted = false;
     await this.prisma.$transaction(async (tx) => {
       if (isCoordinator) {
-        await this.membersService.ensureProfileForUser(
+        const effectiveConsent = this.consentOnCommunityChoice(currentUser, consentGiven);
+        const member = await this.membersService.ensureProfileForUser(
           tx,
           {
             userId,
@@ -2188,10 +2483,13 @@ export class UsersService {
             email: currentUser.email,
             phone: currentUser.phone,
             communityId,
-            consentGiven,
+            consentGiven: effectiveConsent,
           },
           currentUser.member?.id,
         );
+        if (member && effectiveConsent === true) {
+          await this.recordInitialDataConsent(tx, member.id, userId);
+        }
         persisted = true;
         return;
       }
@@ -2252,7 +2550,7 @@ export class UsersService {
     });
 
     if (!user || user.anonymizedAt) {
-      throw new NotFoundException(`Usuario com ID ${id} nao encontrado`);
+      throw new NotFoundException('Usuário não encontrado');
     }
 
     // Só sobre papel ESTRITAMENTE inferior e no escopo: reset entre pares
@@ -2288,6 +2586,11 @@ export class UsersService {
       entityId: id,
       metadata: { byAdmin: true, sessionsRevoked: true, forcePasswordChange: true },
     });
+    this.security?.notifyAccountChange(
+      user,
+      'Sua senha foi redefinida pela secretaria',
+      'Alguém da gestão da sua paróquia gerou uma senha provisória para a sua conta Parish e as sessões abertas foram encerradas. Se você não pediu isso, fale com a secretaria.',
+    );
 
     // Mostrada uma vez só (não fica gravada em claro em lugar nenhum)
     return {

@@ -15,6 +15,7 @@ import { civilDateAt, civilDayOrNull, formatCivilDate } from '../catechesis/civi
 import {
   assertMayKeepSacramentRecords,
   buildPersonSnapshot,
+  catechesisInformedToPromote,
   duplicateRecordMessage,
   INFORMED_NO_CERTIFICATE_MESSAGE,
   isOtherDenominationRecord,
@@ -25,6 +26,7 @@ import {
   parseFinalidade,
   personForRecord,
   preserveRectificationNotes,
+  promotesCatechesisInformed,
   RECORD_DELETE_DENIED_MESSAGE,
   RECTIFICATION_REASON_MESSAGE,
   RECTIFICATION_REASON_MIN,
@@ -137,20 +139,45 @@ export class SacramentsService {
     // Batismo/Crisma/Ordem não se repetem: com assento já lavrado, 409 —
     // conferido sob o lock do membro (mesma chave da catequese e da
     // celebração), para duplo clique/lançamentos simultâneos não duplicarem
+    let promotedFrom = null as { recordKind: SacramentRecordKind; notes: string | null } | null;
     const sacrament = await this.prisma.$transaction(async (tx) => {
       if (isUnrepeatableSacrament(dto.type)) {
         await lockMemberSacraments(tx, dto.memberId);
         await this.assertNoOtherRecord(tx, dto.memberId, dto.type);
+      }
+      // Primeira Eucaristia: o assento novo é lavrado SOBRE o informado da
+      // conclusão da catequese (sem duplicar no histórico)
+      if (recordKind === SacramentRecordKind.RECORD && promotesCatechesisInformed(dto.type)) {
+        await lockMemberSacraments(tx, dto.memberId);
+        const sameType = await tx.sacrament.findMany({
+          where: { memberId: dto.memberId, type: dto.type },
+          select: { id: true, recordKind: true, notes: true },
+          orderBy: { createdAt: 'asc' },
+        });
+        const informed = catechesisInformedToPromote(sameType);
+        if (informed) {
+          promotedFrom = { recordKind: informed.recordKind, notes: informed.notes };
+          return tx.sacrament.update({
+            where: { id: informed.id },
+            data: { ...data, notes: [informed.notes, data.notes].filter(Boolean).join('\n') || null },
+          });
+        }
       }
       return tx.sacrament.create({ data });
     });
 
     await this.auditService.log({
       actor: this.auditActor(currentUser),
-      action: 'CREATE',
+      action: promotedFrom ? 'UPDATE' : 'CREATE',
       entity: 'Sacrament',
       entityId: sacrament.id,
-      metadata: { memberId: dto.memberId, type: dto.type, recordKind },
+      ...(promotedFrom ? { before: promotedFrom } : {}),
+      metadata: {
+        memberId: dto.memberId,
+        type: dto.type,
+        recordKind,
+        ...(promotedFrom ? { promotedFromInformed: true } : {}),
+      },
     });
 
     return sacrament;

@@ -22,6 +22,12 @@ describe('LiturgyService (B34)', () => {
     jest.resetAllMocks();
     (mockedAxios.isAxiosError as unknown as jest.Mock).mockImplementation((e: any) => !!e?.isAxiosError);
     service = new LiturgyService(config);
+    // Datas dos testes perto de "hoje" (só datas até 400 dias de hoje vão à API)
+    jest.useFakeTimers().setSystemTime(new Date('2026-12-01T12:00:00Z'));
+  });
+
+  afterEach(() => {
+    jest.useRealTimers();
   });
 
   it('consulta a API com ?dia=&mes=&ano= e devolve a liturgia daquela data', async () => {
@@ -87,6 +93,50 @@ describe('LiturgyService (B34)', () => {
       expect(mockedAxios.get).toHaveBeenCalledWith(expect.any(String), expect.objectContaining({
         params: { dia: '01', mes: '12', ano: '2026' },
       }));
+    } finally {
+      jest.useRealTimers();
+    }
+  });
+
+  it('data longe de hoje (mais de 400 dias): 400 sem ir à API', async () => {
+    jest.useFakeTimers().setSystemTime(new Date('2026-12-01T12:00:00Z'));
+    try {
+      await expect(service.getLiturgyByDate('0001-01-01')).rejects.toBeInstanceOf(BadRequestException);
+      await expect(service.getLiturgyByDate('2028-12-01')).rejects.toBeInstanceOf(BadRequestException);
+      expect(mockedAxios.get).not.toHaveBeenCalled();
+    } finally {
+      jest.useRealTimers();
+    }
+  });
+
+  it('chamadas simultâneas da mesma data fazem uma busca só', async () => {
+    jest.useFakeTimers().setSystemTime(new Date('2026-12-01T12:00:00Z'));
+    try {
+      mockedAxios.get.mockResolvedValue({ data: advento });
+      const results = await Promise.all([
+        service.getLiturgyByDate('2026-12-01'),
+        service.getLiturgyByDate('2026-12-01'),
+        service.getLiturgyByDate('2026-12-01'),
+      ]);
+      expect(mockedAxios.get).toHaveBeenCalledTimes(1);
+      expect(results.every((item) => item.liturgicalColor === 'Roxo')).toBe(true);
+    } finally {
+      jest.useRealTimers();
+    }
+  });
+
+  it('cache vencido e API fora: serve a última liturgia boa em vez de 503', async () => {
+    jest.useFakeTimers().setSystemTime(new Date('2026-12-01T12:00:00Z'));
+    try {
+      mockedAxios.get.mockResolvedValue({ data: advento });
+      await service.getLiturgyByDate('2026-12-01');
+
+      jest.setSystemTime(new Date('2026-12-02T12:00:01Z')); // passou das 24 h
+      mockedAxios.get.mockRejectedValue({ isAxiosError: true, message: 'timeout' });
+      await expect(service.getLiturgyByDate('2026-12-01')).resolves.toMatchObject({ liturgicalColor: 'Roxo' });
+      // Dentro da janela de falha: não volta à API e segue servindo o vencido
+      await expect(service.getLiturgyByDate('2026-12-01')).resolves.toMatchObject({ liturgicalColor: 'Roxo' });
+      expect(mockedAxios.get).toHaveBeenCalledTimes(2);
     } finally {
       jest.useRealTimers();
     }

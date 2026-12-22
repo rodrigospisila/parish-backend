@@ -1,4 +1,4 @@
-import { Injectable, NotFoundException, ForbiddenException, BadRequestException } from '@nestjs/common';
+import { Injectable, NotFoundException, ForbiddenException, BadRequestException, ConflictException } from '@nestjs/common';
 import { UserRole } from '@prisma/client';
 import { PrismaService } from '../../database/prisma.service';
 import { HierarchyService, CurrentUser } from '../../common/hierarchy.service';
@@ -86,6 +86,42 @@ export class FormationService {
     });
   }
 
+  private async loadTrackInScope(trackId: string, user: CurrentUser) {
+    const track = await this.prisma.formationTrack.findFirst({ where: { id: trackId, deletedAt: null } });
+    if (!track) throw new NotFoundException('Trilha não encontrada');
+    if (user.role !== UserRole.SYSTEM_ADMIN && track.parishId !== user.parishId) {
+      throw new ForbiddenException('Trilha fora do seu escopo');
+    }
+    return track;
+  }
+
+  async updateTrack(id: string, dto: { name?: string; description?: string | null }, user: CurrentUser) {
+    if (!this.isParishManager(user.role)) throw new ForbiddenException('Sem permissão');
+    await this.loadTrackInScope(id, user);
+    const data: { name?: string; description?: string | null } = {};
+    if (dto.name !== undefined) {
+      const name = dto.name.trim().slice(0, 120);
+      if (!name) throw new BadRequestException('Informe o nome da trilha');
+      data.name = name;
+    }
+    if (dto.description !== undefined) data.description = dto.description?.trim() || null;
+    const track = await this.prisma.formationTrack.update({ where: { id }, data });
+    await this.auditService.log({ actor: this.auditActor(user), action: 'UPDATE', entity: 'FormationTrack', entityId: id, metadata: { fields: Object.keys(data) } });
+    return track;
+  }
+
+  /** Exclusão lógica da trilha; os cursos dela continuam, só deixam de ter trilha. */
+  async removeTrack(id: string, user: CurrentUser) {
+    if (!this.isParishManager(user.role)) throw new ForbiddenException('Sem permissão');
+    await this.loadTrackInScope(id, user);
+    await this.prisma.$transaction([
+      this.prisma.formationCourse.updateMany({ where: { trackId: id }, data: { trackId: null } }),
+      this.prisma.formationTrack.update({ where: { id }, data: { deletedAt: new Date() } }),
+    ]);
+    await this.auditService.log({ actor: this.auditActor(user), action: 'SOFT_DELETE', entity: 'FormationTrack', entityId: id });
+    return { id, removed: true };
+  }
+
   async createCourse(
     dto: { name: string; description?: string; trackId?: string; validityMonths?: number; requiredForRole?: string },
     user: CurrentUser,
@@ -127,6 +163,79 @@ export class FormationService {
     });
     await this.auditService.log({ actor: this.auditActor(user), action: 'CREATE', entity: 'FormationCourse', entityId: course.id });
     return course;
+  }
+
+  /**
+   * Corrige o curso. Validade nova vale para as próximas conclusões; as já
+   * lançadas mantêm o vencimento calculado na época.
+   */
+  async updateCourse(
+    id: string,
+    dto: {
+      name?: string;
+      description?: string | null;
+      trackId?: string | null;
+      validityMonths?: number | null;
+      requiredForRole?: string | null;
+    },
+    user: CurrentUser,
+  ) {
+    if (!this.isParishManager(user.role) && user.role !== UserRole.COMMUNITY_COORDINATOR) {
+      throw new ForbiddenException('Sem permissão');
+    }
+    const course = await this.loadCourseInScope(id, user);
+    const data: {
+      name?: string;
+      description?: string | null;
+      trackId?: string | null;
+      validityMonths?: number | null;
+      requiredForRole?: string | null;
+    } = {};
+    if (dto.name !== undefined) {
+      const name = dto.name.trim().slice(0, 160);
+      if (!name) throw new BadRequestException('Informe o nome do curso');
+      data.name = name;
+    }
+    if (dto.description !== undefined) data.description = dto.description?.trim() || null;
+    if (dto.trackId !== undefined) {
+      if (dto.trackId) {
+        const track = await this.prisma.formationTrack.findFirst({
+          where: { id: dto.trackId, parishId: course.parishId, deletedAt: null },
+          select: { id: true },
+        });
+        if (!track) throw new BadRequestException('Trilha não encontrada nesta paróquia');
+      }
+      data.trackId = dto.trackId || null;
+    }
+    if (dto.validityMonths !== undefined) {
+      const months = dto.validityMonths === null ? null : Number(dto.validityMonths);
+      if (months !== null && (!Number.isInteger(months) || months < 1 || months > 240)) {
+        throw new BadRequestException('Validade inválida — informe os meses (1 a 240)');
+      }
+      data.validityMonths = months;
+    }
+    if (dto.requiredForRole !== undefined) data.requiredForRole = dto.requiredForRole?.trim() || null;
+
+    const updated = await this.prisma.formationCourse.update({ where: { id }, data });
+    await this.auditService.log({ actor: this.auditActor(user), action: 'UPDATE', entity: 'FormationCourse', entityId: id, metadata: { fields: Object.keys(data) } });
+    return updated;
+  }
+
+  /** Exclusão lógica do curso — só sem inscritos (o histórico de formação dos agentes fica). */
+  async removeCourse(id: string, user: CurrentUser) {
+    if (!this.isParishManager(user.role) && user.role !== UserRole.COMMUNITY_COORDINATOR) {
+      throw new ForbiddenException('Sem permissão');
+    }
+    await this.loadCourseInScope(id, user);
+    const enrolled = await this.prisma.formationEnrollment.count({ where: { courseId: id } });
+    if (enrolled > 0) {
+      throw new ConflictException(
+        `Este curso tem ${enrolled} ${enrolled === 1 ? 'inscrição' : 'inscrições'}. Retire as inscrições antes de excluir.`,
+      );
+    }
+    await this.prisma.formationCourse.update({ where: { id }, data: { deletedAt: new Date() } });
+    await this.auditService.log({ actor: this.auditActor(user), action: 'SOFT_DELETE', entity: 'FormationCourse', entityId: id });
+    return { id, removed: true };
   }
 
   async listCourses(user: CurrentUser) {
@@ -206,6 +315,51 @@ export class FormationService {
     });
     await this.auditService.log({ actor: this.auditActor(user), action: 'UPDATE', entity: 'FormationEnrollment', entityId: enrollmentId, metadata: { completed: true, expiresAt } });
     return updated;
+  }
+
+  private async loadEnrollmentInScope(enrollmentId: string, user: CurrentUser) {
+    const enrollment = await this.prisma.formationEnrollment.findUnique({
+      where: { id: enrollmentId },
+      include: { course: { select: { parishId: true } } },
+    });
+    if (!enrollment) throw new NotFoundException('Inscrição não encontrada');
+    if (user.role !== UserRole.SYSTEM_ADMIN && enrollment.course.parishId !== user.parishId) {
+      throw new ForbiddenException('Fora do seu escopo');
+    }
+    return enrollment;
+  }
+
+  /** Retira a inscrição feita por engano. Concluída: desfazer a conclusão antes. */
+  async removeEnrollment(enrollmentId: string, user: CurrentUser) {
+    const enrollment = await this.loadEnrollmentInScope(enrollmentId, user);
+    if (enrollment.status === 'COMPLETED') {
+      throw new BadRequestException('Esta formação já foi concluída. Desfaça a conclusão antes de retirar a inscrição.');
+    }
+    // Só apaga se continua não concluída (conclusão simultânea não se perde)
+    const { count } = await this.prisma.formationEnrollment.deleteMany({
+      where: { id: enrollmentId, status: { not: 'COMPLETED' } },
+    });
+    if (!count) throw new ConflictException('A inscrição mudou enquanto você editava. Atualize a página.');
+    await this.auditService.log({ actor: this.auditActor(user), action: 'DELETE', entity: 'FormationEnrollment', entityId: enrollmentId });
+    return { id: enrollmentId, removed: true };
+  }
+
+  /** Desfaz a conclusão lançada por engano — só enquanto o certificado não foi emitido. */
+  async reopenEnrollment(enrollmentId: string, user: CurrentUser) {
+    const enrollment = await this.loadEnrollmentInScope(enrollmentId, user);
+    if (enrollment.status !== 'COMPLETED') {
+      throw new BadRequestException('Esta formação ainda não foi concluída');
+    }
+    if (enrollment.certificateIssuedAt) {
+      throw new ConflictException('O certificado desta formação já foi emitido; a conclusão não pode ser desfeita.');
+    }
+    const { count } = await this.prisma.formationEnrollment.updateMany({
+      where: { id: enrollmentId, status: 'COMPLETED', certificateIssuedAt: null },
+      data: { status: 'ENROLLED', completedAt: null, expiresAt: null },
+    });
+    if (!count) throw new ConflictException('A inscrição mudou enquanto você editava. Atualize a página.');
+    await this.auditService.log({ actor: this.auditActor(user), action: 'UPDATE', entity: 'FormationEnrollment', entityId: enrollmentId, metadata: { reopened: true } });
+    return this.prisma.formationEnrollment.findUnique({ where: { id: enrollmentId } });
   }
 
   /** Inscrições com formação vencida ou pendente (identificação de agentes). */

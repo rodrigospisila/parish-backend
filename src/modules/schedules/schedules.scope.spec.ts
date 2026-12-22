@@ -207,6 +207,44 @@ describe('SchedulesService — escopo e contatos (C5, A5, A6, A8)', () => {
       hierarchy.hasAccessToSchedule.mockResolvedValue(false);
       await expect(service.findOneSchedule('s-x', faithful)).rejects.toBeInstanceOf(ForbiddenException);
     });
+
+    describe('canManageWhole (BESC-05: mesmo critério de excluir/mudar a situação)', () => {
+      const pc = {
+        id: 'u-pc',
+        role: UserRole.PASTORAL_COORDINATOR,
+        communityId: 'c1',
+        coordinatedPastoralIds: ['cp1'],
+      } as any;
+      const withPastorals = (visible: number, total: number) =>
+        prisma.schedule.findFirst.mockResolvedValue({
+          id: 's1',
+          event: null,
+          pastorals: Array.from({ length: visible }, () => ({ communityPastoralId: 'cp1' })),
+          assignments: [],
+          _count: { assignments: 0, pastorals: total },
+        });
+
+      it('conta o total de pastorais sem o filtro do coordenador', async () => {
+        withPastorals(1, 1);
+        await service.findOneSchedule('s1', pc);
+        expect(lastQuery().include._count.select).toEqual({ assignments: true, pastorals: true });
+      });
+
+      it('coordenador de pastoral: só quando todas as pastorais da escala são dele', async () => {
+        withPastorals(1, 1);
+        expect((await service.findOneSchedule('s1', pc)).canManageWhole).toBe(true);
+        withPastorals(1, 2);
+        expect((await service.findOneSchedule('s1', pc)).canManageWhole).toBe(false);
+        withPastorals(0, 0);
+        expect((await service.findOneSchedule('s1', pc)).canManageWhole).toBe(false);
+      });
+
+      it('coordenação da comunidade: sim; fiel: não', async () => {
+        withPastorals(1, 2);
+        expect((await service.findOneSchedule('s1', coordinator)).canManageWhole).toBe(true);
+        expect((await service.findOneSchedule('s1', faithful)).canManageWhole).toBe(false);
+      });
+    });
   });
 
   // ===== A6 =====

@@ -1,4 +1,4 @@
-import { Controller, Get, Header } from '@nestjs/common';
+import { Controller, Get, Header, Query } from '@nestjs/common';
 import { Throttle } from '@nestjs/throttler';
 import { PublicSiteService } from './public-site.service';
 
@@ -18,10 +18,13 @@ export class PublicSiteController {
     return this.service.plans();
   }
 
-  /** GET /public/app-config → `{ minSupportedVersion, latestVersion, iosUrl, androidUrl, supportEmail, supportWhatsapp }` */
+  /**
+   * GET /public/app-config?platform=ios|android → `{ minSupportedVersion, latestVersion, iosUrl, androidUrl,
+   * supportEmail, supportWhatsapp }` (versões por plataforma quando há env própria; sem o parâmetro, as comuns)
+   */
   @Get('app-config')
   @Header('Cache-Control', 'public, max-age=300')
-  appConfig() {
-    return this.service.appConfig();
+  appConfig(@Query('platform') platform?: string) {
+    return this.service.appConfig(platform);
   }
 }

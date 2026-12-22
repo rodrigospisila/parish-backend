@@ -61,11 +61,16 @@ export function tierPrice(tier: Pick<TierInfo, 'monthlyPriceCents' | 'yearlyPric
   return cycle === BillingCycle.YEARLY ? tier.yearlyPriceCents : tier.monthlyPriceCents;
 }
 
+/**
+ * Data-limite do painel. Só o dia ("2026-12-31", do campo de data) vale até o
+ * FIM desse dia em Brasília — `new Date('2026-12-31')` seria 00:00 UTC, ou
+ * seja, 21h do dia 30 aqui: o plano acabaria na véspera.
+ */
 function parseUntil(until: string | undefined, now: Date): Date | null {
   if (!until) return null;
-  const date = new Date(until);
-  if (!Number.isFinite(date.getTime())) throw new BadRequestException('Data "until" inválida');
-  if (date.getTime() <= now.getTime()) throw new BadRequestException('A data "until" precisa estar no futuro');
+  const date = new Date(/^\d{4}-\d{2}-\d{2}$/.test(until) ? `${until}T23:59:59-03:00` : until);
+  if (!Number.isFinite(date.getTime())) throw new BadRequestException('Data-limite inválida');
+  if (date.getTime() <= now.getTime()) throw new BadRequestException('A data-limite precisa ser hoje ou uma data futura');
   return date;
 }
 
@@ -115,6 +120,9 @@ export function planTransition(
       }
       if (!tier.isActive) throw new BadRequestException(`A faixa ${tier.key} está inativa`);
       const cycle = input.billingCycle;
+      // Plano já ativo e em dia: trocar faixa/ciclo/preço não reinicia o período pago
+      const keepsPeriod =
+        from === S.ACTIVE && !!current?.currentPeriodEnd && current.currentPeriodEnd.getTime() > now.getTime();
       return {
         fromStatus: from,
         toStatus: S.ACTIVE,
@@ -123,7 +131,7 @@ export function planTransition(
           tierId: tier.id,
           billingCycle: cycle,
           priceCents: input.priceCents ?? tierPrice(tier, cycle),
-          currentPeriodEnd: until ?? addCycle(now, cycle),
+          currentPeriodEnd: until ?? (keepsPeriod ? current!.currentPeriodEnd : addCycle(now, cycle)),
           suspendedAt: null,
         },
       };

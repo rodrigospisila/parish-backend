@@ -9,9 +9,12 @@ import {
   UseGuards,
   Query,
 } from '@nestjs/common';
+import { Throttle } from '@nestjs/throttler';
 import { PrayerRequestsService } from './prayer-requests.service';
 import { CreatePrayerRequestDto } from './dto/create-prayer-request.dto';
 import { UpdatePrayerRequestDto } from './dto/update-prayer-request.dto';
+import { ReportPrayerRequestDto } from './dto/report-prayer-request.dto';
+import { RejectPrayerRequestDto } from './dto/reject-prayer-request.dto';
 import { JwtAuthGuard } from '../auth/guards/jwt-auth.guard';
 import { RolesGuard } from '../auth/guards/roles.guard';
 import { Roles } from '../auth/decorators/roles.decorator';
@@ -59,9 +62,41 @@ export class PrayerRequestsController {
     @CurrentUser() user: any,
     @Query('communityId') communityId?: string,
     @Query('category') category?: PrayerRequestCategory,
+    // Páginas do mural: limit (padrão 50), before (createdAt do último item), days (validade, padrão 60)
+    @Query('limit') limit?: string,
+    @Query('before') before?: string,
+    @Query('days') days?: string,
   ) {
     // Mural das comunidades do usuário (principal e vínculos)
-    return this.prayerRequestsService.findApproved(user, communityId, category);
+    return this.prayerRequestsService.findApproved(user, communityId, category, { limit, before, days });
+  }
+
+  /**
+   * "Meus pedidos" do autor, em qualquer situação. Sem plano: são dados da
+   * própria pessoa (ela precisa poder ver e retirar mesmo sem o recurso ativo).
+   */
+  @Get('mine')
+  @UseGuards(JwtAuthGuard)
+  findMine(@CurrentUser() user: any) {
+    return this.prayerRequestsService.findMine(user);
+  }
+
+  /** O autor retira o próprio pedido (apaga de vez). Sem plano, como "Meus pedidos". */
+  @Delete('mine/:id')
+  @UseGuards(JwtAuthGuard)
+  withdraw(@Param('id') id: string, @CurrentUser() user: any) {
+    return this.prayerRequestsService.withdraw(id, user);
+  }
+
+  /**
+   * Volta a mostrar os autores ocultados ("não ver mais pedidos desta pessoa").
+   * Sem plano: desfazer uma preferência da própria pessoa nunca fica bloqueado.
+   * Declarada antes de DELETE :id para não ser capturada por ela.
+   */
+  @Delete('blocked-authors')
+  @UseGuards(JwtAuthGuard)
+  clearAuthorBlocks(@CurrentUser() user: any) {
+    return this.prayerRequestsService.clearAuthorBlocks(user);
   }
 
   @Get('pending')
@@ -141,8 +176,33 @@ export class PrayerRequestsController {
     UserRole.PARISH_ADMIN,
     UserRole.COMMUNITY_COORDINATOR,
   )
-  reject(@Param('id') id: string, @CurrentUser() user: any) {
-    return this.prayerRequestsService.reject(id, user);
+  reject(@Param('id') id: string, @Body() body: RejectPrayerRequestDto, @CurrentUser() user: any) {
+    // Motivo opcional: vai só no aviso ao autor
+    return this.prayerRequestsService.reject(id, user, body?.reason);
+  }
+
+  // ========== DENÚNCIA ==========
+
+  /**
+   * Denunciar um pedido do mural (diretriz 1.2 da App Store). Mesmo plano do
+   * "Rezei por isso": quem enxerga o pedido no mural sempre pode denunciá-lo.
+   * Limite por minuto contra abuso.
+   */
+  @Post(':id/report')
+  @PlanGated('prayer-requests', 'prayerRequest')
+  @UseGuards(JwtAuthGuard)
+  @Throttle({ default: { limit: 10, ttl: 60_000 } })
+  report(@Param('id') id: string, @Body() body: ReportPrayerRequestDto, @CurrentUser() user: any) {
+    return this.prayerRequestsService.report(id, user, body?.reason);
+  }
+
+  /** "Não ver mais pedidos desta pessoa" (só pedido com nome; anônimo → 400). Mesmo plano da denúncia. */
+  @Post(':id/block-author')
+  @PlanGated('prayer-requests', 'prayerRequest')
+  @UseGuards(JwtAuthGuard)
+  @Throttle({ default: { limit: 10, ttl: 60_000 } })
+  blockAuthor(@Param('id') id: string, @CurrentUser() user: any) {
+    return this.prayerRequestsService.blockAuthor(id, user);
   }
 
   // ========== CONTADOR DE ORAÇÕES ==========

@@ -1,5 +1,5 @@
 import { Test, TestingModule } from '@nestjs/testing';
-import { ForbiddenException } from '@nestjs/common';
+import { BadRequestException, ForbiddenException } from '@nestjs/common';
 import { ScheduleStatus, UserRole } from '@prisma/client';
 import { SchedulesService } from './schedules.service';
 import { PrismaService } from '../../database/prisma.service';
@@ -72,6 +72,7 @@ describe('SchedulesService', () => {
       role: 'Leitor',
       communityPastoralId: 'cp-1',
       member: { id: 'member-1', userId: 'user-member-1', fullName: 'Joao Silva' },
+      schedule: { date: new Date('2099-06-20T00:00:00Z'), startTime: '19:00', endTime: null, event: null },
     };
 
     const updatedAssignment = {
@@ -165,6 +166,7 @@ describe('SchedulesService', () => {
       role: 'Leitor',
       communityPastoralId: 'cp-1',
       member: { id: 'member-1', userId: 'user-member-1', fullName: 'Joao Silva' },
+      schedule: { date: new Date('2099-06-20T00:00:00Z'), startTime: '19:00', endTime: null, event: null },
     };
 
     beforeEach(() => {
@@ -195,6 +197,7 @@ describe('SchedulesService', () => {
       await service.confirmAssignment('assignment-1', {
         id: 'coordinator-user-1',
         role: UserRole.PASTORAL_COORDINATOR,
+        coordinatedPastoralIds: ['cp-1'],
       } as any);
 
       expect(hierarchyService.hasAccessToSchedule).toHaveBeenCalledWith('coordinator-user-1', 'schedule-1');
@@ -209,6 +212,29 @@ describe('SchedulesService', () => {
       );
     });
 
+    it('BESC-05: coordenador de pastoral não responde por membro de outra pastoral', async () => {
+      await expect(
+        service.confirmAssignment('assignment-1', {
+          id: 'coordinator-user-1',
+          role: UserRole.PASTORAL_COORDINATOR,
+          coordinatedPastoralIds: ['cp-outra'],
+        } as any),
+      ).rejects.toThrow(ForbiddenException);
+      expect(prisma.scheduleAssignment.update).not.toHaveBeenCalled();
+    });
+
+    it('AESC-08 / BESC-07: escala cancelada não recebe confirmação', async () => {
+      prisma.scheduleAssignment.findUnique.mockResolvedValue({
+        ...baseAssignment,
+        schedule: { ...baseAssignment.schedule, status: ScheduleStatus.CANCELLED, deletedAt: null },
+      });
+
+      await expect(
+        service.confirmAssignment('assignment-1', { id: 'user-member-1', role: UserRole.VOLUNTEER } as any),
+      ).rejects.toThrow(BadRequestException);
+      expect(prisma.scheduleAssignment.update).not.toHaveBeenCalled();
+    });
+
     it('usuario comum nao pode confirmar a escala de outro membro', async () => {
       await expect(
         service.confirmAssignment('assignment-1', {
@@ -217,6 +243,30 @@ describe('SchedulesService', () => {
         } as any),
       ).rejects.toThrow(ForbiddenException);
       expect(prisma.scheduleAssignment.update).not.toHaveBeenCalled();
+    });
+
+    it('AAGE-09: o proprio membro nao responde escala de dia que ja passou (fila offline antiga)', async () => {
+      prisma.scheduleAssignment.findUnique.mockResolvedValue({
+        ...baseAssignment,
+        schedule: { date: new Date('2020-06-20T00:00:00Z'), startTime: '19:00', endTime: null, event: null },
+      });
+
+      await expect(
+        service.confirmAssignment('assignment-1', { id: 'user-member-1', role: UserRole.VOLUNTEER } as any),
+      ).rejects.toThrow(BadRequestException);
+      expect(prisma.scheduleAssignment.update).not.toHaveBeenCalled();
+    });
+
+    it('AAGE-09: a coordenacao ainda confirma escala passada (para dar presenca)', async () => {
+      hierarchyService.hasAccessToSchedule.mockResolvedValue(true);
+      prisma.scheduleAssignment.findUnique.mockResolvedValue({
+        ...baseAssignment,
+        schedule: { date: new Date('2020-06-20T00:00:00Z'), startTime: '19:00', endTime: null, event: null },
+      });
+
+      await service.confirmAssignment('assignment-1', { id: 'coordinator-user-1', role: UserRole.PARISH_ADMIN } as any);
+
+      expect(prisma.scheduleAssignment.update).toHaveBeenCalled();
     });
 
     it('coordenador sem acesso a escala e bloqueado', async () => {
@@ -268,6 +318,39 @@ describe('SchedulesService', () => {
 
       expect(prisma.scheduleAssignment.findMany).not.toHaveBeenCalled();
       expect(notificationsService.notifyUsers).not.toHaveBeenCalled();
+    });
+
+    it('escala ja cancelada: cancelar de novo nao repete o aviso', async () => {
+      prisma.schedule.findUnique.mockResolvedValue({
+        id: 'schedule-1',
+        title: 'Missa das 19h',
+        status: ScheduleStatus.CANCELLED,
+        date: new Date('2026-06-20T19:00:00Z'),
+      });
+
+      await service.updateScheduleStatus('schedule-1', ScheduleStatus.CANCELLED);
+
+      expect(notificationsService.notifyUsers).not.toHaveBeenCalled();
+    });
+
+    it('desfazer o cancelamento avisa a equipe de que a escala foi reaberta', async () => {
+      prisma.schedule.findUnique.mockResolvedValue({
+        id: 'schedule-1',
+        title: 'Missa das 19h',
+        status: ScheduleStatus.CANCELLED,
+        date: new Date('2026-06-20T19:00:00Z'),
+      });
+      prisma.scheduleAssignment.findMany.mockResolvedValue([{ member: { userId: 'user-1' } }]);
+
+      await service.updateScheduleStatus('schedule-1', ScheduleStatus.OPEN);
+
+      expect(notificationsService.notifyUsers).toHaveBeenCalledWith(
+        ['user-1'],
+        'TEAM_BROADCAST',
+        'Escala reaberta',
+        expect.stringContaining('Desconsidere o aviso de cancelamento'),
+        { type: 'TEAM_BROADCAST', kind: 'schedule-reopened', scheduleId: 'schedule-1' },
+      );
     });
   });
 

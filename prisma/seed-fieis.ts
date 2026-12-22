@@ -4,11 +4,13 @@ import * as bcrypt from 'bcrypt';
 // Trava de produção (achado B55): contra o banco do Railway só com CONFIRM_PROD=sim
 const { assertNotProduction } = require('./lib/prod-guard.cjs');
 assertNotProduction('seed-fieis');
+// Senha de SEED_ADMIN_PASSWORD ou aleatória (INFR-02): nunca fixa no código
+const { seedPassword, describeSeedPassword } = require('./lib/seed-password.cjs');
 
 const prisma = new PrismaClient();
 
-const COMMUNITY_ID = 'cmrb9g83o0007cvq4k1g6ttk1';
-const PASSWORD = 'dsy281325';
+// Uso: npx ts-node prisma/seed-fieis.ts <id da comunidade>
+const COMMUNITY_ID = (process.argv[2] ?? '').trim();
 const TOTAL = 35;
 
 const NOMES = [
@@ -50,6 +52,9 @@ const NOMES = [
 ];
 
 async function main() {
+  if (!COMMUNITY_ID) {
+    throw new Error('Informe o id da comunidade: npx ts-node prisma/seed-fieis.ts <id da comunidade>');
+  }
   console.log('🌱 Iniciando seed de 35 fiéis...');
 
   const community = await prisma.community.findUnique({
@@ -62,7 +67,8 @@ async function main() {
 
   console.log(`📍 Comunidade: ${community.name}`);
 
-  const hashedPassword = await bcrypt.hash(PASSWORD, 10);
+  const initial = seedPassword();
+  const hashedPassword = await bcrypt.hash(initial.password, 10);
   let created = 0;
   let skipped = 0;
 
@@ -86,7 +92,7 @@ async function main() {
           role: UserRole.FAITHFUL,
           communityId: COMMUNITY_ID,
           isActive: true,
-          forcePasswordChange: false,
+          forcePasswordChange: true,
         },
       });
 
@@ -108,7 +114,7 @@ async function main() {
 
   console.log(`✅ ${created} fiéis criados (${skipped} já existiam e foram pulados).`);
   console.log(`   Emails: fiel1@parish.com ... fiel${TOTAL}@parish.com`);
-  console.log(`   Senha: ${PASSWORD}`);
+  console.log(`   Senha (a mesma para todos): ${describeSeedPassword(initial)}`);
 }
 
 main()

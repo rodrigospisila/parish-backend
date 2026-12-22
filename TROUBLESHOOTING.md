@@ -1,6 +1,14 @@
 # 🔧 Troubleshooting - Problemas Comuns
 
-Este documento lista os problemas mais comuns e suas soluções.
+Este documento lista os problemas mais comuns e suas soluções no ambiente de
+**desenvolvimento local**.
+
+> **Nunca rode `prisma migrate reset`, os scripts de reset ou o seed fora do banco local.**
+> `prisma migrate reset` apaga o banco para o qual o `DATABASE_URL` aponta e não passa
+> pela trava de produção dos scripts. Problema de migration em **produção**: siga
+> [`docs/MIGRATIONS.md`](docs/MIGRATIONS.md) (`migrate resolve`, nunca reset).
+
+O backend usa só **npm** (o `package-lock.json` é o único lockfile) e **Node 22**.
 
 ---
 
@@ -15,7 +23,7 @@ The column `users.parishId` does not exist in the current database.
 ### **Causa:**
 As migrations mais recentes não foram aplicadas no seu banco de dados local.
 
-### **Solução 1: Usar o script de reset (RECOMENDADO)**
+### **Solução 1: Usar o script de reset (só banco local — apaga os dados)**
 
 **Windows:**
 ```cmd
@@ -43,33 +51,33 @@ Se você NÃO quer perder os dados:
 cd parish-backend
 
 # 1. Gerar Prisma Client atualizado
-pnpm prisma generate
+npx prisma generate
 
 # 2. Aplicar migrations pendentes
-pnpm prisma migrate deploy
+npx prisma migrate deploy
 
 # 3. Criar SYSTEM_ADMIN (se necessário)
-pnpm prisma db seed
+npx prisma db seed
 ```
 
-### **Solução 3: Reset completo manual**
+### **Solução 3: Reset completo manual (só banco local)**
 
-Se as soluções acima não funcionarem:
+Se as soluções acima não funcionarem, e **somente no banco local** (confira o `DATABASE_URL`):
 
 ```bash
 cd parish-backend
 
-# 1. Resetar banco (APAGA TODOS OS DADOS!)
-pnpm prisma migrate reset --force --skip-seed
+# 1. Resetar banco LOCAL (APAGA TODOS OS DADOS!)
+npx prisma migrate reset --force --skip-seed
 
 # 2. Gerar Prisma Client
-pnpm prisma generate
+npx prisma generate
 
 # 3. Aplicar migrations
-pnpm prisma migrate deploy
+npx prisma migrate deploy
 
 # 4. Criar SYSTEM_ADMIN
-pnpm prisma db seed
+npx prisma db seed
 ```
 
 ---
@@ -170,7 +178,7 @@ Isso NÃO é um erro! O seed detecta que já existe um SYSTEM_ADMIN e pula a cri
 Nenhuma ação necessária. Use as credenciais existentes:
 ```
 Email: system@parish.app
-Senha: System@Admin123
+Senha: a impressa pelo seed quando a conta foi criada (ou a de SEED_ADMIN_PASSWORD)
 ```
 
 ### **Se você esqueceu a senha:**
@@ -178,7 +186,7 @@ Senha: System@Admin123
 **Opção 1: Deletar e recriar**
 ```bash
 # Via Prisma Studio
-pnpm prisma studio
+npx prisma studio
 # Deletar o usuário SYSTEM_ADMIN manualmente
 
 # Ou via SQL
@@ -187,7 +195,7 @@ DELETE FROM users WHERE role = 'SYSTEM_ADMIN';
 \q
 
 # Executar seed novamente
-pnpm prisma db seed
+npx prisma db seed
 ```
 
 **Opção 2: Resetar senha via SQL**
@@ -214,33 +222,7 @@ Dependências não foram instaladas.
 ### **Solução:**
 ```bash
 cd parish-backend
-pnpm install
-```
-
----
-
-## ❌ Erro: "pnpm: command not found"
-
-### **Problema:**
-```
-pnpm: command not found
-```
-
-### **Causa:**
-pnpm não está instalado.
-
-### **Solução:**
-
-**Windows:**
-```cmd
-npm install -g pnpm
-```
-
-**Linux/Mac:**
-```bash
-npm install -g pnpm
-# ou
-curl -fsSL https://get.pnpm.io/install.sh | sh -
+npm ci
 ```
 
 ---
@@ -253,8 +235,8 @@ Login falha com "Credenciais inválidas".
 ### **Causas Possíveis:**
 
 1. **Senha incorreta**
-   - Verifique: `System@Admin123` (case-sensitive!)
-   - S maiúsculo, A maiúsculo, @ e números
+   - Use a senha impressa pelo seed (ou a de `SEED_ADMIN_PASSWORD`) — diferencia maiúsculas de minúsculas
+   - Se perdeu a senha, recrie a conta (seção acima)
 
 2. **Email incorreto**
    - Verifique: `system@parish.app`
@@ -262,7 +244,7 @@ Login falha com "Credenciais inválidas".
 
 3. **SYSTEM_ADMIN não foi criado**
    ```bash
-   pnpm prisma db seed
+   npx prisma db seed
    ```
 
 4. **Banco desatualizado**
@@ -272,7 +254,7 @@ Login falha com "Credenciais inválidas".
 
 ### **Verificar se usuário existe:**
 ```bash
-pnpm prisma studio
+npx prisma studio
 # Abrir tabela "users"
 # Procurar por role = SYSTEM_ADMIN
 ```
@@ -289,21 +271,26 @@ Error: Migration failed to apply
 ### **Causa:**
 Conflito entre o estado do banco e as migrations.
 
-### **Solução 1: Reset completo (RECOMENDADO)**
-```bash
-./scripts/reset-database.sh
-```
+> **Nunca rode `migrate reset` fora do banco local.** Em produção (P3009 no deploy do
+> Railway), o procedimento é o de [`docs/MIGRATIONS.md`](docs/MIGRATIONS.md): conferir o que
+> ficou aplicado, corrigir à mão e marcar com `migrate resolve`. Escrever no banco de
+> produção é decisão do Rodrigo.
 
-### **Solução 2: Resolver manualmente**
+### **Banco local: resolver sem apagar**
 ```bash
 # Ver status das migrations
-pnpm prisma migrate status
+npx prisma migrate status
 
 # Marcar migrations como aplicadas (se já foram aplicadas manualmente)
-pnpm prisma migrate resolve --applied "nome_da_migration"
+npx prisma migrate resolve --applied "nome_da_migration"
 
-# Ou marcar como rolledback
-pnpm prisma migrate resolve --rolled-back "nome_da_migration"
+# Ou marcar como desfeita (o próximo migrate deploy reaplica)
+npx prisma migrate resolve --rolled-back "nome_da_migration"
+```
+
+### **Banco local: recomeçar do zero (apaga os dados locais)**
+```bash
+./scripts/reset-database.sh
 ```
 
 ---
@@ -377,8 +364,8 @@ Prisma Client não foi gerado.
 ### **Solução:**
 ```bash
 cd parish-backend
-pnpm install
-pnpm prisma generate
+npm ci
+npx prisma generate
 ```
 
 ---
@@ -411,8 +398,9 @@ nano .env  # ou notepad .env no Windows
 Conteúdo mínimo:
 ```env
 DATABASE_URL="postgresql://postgres:postgres@localhost:5432/parish_db?schema=public"
-JWT_SECRET="seu-secret-aqui-muito-seguro-e-aleatorio"
-JWT_EXPIRES_IN="7d"
+# segredos com 32+ caracteres: openssl rand -hex 32
+JWT_SECRET="<gerado>"
+JWT_REFRESH_SECRET="<outro gerado>"
 ```
 
 ---
@@ -438,12 +426,12 @@ psql -U postgres -d parish_db -c "SELECT version();"
 
 ### **Verificar migrations:**
 ```bash
-pnpm prisma migrate status
+npx prisma migrate status
 ```
 
 ### **Verificar se SYSTEM_ADMIN existe:**
 ```bash
-pnpm prisma studio
+npx prisma studio
 # Abrir tabela "users"
 ```
 
@@ -467,8 +455,8 @@ Se nenhuma das soluções acima funcionou:
 
 1. **Verificar versões:**
 ```bash
-node --version    # Deve ser >= 18
-pnpm --version    # Deve ser >= 8
+node --version    # Deve ser 22.x (o mesmo do Dockerfile)
+npm --version
 psql --version    # Deve ser >= 14
 ```
 
@@ -476,14 +464,13 @@ psql --version    # Deve ser >= 14
 ```bash
 cd parish-backend
 rm -rf node_modules
-rm pnpm-lock.yaml
-pnpm install
+npm ci
 ```
 
 3. **Verificar logs:**
 ```bash
 # Ver logs do backend
-pnpm start:dev
+npm run start:dev
 
 # Ver logs do PostgreSQL
 # (comandos acima na seção de diagnóstico)
@@ -491,7 +478,7 @@ pnpm start:dev
 
 4. **Reset completo do ambiente:**
 ```bash
-# Deletar banco
+# Deletar banco LOCAL
 dropdb parish_db
 
 # Recriar banco
@@ -500,7 +487,7 @@ createdb parish_db
 # Reinstalar dependências
 cd parish-backend
 rm -rf node_modules
-pnpm install
+npm ci
 
 # Executar script de reset
 ./scripts/reset-database.sh
@@ -518,4 +505,4 @@ pnpm install
 
 ---
 
-**Última atualização:** 01/11/2025
+**Última atualização:** 22/12/2026

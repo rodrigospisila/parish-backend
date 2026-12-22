@@ -30,8 +30,20 @@ const EMPTY_TTL_MS = 60 * 60 * 1000;
 const CACHE_MAX = 5000;
 /** Fila cheia (mais de ~20 s de espera): recusa na hora em vez de prender a conexão. */
 const MAX_QUEUE = 20;
+/**
+ * A rota pública (sem login) só entra com a fila até a metade: poucos IPs
+ * anônimos não travam o posicionamento de pinos no painel.
+ */
+const MAX_PUBLIC_QUEUE = 10;
 
 const MSG_BUSY = 'A busca de endereços está muito procurada agora. Tente de novo em alguns segundos.';
+/** Provedor recusou, caiu ou demorou: não é "endereço não encontrado". */
+const MSG_UNAVAILABLE = 'Busca de endereços indisponível agora. Tente de novo em instantes.';
+
+export interface SearchOptions {
+  /** Chamada da rota pública sem login (fila reservada para o painel). */
+  public?: boolean;
+}
 
 /**
  * Geocodificação (endereço → coordenadas) via OpenStreetMap Nominatim, só no
@@ -71,12 +83,12 @@ export class GeocodingService {
   }
 
   /** Busca livre (cidade, bairro, endereço). */
-  async search(query: string): Promise<GeocodeResult[]> {
+  async search(query: string, options: SearchOptions = {}): Promise<GeocodeResult[]> {
     const q = (query || '').trim().slice(0, 200);
     if (q.length < 3) {
       throw new BadRequestException('Informe um endereço com ao menos 3 caracteres');
     }
-    return this.cached(`q:${normalize(q)}`, `q=${encodeURIComponent(q)}`);
+    return this.cached(`q:${normalize(q)}`, `q=${encodeURIComponent(q)}`, options.public ? MAX_PUBLIC_QUEUE : MAX_QUEUE);
   }
 
   /** Busca estruturada (rua + cidade + UF), usada pelo "Buscar pelo endereço" do mapa do território. */
@@ -94,7 +106,7 @@ export class GeocodingService {
     return this.cached(`s:${normalize(street)}|${normalize(city)}|${normalize(state)}`, params);
   }
 
-  private async cached(key: string, params: string): Promise<GeocodeResult[]> {
+  private async cached(key: string, params: string, maxQueue = MAX_QUEUE): Promise<GeocodeResult[]> {
     const hit = this.cache.get(key);
     if (hit && this.nowMs() - hit.at < hit.ttl) {
       // LRU: o usado agora vai para o fim
@@ -107,10 +119,12 @@ export class GeocodingService {
     const pending = this.inflight.get(key);
     if (pending) return pending;
 
-    const promise = this.enqueue(params)
+    const promise = this.enqueue(params, maxQueue)
       .then((value) => {
-        if (value) this.remember(key, value);
-        return value ?? [];
+        // Falha do provedor: 503 (antes virava lista vazia e a pessoa achava que digitou errado)
+        if (!value) throw new ServiceUnavailableException(MSG_UNAVAILABLE);
+        this.remember(key, value);
+        return value;
       })
       .finally(() => this.inflight.delete(key));
     this.inflight.set(key, promise);
@@ -127,8 +141,8 @@ export class GeocodingService {
   }
 
   /** Entra na fila global; `null` = o provedor falhou (não vai para o cache). */
-  private enqueue(params: string): Promise<GeocodeResult[] | null> {
-    if (this.queued >= MAX_QUEUE) {
+  private enqueue(params: string, maxQueue: number): Promise<GeocodeResult[] | null> {
+    if (this.queued >= maxQueue) {
       return Promise.reject(new ServiceUnavailableException(MSG_BUSY));
     }
     this.queued += 1;

@@ -77,6 +77,11 @@ describe('PlatformGrowthService — só agregados', () => {
 
     expect(r.newFaithful7d).toBe(2);
     expect(r.activeUsers30d).toBe(42);
+    // Ativo = login OU sessão renovada no período (o app reabre sem novo login)
+    const since = new Date(now.getTime() - 30 * 24 * 60 * 60 * 1000);
+    expect(prisma.user.count.mock.calls[0][0].where).toEqual({
+      OR: [{ lastLogin: { gte: since } }, { refreshTokens: { some: { createdAt: { gte: since } } } }],
+    });
     expect(r.topCommunities).toEqual([
       { communityId: 'A', name: 'Comunidade A', city: 'Imbituva', state: 'PR', newCount: 2, planStatus: 'TRIAL' },
     ]);

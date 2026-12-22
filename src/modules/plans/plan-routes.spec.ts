@@ -11,12 +11,14 @@ import { JoinRequestsController } from '../pastorals/join-requests.controller';
 import { EventsController } from '../events/events.controller';
 import { ReportsController } from '../reports/reports.controller';
 import { MembersController } from '../members/members.controller';
+import { TitheController } from '../tithe/tithe.controller';
 
 const CONTROLLERS: Record<string, any> = {
   CatechesisController,
   SchedulesController,
   SwapsController,
   JoinRequestsController,
+  TitheController,
 };
 
 describe('plan-routes — regras por rota apontam para métodos que existem', () => {
@@ -30,7 +32,9 @@ describe('plan-routes — regras por rota apontam para métodos que existem', ()
 
   it('lançamento (11/11/2026): a exceção grátis B12 (escalas de um evento) saiu — evento é pago', () => {
     expect(PLAN_ROUTE_RULES['SchedulesController.findAllSchedules']).toBeUndefined();
-    expect(Object.values(PLAN_ROUTE_RULES).filter((rule) => rule.kind === 'free')).toEqual([]);
+    expect(Object.keys(PLAN_ROUTE_RULES).filter((key) => PLAN_ROUTE_RULES[key].kind === 'free')).toEqual([
+      'TitheController.preferences',
+    ]);
     // As rotas "minhas" continuam
     expect(Object.keys(PLAN_ROUTE_RULES).sort()).toEqual([
       'CatechesisController.myClasses',
@@ -38,7 +42,20 @@ describe('plan-routes — regras por rota apontam para métodos que existem', ()
       'JoinRequestsController.mine',
       'SchedulesController.findMyAssignments',
       'SwapsController.mine',
+      'TitheController.preferences',
     ]);
+  });
+
+  it('PATCH /tithe/my/preferences: sem plano só DESLIGA (lembrete nulo, WhatsApp false); ligar continua pago', () => {
+    const rule = PLAN_ROUTE_RULES['TitheController.preferences'];
+    if (rule.kind !== 'free') throw new Error('esperava regra free');
+    expect(rule.when({ body: { reminderDay: null } })).toBe(true);
+    expect(rule.when({ body: { whatsappOptIn: false } })).toBe(true);
+    expect(rule.when({ body: { reminderDay: null, whatsappOptIn: false } })).toBe(true);
+    expect(rule.when({ body: { reminderDay: 10 } })).toBe(false);
+    expect(rule.when({ body: { whatsappOptIn: true } })).toBe(false);
+    expect(rule.when({ body: { reminderDay: null, whatsappOptIn: 'true' } })).toBe(false);
+    expect(rule.when({ body: { reminderDay: 0 } })).toBe(false);
   });
 });
 

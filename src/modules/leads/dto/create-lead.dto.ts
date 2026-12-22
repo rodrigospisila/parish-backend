@@ -1,7 +1,10 @@
 import { Equals, IsEmail, IsIn, IsOptional, IsString, Matches, MaxLength, MinLength } from 'class-validator';
 
-/** Origens aceitas no formulário público (as demais — CLAIM, SUGGESTION, MANUAL — são internas). */
-export const PUBLIC_LEAD_SOURCES = ['SITE', 'DEMO_REQUEST'] as const;
+/**
+ * Origens aceitas no formulário público (as demais — CLAIM, SUGGESTION, MANUAL — são internas).
+ * PLAN_REQUEST: "Pedir contratação" em Plano e assinatura quando o checkout online está fechado (WCAS-08).
+ */
+export const PUBLIC_LEAD_SOURCES = ['SITE', 'DEMO_REQUEST', 'PLAN_REQUEST'] as const;
 
 /**
  * POST /public/leads — "Quero o Parish na minha paróquia" / "Agendar demonstração".

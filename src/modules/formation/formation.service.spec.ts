@@ -1,5 +1,5 @@
 import { Test, TestingModule } from '@nestjs/testing';
-import { BadRequestException, NotFoundException } from '@nestjs/common';
+import { BadRequestException, ConflictException, ForbiddenException, NotFoundException } from '@nestjs/common';
 import { UserRole } from '@prisma/client';
 import { FormationService } from './formation.service';
 import { PrismaService } from '../../database/prisma.service';
@@ -245,6 +245,83 @@ describe('FormationService (3.4)', () => {
       prisma.formationTrack.findFirst.mockResolvedValue({ id: 'tr1' });
       await service.createCourse({ name: 'MESC', trackId: 'tr1' }, coord);
       expect(prisma.formationCourse.create).toHaveBeenCalled();
+    });
+  });
+
+  describe('correção do catálogo e das inscrições (WPAS-13)', () => {
+    it('updateCourse: trilha de outra paróquia → 400; null tira o curso da trilha', async () => {
+      prisma.formationCourse.findFirst.mockResolvedValue({ id: 'cur1', parishId: 'p1' });
+      prisma.formationCourse.update = jest.fn().mockResolvedValue({ id: 'cur1' });
+      prisma.formationTrack.findFirst.mockResolvedValue(null);
+      await expect(service.updateCourse('cur1', { trackId: 'tr-alheia' }, coord)).rejects.toBeInstanceOf(BadRequestException);
+      expect(prisma.formationCourse.update).not.toHaveBeenCalled();
+
+      await service.updateCourse('cur1', { trackId: null, validityMonths: null, name: ' MESC ' }, coord);
+      expect(prisma.formationCourse.update.mock.calls[0][0].data).toEqual({ trackId: null, validityMonths: null, name: 'MESC' });
+    });
+
+    it('curso de outra paróquia → 403', async () => {
+      prisma.formationCourse.findFirst.mockResolvedValue({ id: 'cur1', parishId: 'p2' });
+      await expect(service.updateCourse('cur1', { name: 'X' }, coord)).rejects.toBeInstanceOf(ForbiddenException);
+    });
+
+    it('removeCourse com inscritos → 409; sem inscritos, exclusão lógica', async () => {
+      prisma.formationCourse.findFirst.mockResolvedValue({ id: 'cur1', parishId: 'p1' });
+      prisma.formationCourse.update = jest.fn().mockResolvedValue({ id: 'cur1' });
+      prisma.formationEnrollment.count = jest.fn().mockResolvedValue(2);
+      await expect(service.removeCourse('cur1', coord)).rejects.toBeInstanceOf(ConflictException);
+      expect(prisma.formationCourse.update).not.toHaveBeenCalled();
+
+      prisma.formationEnrollment.count.mockResolvedValue(0);
+      await expect(service.removeCourse('cur1', coord)).resolves.toEqual({ id: 'cur1', removed: true });
+      expect(prisma.formationCourse.update).toHaveBeenCalledWith({ where: { id: 'cur1' }, data: { deletedAt: expect.any(Date) } });
+    });
+
+    it('removeEnrollment: concluída → 400; pendente é retirada', async () => {
+      prisma.formationEnrollment.deleteMany = jest.fn().mockResolvedValue({ count: 1 });
+      prisma.formationEnrollment.findUnique.mockResolvedValue({ id: 'en1', status: 'COMPLETED', course: { parishId: 'p1' } });
+      await expect(service.removeEnrollment('en1', coord)).rejects.toBeInstanceOf(BadRequestException);
+      expect(prisma.formationEnrollment.deleteMany).not.toHaveBeenCalled();
+
+      prisma.formationEnrollment.findUnique.mockResolvedValue({ id: 'en1', status: 'ENROLLED', course: { parishId: 'p1' } });
+      await expect(service.removeEnrollment('en1', coord)).resolves.toEqual({ id: 'en1', removed: true });
+    });
+
+    it('reopenEnrollment: certificado já emitido → 409; sem certificado volta a inscrito', async () => {
+      prisma.formationEnrollment.updateMany = jest.fn().mockResolvedValue({ count: 1 });
+      prisma.formationEnrollment.findUnique.mockResolvedValue({
+        id: 'en1',
+        status: 'COMPLETED',
+        certificateIssuedAt: new Date(),
+        course: { parishId: 'p1' },
+      });
+      await expect(service.reopenEnrollment('en1', coord)).rejects.toBeInstanceOf(ConflictException);
+      expect(prisma.formationEnrollment.updateMany).not.toHaveBeenCalled();
+
+      prisma.formationEnrollment.findUnique.mockResolvedValue({
+        id: 'en1',
+        status: 'COMPLETED',
+        certificateIssuedAt: null,
+        course: { parishId: 'p1' },
+      });
+      await service.reopenEnrollment('en1', coord);
+      expect(prisma.formationEnrollment.updateMany).toHaveBeenCalledWith({
+        where: { id: 'en1', status: 'COMPLETED', certificateIssuedAt: null },
+        data: { status: 'ENROLLED', completedAt: null, expiresAt: null },
+      });
+    });
+
+    it('trilha: só a paróquia edita; excluir solta os cursos dela', async () => {
+      const communityCoord = { id: 'u5', role: UserRole.COMMUNITY_COORDINATOR, parishId: 'p1' } as any;
+      await expect(service.updateTrack('tr1', { name: 'X' }, communityCoord)).rejects.toBeInstanceOf(ForbiddenException);
+
+      prisma.formationTrack.findFirst.mockResolvedValue({ id: 'tr1', parishId: 'p1' });
+      prisma.formationTrack.update = jest.fn().mockReturnValue('upd-track');
+      prisma.formationCourse.updateMany = jest.fn().mockReturnValue('upd-courses');
+      prisma.$transaction = jest.fn().mockResolvedValue([]);
+      await service.removeTrack('tr1', coord);
+      expect(prisma.formationCourse.updateMany).toHaveBeenCalledWith({ where: { trackId: 'tr1' }, data: { trackId: null } });
+      expect(prisma.$transaction).toHaveBeenCalledWith(['upd-courses', 'upd-track']);
     });
   });
 });

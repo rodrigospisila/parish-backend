@@ -1,4 +1,4 @@
-import { Body, Controller, Get, Param, Patch, Post, Query, UseGuards } from '@nestjs/common';
+import { Body, Controller, Delete, Get, Param, Patch, Post, Query, Request, UseGuards } from '@nestjs/common';
 import { Throttle } from '@nestjs/throttler';
 import { UserRole } from '@prisma/client';
 import { JwtAuthGuard } from '../auth/guards/jwt-auth.guard';
@@ -11,7 +11,10 @@ import { UpdateLeadDto } from './dto/update-lead.dto';
 const MINUTE = 60_000;
 const HOUR = 3_600_000;
 
-/** Formulário público do site ("Quero na minha paróquia" / demonstração). */
+/**
+ * Formulário público do site ("Quero na minha paróquia" / demonstração) e o
+ * "Pedir contratação" do painel com o checkout fechado (`source: 'PLAN_REQUEST'`).
+ */
 @Controller('public/leads')
 export class PublicLeadsController {
   constructor(private readonly leads: LeadsService) {}
@@ -46,5 +49,11 @@ export class PlatformLeadsController {
   @Patch(':id')
   update(@Param('id') id: string, @Body() dto: UpdateLeadDto) {
     return this.leads.update(id, dto);
+  }
+
+  /** DELETE /platform/leads/:id → `{ anonymized: true }` (apaga os dados pessoais do contato; LGPD) */
+  @Delete(':id')
+  anonymize(@Param('id') id: string, @Request() req) {
+    return this.leads.anonymize(id, req.user);
   }
 }

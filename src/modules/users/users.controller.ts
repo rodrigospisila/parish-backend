@@ -24,6 +24,7 @@ import { ChangePasswordDto } from './dto/change-password.dto';
 import { UpdateMyCommunityDto } from './dto/update-my-community.dto';
 import { AcceptTermsDto } from './dto/accept-terms.dto';
 import { DeleteAccountDto } from './dto/delete-account.dto';
+import { UpdateMeDto } from './dto/update-me.dto';
 import { JwtAuthGuard } from '../auth/guards/jwt-auth.guard';
 import { RolesGuard } from '../auth/guards/roles.guard';
 import { Roles } from '../auth/decorators/roles.decorator';
@@ -50,11 +51,24 @@ export class UsersController {
    * Lista de usuários do escopo. Sem @Roles de propósito: o service é a lista
    * explícita de papéis (negar por padrão) e responde 403 com mensagem clara
    * em pt-BR — o RolesGuard só devolveria "Forbidden resource" ao coordenador
-   * de pastoral/voluntário/fiel.
+   * de pastoral/voluntário/fiel. Sem `page`: lista (array) como antes; com
+   * `page`: envelope paginado `{ items, total, page, pageSize }`. Filtros
+   * opcionais: `role`, `isActive`, `communityId` (`none` = sem vínculo) e
+   * ordem `sort`/`dir`.
    */
   @Get()
-  findAll(@Request() req) {
-    return this.usersService.findAll(req.user);
+  findAll(
+    @Request() req,
+    @Query('q') q?: string,
+    @Query('page') page?: string,
+    @Query('pageSize') pageSize?: string,
+    @Query('role') role?: string,
+    @Query('isActive') isActive?: string,
+    @Query('communityId') communityId?: string,
+    @Query('sort') sort?: string,
+    @Query('dir') dir?: string,
+  ) {
+    return this.usersService.findAll(req.user, { q, page, pageSize, role, isActive, communityId, sort, dir });
   }
 
   /**
@@ -64,6 +78,19 @@ export class UsersController {
   @Get('me')
   getMe(@Request() req) {
     return this.usersService.findMe(req.user.id);
+  }
+
+  /**
+   * Correção dos próprios dados (nome, e-mail, celular) por qualquer conta.
+   * Trocar e-mail ou celular exige `currentPassword`; celular só com
+   * `verifiedPhoneToken` (SMS). Freio por usuário: a senha errada não vira
+   * oráculo. Devolve o mesmo que GET /users/me. IMPORTANTE: antes de :id.
+   */
+  @Patch('me')
+  @UseGuards(UserThrottlerGuard)
+  @Throttle({ default: { limit: 10, ttl: 60_000 } })
+  updateMe(@Body() body: UpdateMeDto, @Request() req, @Ip() ip: string) {
+    return this.usersService.updateMe(req.user.id, body, { ip });
   }
 
   /**
@@ -81,12 +108,13 @@ export class UsersController {
   /**
    * Registra (ou limpa, enviando pushToken: null) o token de push do dispositivo
    * do usuário logado. Usado pelo app mobile após o login/permissão concedida
-   * e no logout.
+   * e no logout. `platform` ('ios' | 'android', opcional — o app 1.2.0 não manda)
+   * fica na conta: push de dízimo não vai ao iPhone (CAPP-10).
    * IMPORTANTE: Esta rota deve vir ANTES de :id para não ser interpretada como parâmetro
    */
   @Patch('me/push-token')
-  updateMyPushToken(@Body() body: { pushToken: string | null }, @Request() req) {
-    return this.notificationsService.registerPushToken(req.user.id, body.pushToken);
+  updateMyPushToken(@Body() body: { pushToken: string | null; platform?: string }, @Request() req) {
+    return this.notificationsService.registerPushToken(req.user.id, body.pushToken, body.platform);
   }
 
   /**

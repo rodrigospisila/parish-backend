@@ -6,6 +6,7 @@ import { AuditService } from '../../common/audit.service';
 import { memberOfParishWhere, resolveCoordinatedPastoralIds } from '../pastorals/coordination-scope';
 import { PlanAccessService } from '../plans/plan-access.service';
 import { planMark } from '../../common/plan-list';
+import { parseDayInput } from '../pastorals/civil-day';
 
 /**
  * Documentos e memória pastoral (roadmap 3.3).
@@ -118,10 +119,9 @@ export class DocumentsService {
     if (typeof dto.title !== 'string' || !dto.title.trim()) throw new BadRequestException('Informe o título');
     if (typeof dto.category !== 'string' || !dto.category.trim()) throw new BadRequestException('Informe a categoria');
     const fileUrl = this.cleanFileUrl(dto.fileUrl);
-    const validUntil = dto.validUntil ? new Date(dto.validUntil) : null;
-    if (validUntil && Number.isNaN(validUntil.getTime())) {
-      throw new BadRequestException('Validade inválida — use AAAA-MM-DD');
-    }
+    // Validade é só dia: ancorada ao meio-dia de Brasília (meia-noite UTC
+    // aparecia como o dia anterior e "vencia" na noite da véspera)
+    const validUntil = parseDayInput(dto.validUntil, 'Validade');
     if (!user.parishId && user.role !== UserRole.SYSTEM_ADMIN) {
       throw new BadRequestException('Usuário sem paróquia vinculada');
     }
@@ -269,6 +269,10 @@ export class DocumentsService {
       throw new ForbiddenException('Sem permissão para versionar documentos');
     }
     const fileUrl = this.cleanFileUrl(dto.fileUrl);
+    // Versão vazia (sem arquivo nem observação) só aumentava o número
+    if (!fileUrl && !dto.storageKey?.trim() && !dto.notes?.trim()) {
+      throw new BadRequestException('Informe o link do arquivo ou uma observação para a nova versão');
+    }
     const nextVersion = doc.currentVersion + 1;
 
     const [updated] = await this.prisma.$transaction([
@@ -293,6 +297,66 @@ export class DocumentsService {
     ]);
 
     await this.auditService.log({ actor: this.auditActor(user), action: 'UPDATE', entity: 'PastoralDocument', entityId: id, metadata: { newVersion: nextVersion } });
+    return updated;
+  }
+
+  /**
+   * Corrige os dados do documento (título, categoria, comunidade, validade)
+   * sem criar versão nova. Comunidade `null` = documento da paróquia inteira.
+   */
+  async update(
+    id: string,
+    dto: { title?: string; category?: string; communityId?: string | null; validUntil?: string | null },
+    user: CurrentUser,
+  ) {
+    const doc = await this.loadInScope(id, user);
+    if (!this.canManage(user.role)) throw new ForbiddenException('Sem permissão');
+
+    const data: { title?: string; category?: string; communityId?: string | null; validUntil?: Date | null } = {};
+    if (dto.title !== undefined) {
+      if (!dto.title.trim()) throw new BadRequestException('Informe o título');
+      data.title = dto.title.trim();
+    }
+    if (dto.category !== undefined) {
+      if (!dto.category.trim()) throw new BadRequestException('Informe a categoria');
+      data.category = dto.category.trim();
+    }
+    if (dto.validUntil !== undefined) data.validUntil = parseDayInput(dto.validUntil, 'Validade');
+    if (dto.communityId !== undefined && (dto.communityId || null) !== doc.communityId) {
+      const communityId = dto.communityId || null;
+      if (communityId) {
+        const inScope = await this.hierarchyService.isCommunityInScope(user, communityId);
+        if (!inScope) throw new ForbiddenException('Comunidade fora do seu escopo');
+        const community = await this.prisma.community.findUnique({
+          where: { id: communityId },
+          select: { parishId: true },
+        });
+        if (!community || community.parishId !== doc.parishId) {
+          throw new ForbiddenException('Comunidade fora da paróquia do documento');
+        }
+        if (doc.communityPastoralId) {
+          const pastoral = await this.prisma.communityPastoral.findFirst({
+            where: { id: doc.communityPastoralId },
+            select: { communityId: true },
+          });
+          if (pastoral && pastoral.communityId !== communityId) {
+            throw new BadRequestException('A pastoral do documento não pertence à comunidade informada');
+          }
+        }
+      }
+      data.communityId = communityId;
+    }
+
+    if (!Object.keys(data).length) return doc;
+
+    const updated = await this.prisma.pastoralDocument.update({ where: { id }, data });
+    await this.auditService.log({
+      actor: this.auditActor(user),
+      action: 'UPDATE',
+      entity: 'PastoralDocument',
+      entityId: id,
+      metadata: { fields: Object.keys(data) },
+    });
     return updated;
   }
 

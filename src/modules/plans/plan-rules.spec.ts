@@ -7,6 +7,7 @@ import {
   isPaidFeature,
   isPeriodOverdue,
   monthlyEquivalentCents,
+  paidAccessEndsAt,
   parseEnforcement,
   PAID_FEATURES,
   PARISH_LEVEL_FEATURES,
@@ -29,6 +30,19 @@ describe('plan-rules — hasPaidAccess', () => {
     expect(hasPaidAccess({ status: 'TRIAL', trialEndsAt: now }, now)).toBe(false); // vence no instante
     expect(hasPaidAccess({ status: 'TRIAL', trialEndsAt: null }, now)).toBe(false);
     expect(hasPaidAccess({ status: 'TRIAL', trialEndsAt: at(3).toISOString() }, now)).toBe(true); // aceita string
+  });
+
+  it('TRIAL já contratado (conta PENDING, 1ª cobrança compensando): carência depois do fim do teste', () => {
+    const pending = { status: 'TRIAL' as const, billingStatus: 'PENDING', graceDays: 15 };
+    expect(hasPaidAccess({ ...pending, trialEndsAt: at(-3) }, now)).toBe(true);
+    expect(hasPaidAccess({ ...pending, trialEndsAt: at(-14) }, now)).toBe(true);
+    expect(hasPaidAccess({ ...pending, trialEndsAt: at(-16) }, now)).toBe(false);
+    expect(hasPaidAccess({ ...pending, trialEndsAt: null }, now)).toBe(false);
+    // Sem contratação (ou conta cancelada/ativa): acaba no fim do teste, como antes
+    expect(hasPaidAccess({ status: 'TRIAL', trialEndsAt: at(-3), graceDays: 15 }, now)).toBe(false);
+    expect(hasPaidAccess({ status: 'TRIAL', trialEndsAt: at(-3), graceDays: 15, billingStatus: 'CANCELED' }, now)).toBe(false);
+    // FREE com conta PENDING não ganha nada
+    expect(hasPaidAccess({ status: 'FREE', trialEndsAt: at(-3), billingStatus: 'PENDING' }, now)).toBe(false);
   });
 
   it('ACTIVE: em dia, ou vencido só até o fim da carência (M38)', () => {
@@ -64,6 +78,19 @@ describe('plan-rules — hasPaidAccess', () => {
   it('SUSPENDED e CANCELED nunca têm acesso (mesmo com datas no futuro)', () => {
     expect(hasPaidAccess({ status: 'SUSPENDED', trialEndsAt: at(10), currentPeriodEnd: at(10) }, now)).toBe(false);
     expect(hasPaidAccess({ status: 'CANCELED', trialEndsAt: at(10), currentPeriodEnd: at(10) }, now)).toBe(false);
+  });
+
+  it('paidAccessEndsAt: fim do acesso com a carência; null sem acesso ou sem prazo', () => {
+    expect(paidAccessEndsAt({ status: 'TRIAL', trialEndsAt: at(5), graceDays: 15 }, now)).toEqual(at(5));
+    // Teste contratado com a 1ª cobrança em aberto: vai até o fim da carência
+    expect(paidAccessEndsAt({ status: 'TRIAL', trialEndsAt: at(-2), graceDays: 15, billingStatus: 'PENDING' }, now)).toEqual(at(13));
+    expect(paidAccessEndsAt({ status: 'ACTIVE', currentPeriodEnd: at(-3), graceDays: 15 }, now)).toEqual(at(12));
+    expect(paidAccessEndsAt({ status: 'PAST_DUE', currentPeriodEnd: at(-3), graceDays: 15 }, now)).toEqual(at(12));
+    expect(paidAccessEndsAt({ status: 'ACTIVE', currentPeriodEnd: null }, now)).toBeNull();
+    expect(paidAccessEndsAt({ status: 'ACTIVE', currentPeriodEnd: at(-20), graceDays: 15 }, now)).toBeNull();
+    expect(paidAccessEndsAt({ status: 'TRIAL', trialEndsAt: at(-1) }, now)).toBeNull();
+    expect(paidAccessEndsAt({ status: 'SUSPENDED', currentPeriodEnd: at(10) }, now)).toBeNull();
+    expect(paidAccessEndsAt(null, now)).toBeNull();
   });
 });
 

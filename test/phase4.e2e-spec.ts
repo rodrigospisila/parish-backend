@@ -155,11 +155,32 @@ describe('Fase 4 — Operação e diferenciais (e2e)', () => {
       .send({ communityId, personName: 'Dona Rita', reason: 'SICK', consentGiven: false })
       .expect(400);
 
-    // com consentimento → 201
+    // com consentimento, mas sem a pastoral que vai atender → 400
     await request(app.getHttpServer())
       .post('/visitation/requests')
       .set(auth())
       .send({ communityId, personName: 'Dona Rita', reason: 'SICK', consentGiven: true })
+      .expect(400);
+
+    // com consentimento e pastoral da comunidade → 201
+    const globalPastoral = await prisma.globalPastoral.upsert({
+      where: { name: 'Pastoral da Saúde (e2e)' },
+      update: {},
+      create: { name: 'Pastoral da Saúde (e2e)' },
+    });
+    const communityPastoral = await prisma.communityPastoral.create({
+      data: { globalPastoralId: globalPastoral.id, communityId },
+    });
+    await request(app.getHttpServer())
+      .post('/visitation/requests')
+      .set(auth())
+      .send({
+        communityId,
+        communityPastoralId: communityPastoral.id,
+        personName: 'Dona Rita',
+        reason: 'SICK',
+        consentGiven: true,
+      })
       .expect(201);
   });
 

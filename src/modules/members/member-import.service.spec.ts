@@ -113,6 +113,7 @@ describe('MemberImportService', () => {
   let service: MemberImportService;
   let candidates: any[];
   let globalCpfs: string[];
+  let deletedCpfsInScope: string[];
 
   const candidate = (over: Partial<any>) => ({
     id: 'm-x',
@@ -142,6 +143,7 @@ describe('MemberImportService', () => {
   beforeEach(() => {
     candidates = [];
     globalCpfs = [];
+    deletedCpfsInScope = [];
     let seq = 0;
     tx = {
       member: {
@@ -158,6 +160,7 @@ describe('MemberImportService', () => {
       member: {
         findMany: jest.fn(async ({ where }: any) => {
           if (where.cpf) return globalCpfs.map((cpf) => ({ cpf }));
+          if (where.AND?.some((part: any) => part.deletedAt)) return deletedCpfsInScope.map((cpf) => ({ cpf }));
           return candidates;
         }),
       },
@@ -242,6 +245,72 @@ describe('MemberImportService', () => {
     expect(res).toMatchObject({ skipped: 3, created: 1 });
   });
 
+  it('E2E-01: mesmo e-mail (sem diferença de caixa) E mesmo nome é duplicado forte; repetido na planilha vira erro', async () => {
+    candidates = [candidate({ id: 'm-mail', fullName: 'Já Existe', email: 'Existe@Test.com' })];
+    const res = await service.run(
+      {
+        communityId: 'c1',
+        dryRun: true,
+        rows: [
+          { fullName: 'Novo Um', email: 'novo1@test.com' },
+          { fullName: 'JA EXISTE', email: 'EXISTE@test.com' },
+          { fullName: 'Novo Um', email: 'NOVO1@test.com' },
+        ],
+      },
+      parishAdmin,
+    );
+    expect(res.rows[0]).toMatchObject({ status: 'OK', action: 'CREATE', duplicate: null });
+    expect(res.rows[1]).toMatchObject({
+      status: 'DUPLICATE',
+      action: 'SKIP',
+      duplicate: { memberId: 'm-mail', reasons: ['EMAIL'], strong: true },
+    });
+    expect(res.rows[2].errors).toEqual(['Repetida na planilha (mesma pessoa da linha 1)']);
+    expect(res).toMatchObject({ created: 1, skipped: 1, failed: 1 });
+  });
+
+  it('RB-CADASTROS-01: casal com o mesmo e-mail (MEMBERS) — nome diferente cria, sem duplicado nem repetição', async () => {
+    candidates = [candidate({ id: 'm-joao', fullName: 'João Silva', email: 'familia@test.com' })];
+    const res = await service.run(
+      {
+        communityId: 'c1',
+        dryRun: true,
+        rows: [
+          { fullName: 'Maria Silva', email: 'familia@test.com' },
+          { fullName: 'Pedro Silva', email: 'FAMILIA@test.com' },
+        ],
+      },
+      parishAdmin,
+    );
+    expect(res.rows[0]).toMatchObject({ status: 'OK', action: 'CREATE', duplicate: null, errors: [] });
+    expect(res.rows[1]).toMatchObject({ status: 'OK', action: 'CREATE', duplicate: null, errors: [] });
+    expect(res).toMatchObject({ created: 2, skipped: 0, failed: 0 });
+  });
+
+  it('RB-CADASTROS-01: casal com o mesmo e-mail (TITHERS) — a esposa é cadastrada, o marido não é alterado', async () => {
+    candidates = [
+      candidate({
+        id: 'm-joao',
+        fullName: 'João Silva',
+        email: 'familia@test.com',
+        tither: { id: 't1', registrationNumber: '10', status: 'ACTIVE' },
+      }),
+    ];
+    const res = await service.run(
+      {
+        kind: 'TITHERS',
+        communityId: 'c1',
+        rows: [{ fullName: 'Maria Silva', email: 'familia@test.com', registrationNumber: '11' }],
+      },
+      parishAdmin,
+    );
+    expect(res.rows[0]).toMatchObject({ action: 'CREATE', duplicate: null, memberId: 'm-new-1' });
+    expect(tx.member.update).not.toHaveBeenCalled();
+    expect(tx.tither.upsert).not.toHaveBeenCalled();
+    expect(tx.tither.create).toHaveBeenCalledWith({ data: { memberId: 'm-new-1', registrationNumber: '11' } });
+    expect(res).toMatchObject({ created: 1, updated: 0 });
+  });
+
   it('linha repetida na planilha vira erro; CPF de fora do escopo só é conferido na GRAVAÇÃO (sem revelar onde)', async () => {
     globalCpfs = [OTHER_VALID_CPF.replace(/\D/g, '')];
     const rows = [
@@ -262,6 +331,15 @@ describe('MemberImportService', () => {
     expect(res.rows[2].errors[0]).not.toMatch(/paróquia de|cadastrad[oa] em/);
     const entry = audit.log.mock.calls.find(([e]: any) => e.metadata?.bulkImport)[0];
     expect(entry.metadata).toMatchObject({ cpfRows: 1, cpfOutOfScope: 1 });
+  });
+
+  it('BDAD-04: CPF de cadastro EXCLUÍDO no escopo de quem importa aponta a restauração', async () => {
+    const cpf = OTHER_VALID_CPF.replace(/\D/g, '');
+    globalCpfs = [cpf];
+    deletedCpfsInScope = [cpf];
+    const res = await service.run({ communityId: 'c1', rows: [{ fullName: 'Bruno Dias', cpf: OTHER_VALID_CPF }] }, parishAdmin);
+    expect(res.rows[0].status).toBe('ERROR');
+    expect(res.rows[0].errors[0]).toMatch(/cadastro excluído/);
   });
 
   it('rowActions: CREATE em cima de CPF existente é erro; UPDATE de membro fora da gestão do coordenador é erro', async () => {

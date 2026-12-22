@@ -1,6 +1,10 @@
-import { Injectable, Logger, OnModuleInit, OnModuleDestroy } from '@nestjs/common';
+import { BeforeApplicationShutdown, Injectable, Logger, OnApplicationShutdown, OnModuleInit } from '@nestjs/common';
 import { Prisma, PrismaClient } from '@prisma/client';
 import { describeSlowQuery, slowQueryThresholdMs } from '../common/logging/slow-query';
+import { drainScheduledJobs } from '../common/scheduled-job-lock';
+
+/** Espera máxima pelas rotinas em andamento no desligamento (abaixo do prazo do Railway). */
+const SHUTDOWN_JOB_DRAIN_MS = 20_000;
 
 /**
  * Campos que NUNCA saem do banco numa leitura comum (omit global do Prisma 6).
@@ -40,7 +44,7 @@ type PrismaServiceOptions = { omit: typeof GLOBAL_OMIT; log: Prisma.LogDefinitio
 @Injectable()
 export class PrismaService
   extends PrismaClient<PrismaServiceOptions>
-  implements OnModuleInit, OnModuleDestroy
+  implements OnModuleInit, BeforeApplicationShutdown, OnApplicationShutdown
 {
   private readonly slowQueryLogger = new Logger('PrismaSlowQuery');
 
@@ -59,7 +63,17 @@ export class PrismaService
     await this.$connect();
   }
 
-  async onModuleDestroy() {
+  /**
+   * Desligamento (main.ts liga enableShutdownHooks): primeiro espera as rotinas
+   * agendadas em andamento; o servidor HTTP fecha em seguida, aguardando as
+   * requisições abertas; só então a conexão com o banco é encerrada.
+   */
+  async beforeApplicationShutdown() {
+    const left = await drainScheduledJobs(SHUTDOWN_JOB_DRAIN_MS);
+    if (left > 0) new Logger('Shutdown').warn(`${left} rotina(s) ainda rodando ao desligar; seguem pelo claim na próxima instância`);
+  }
+
+  async onApplicationShutdown() {
     await this.$disconnect();
   }
 }

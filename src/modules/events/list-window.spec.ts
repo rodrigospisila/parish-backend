@@ -104,4 +104,30 @@ describe('GET /events — janela e página', () => {
     expect(query).toEqual(expect.objectContaining({ skip: 25, take: 25, orderBy: [{ startDate: 'asc' }, { id: 'asc' }] }));
     expect(prisma.event.count).toHaveBeenCalledWith({ where: query.where });
   });
+
+  it('fiel/voluntário sem janela nem página: janela padrão de 90 dias atrás a 400 à frente (app 1.2.0)', async () => {
+    const findAll = jest.spyOn(service, 'findAll').mockResolvedValue([] as any);
+    const day = 24 * 60 * 60 * 1000;
+    for (const role of [UserRole.FAITHFUL, UserRole.VOLUNTEER]) {
+      findAll.mockClear();
+      const antes = Date.now();
+      await controller.findAll('c1', undefined, undefined, undefined, undefined, undefined, { id: 'u', role } as any);
+      const window = findAll.mock.calls[0][7]!;
+      expect(window.from!.getTime()).toBeGreaterThanOrEqual(antes - 90 * day);
+      expect(window.from!.getTime()).toBeLessThanOrEqual(Date.now() - 90 * day);
+      expect(window.to!.getTime()).toBeGreaterThanOrEqual(antes + 400 * day);
+      expect(window.to!.getTime()).toBeLessThanOrEqual(Date.now() + 400 * day);
+    }
+  });
+
+  it('janela pedida pelo cliente, startDate/endDate e gestão: sem janela padrão', async () => {
+    const findAll = jest.spyOn(service, 'findAll').mockResolvedValue([] as any);
+    const faithful = { id: 'u', role: UserRole.FAITHFUL } as any;
+    await controller.findAll('c1', undefined, undefined, undefined, undefined, undefined, faithful, '2026-10-01', '2026-10-31');
+    expect(findAll.mock.calls[0][7]).toEqual(parseDateWindow('2026-10-01', '2026-10-31'));
+    await controller.findAll('c1', undefined, undefined, '2026-01-01', undefined, undefined, faithful);
+    expect(findAll.mock.calls[1][7]).toBeUndefined();
+    await controller.findAll('c1', undefined, undefined, undefined, undefined, undefined, coordinator);
+    expect(findAll.mock.calls[2][7]).toBeUndefined();
+  });
 });

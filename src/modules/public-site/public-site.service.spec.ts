@@ -69,6 +69,22 @@ describe('PublicSiteService (contrato C4)', () => {
     });
   });
 
+  it('?platform=: versões próprias de iOS/Android quando definidas; senão as comuns (app sem o parâmetro também)', () => {
+    const service = new PublicSiteService(
+      {} as any,
+      configWith({
+        APP_MIN_VERSION: '1.2.0',
+        APP_LATEST_VERSION: '1.3.0',
+        APP_MIN_VERSION_IOS: '1.3.0',
+        APP_LATEST_VERSION_ANDROID: '1.2.5',
+      }),
+    );
+    expect(service.appConfig('ios')).toMatchObject({ minSupportedVersion: '1.3.0', latestVersion: '1.3.0' });
+    expect(service.appConfig('ANDROID')).toMatchObject({ minSupportedVersion: '1.2.0', latestVersion: '1.2.5' });
+    expect(service.appConfig()).toMatchObject({ minSupportedVersion: '1.2.0', latestVersion: '1.3.0' });
+    expect(service.appConfig('web')).toMatchObject({ minSupportedVersion: '1.2.0', latestVersion: '1.3.0' });
+  });
+
   it('valores fora do formato viram null (nunca bloqueiam o app por engano)', () => {
     const service = new PublicSiteService(
       {} as any,

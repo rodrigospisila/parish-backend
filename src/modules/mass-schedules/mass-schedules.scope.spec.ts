@@ -1,7 +1,7 @@
 import { Test, TestingModule } from '@nestjs/testing';
 import { BadRequestException } from '@nestjs/common';
 import { UserRole } from '@prisma/client';
-import { MassSchedulesService } from './mass-schedules.service';
+import { BROAD_SCHEDULES_MESSAGE, MAX_BROAD_SCHEDULES, MassSchedulesService } from './mass-schedules.service';
 import { PrismaService } from '../../database/prisma.service';
 import { HierarchyService } from '../../common/hierarchy.service';
 import { AuditService } from '../../common/audit.service';
@@ -18,7 +18,7 @@ describe('MassSchedulesService — escopo e janela da expansão (A5)', () => {
 
   beforeEach(async () => {
     prisma = {
-      massSchedule: { findMany: jest.fn().mockResolvedValue([]) },
+      massSchedule: { findMany: jest.fn().mockResolvedValue([]), count: jest.fn().mockResolvedValue(0) },
       massScheduleCancellation: { findMany: jest.fn().mockResolvedValue([]) },
     };
     const module: TestingModule = await Test.createTestingModule({
@@ -94,6 +94,36 @@ describe('MassSchedulesService — escopo e janela da expansão (A5)', () => {
     await service.expandOccurrences(...JUL, undefined, undefined, { communityIds: ['a', 'b'] });
 
     expect(whereOf()).toEqual({ communityId: { in: ['a', 'b'] } });
+  });
+
+  describe('teto de horários sem comunidade escolhida (BAGE-02)', () => {
+    const sysAdmin = { id: 'u', role: UserRole.SYSTEM_ADMIN } as any;
+
+    it('plataforma inteira (acima do teto): ocorrências e Agenda Fixa respondem 400 sem expandir', async () => {
+      prisma.massSchedule.count.mockResolvedValue(MAX_BROAD_SCHEDULES + 1);
+
+      await expect(service.expandOccurrences(...JUL, sysAdmin)).rejects.toThrow(BROAD_SCHEDULES_MESSAGE);
+      await expect(service.findAllManaged(sysAdmin)).rejects.toBeInstanceOf(BadRequestException);
+      expect(prisma.massSchedule.count).toHaveBeenCalledWith({ where: {} });
+      expect(prisma.massSchedule.findMany).not.toHaveBeenCalled();
+    });
+
+    it('com comunidade escolhida: nem conta', async () => {
+      await service.expandOccurrences(...JUL, sysAdmin, 'c1');
+      await service.findAllManaged(sysAdmin, 'c1');
+
+      expect(prisma.massSchedule.count).not.toHaveBeenCalled();
+    });
+
+    it('escopo amplo abaixo do teto (paróquia): segue normal', async () => {
+      prisma.massSchedule.count.mockResolvedValue(120);
+      const parishAdmin = { id: 'u', role: UserRole.PARISH_ADMIN, parishId: 'p1' } as any;
+
+      await service.findAllManaged(parishAdmin);
+
+      expect(prisma.massSchedule.count).toHaveBeenCalledWith({ where: { community: { parishId: 'p1' } } });
+      expect(prisma.massSchedule.findMany).toHaveBeenCalled();
+    });
   });
 
   it('maxOccurrenceWindowDays: 62 em escopo amplo, 460 preso a uma comunidade', () => {

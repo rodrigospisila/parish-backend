@@ -92,13 +92,16 @@ export function setRetryAfter(context: ExecutionContext, seconds: number) {
 /**
  * Rastreador por ALVO da requisição (celular ou e-mail no corpo): limita o
  * envio de SMS/e-mail para a mesma pessoa vindo de IPs diferentes. Sem alvo
- * no corpo, cai para o IP.
+ * no corpo, cai para o IP. `email` sem "@" é celular (o forgot-password do
+ * app 1.2.0 manda o número no campo de e-mail) e conta no mesmo alvo.
  */
 export function bodyTargetTracker(req: Record<string, any>): string {
   const body = req.body ?? {};
-  const phoneDigits = typeof body.phone === 'string' ? body.phone.replace(/\D/g, '').slice(-11) : '';
+  const rawEmail = typeof body.email === 'string' ? body.email.trim() : '';
+  const rawPhone = typeof body.phone === 'string' && body.phone ? body.phone : rawEmail.includes('@') ? '' : rawEmail;
+  const phoneDigits = rawPhone.replace(/\D/g, '').slice(-11);
   if (phoneDigits) return `phone:${phoneDigits}`;
-  const email = typeof body.email === 'string' ? body.email.trim().toLowerCase() : '';
+  const email = rawEmail.toLowerCase();
   if (email) return `email:${email}`;
   return `ip:${req.ip}`;
 }

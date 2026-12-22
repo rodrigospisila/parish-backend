@@ -16,6 +16,8 @@ export interface PlanSnapshot {
   graceDays: number;
   /** Limite de membros da faixa (null = sem limite) */
   maxMembers: number | null;
+  /** Status da conta de faturamento do plano (PENDING = contratou, 1ª cobrança em aberto) */
+  billingStatus: string | null;
 }
 
 /** Alvo da checagem: uma comunidade, ou "alguma comunidade" de uma paróquia/diocese. */
@@ -72,6 +74,38 @@ const MAX_CACHE_ENTRIES = 20_000;
 
 /** Teto de ids avaliados numa lista (ex.: scheduleIds) — acima disso, nega. */
 const MAX_LIST_IDS = 500;
+
+/**
+ * Filtro de lista (`restrictToPaid`): a partir de quantas comunidades o acesso
+ * é consultado em lote; abaixo disso, uma a uma (quase sempre cache).
+ */
+const PREFETCH_MIN = 10;
+/** Ids por consulta do lote (`in`). */
+const PREFETCH_CHUNK = 1000;
+
+const PLAN_SNAPSHOT_SELECT = {
+  status: true,
+  trialEndsAt: true,
+  currentPeriodEnd: true,
+  graceDays: true,
+  tier: { select: { key: true, maxMembers: true } },
+  billingAccount: { select: { status: true } },
+} satisfies Prisma.CommunityPlanSelect;
+
+function toPlanSnapshot(
+  row: Prisma.CommunityPlanGetPayload<{ select: typeof PLAN_SNAPSHOT_SELECT }> | null,
+): PlanSnapshot | null {
+  if (!row) return null;
+  return {
+    status: row.status,
+    tierKey: row.tier?.key ?? null,
+    trialEndsAt: row.trialEndsAt,
+    currentPeriodEnd: row.currentPeriodEnd,
+    graceDays: row.graceDays,
+    maxMembers: row.tier?.maxMembers ?? null,
+    billingStatus: row.billingAccount?.status ?? null,
+  };
+}
 
 /**
  * Papéis abaixo de PARISH_ADMIN: o escopo de um `communityId` explícito também
@@ -406,28 +440,60 @@ export class PlanAccessService {
     const hit = this.cached(this.planCache, communityId);
     if (hit) return hit.value;
 
-    const row = await this.prisma.communityPlan.findUnique({
-      where: { communityId },
-      select: {
-        status: true,
-        trialEndsAt: true,
-        currentPeriodEnd: true,
-        graceDays: true,
-        tier: { select: { key: true, maxMembers: true } },
-      },
-    });
-    const value: PlanSnapshot | null = row
-      ? {
-          status: row.status,
-          tierKey: row.tier?.key ?? null,
-          trialEndsAt: row.trialEndsAt,
-          currentPeriodEnd: row.currentPeriodEnd,
-          graceDays: row.graceDays,
-          maxMembers: row.tier?.maxMembers ?? null,
-        }
-      : null;
+    const row = await this.prisma.communityPlan.findUnique({ where: { communityId }, select: PLAN_SNAPSHOT_SELECT });
+    const value = toPlanSnapshot(row);
     this.store(this.planCache, communityId, value);
     return value;
+  }
+
+  /**
+   * Lista grande de comunidades (ex.: avisos públicos do país inteiro): enche
+   * os caches de plano, piloto e teste herdado em lote — no máximo 3 consultas
+   * por bloco de ids — em vez de até 3 consultas por comunidade. Mesmas regras
+   * de `communityHasAccess`, que depois só lê o cache.
+   */
+  private async prefetchAccess(ids: string[], now: Date): Promise<void> {
+    for (let start = 0; start < ids.length; start += PREFETCH_CHUNK) {
+      const chunk = ids.slice(start, start + PREFETCH_CHUNK);
+
+      const planMissing = chunk.filter((id) => !this.cached(this.planCache, id));
+      if (planMissing.length) {
+        const rows = await this.prisma.communityPlan.findMany({
+          where: { communityId: { in: planMissing } },
+          select: { communityId: true, ...PLAN_SNAPSHOT_SELECT },
+        });
+        const byId = new Map(rows.map((row) => [row.communityId, row]));
+        for (const id of planMissing) this.store(this.planCache, id, toPlanSnapshot(byId.get(id) ?? null));
+      }
+
+      const plans = new Map(chunk.map((id) => [id, this.cached(this.planCache, id)?.value ?? null]));
+      const pilotMissing = chunk.filter(
+        (id) => !hasPaidAccess(plans.get(id), now) && !this.cached(this.pilotCache, `community:${id}`),
+      );
+      if (pilotMissing.length) {
+        const pilots = await this.prisma.community.findMany({
+          where: { id: { in: pilotMissing }, parish: pilotParishWhere() },
+          select: { id: true },
+        });
+        const found = new Set(pilots.map((row) => row.id));
+        for (const id of pilotMissing) this.store(this.pilotCache, `community:${id}`, found.has(id));
+      }
+
+      const heirMissing = chunk.filter(
+        (id) =>
+          !plans.get(id) &&
+          this.cached(this.pilotCache, `community:${id}`)?.value === false &&
+          !this.cached(this.heirCache, id),
+      );
+      if (heirMissing.length) {
+        const heirs = await this.prisma.community.findMany({
+          where: { AND: [{ id: { in: heirMissing } }, trialHeirCommunityWhere(now)] },
+          select: { id: true },
+        });
+        const found = new Set(heirs.map((row) => row.id));
+        for (const id of heirMissing) this.store(this.heirCache, id, found.has(id));
+      }
+    }
   }
 
   /**
@@ -506,14 +572,25 @@ export class PlanAccessService {
     const [rows, extra] = await Promise.all([
       this.prisma.communityPlan.findMany({
         where: { status: { in: PAID_STATUSES }, community },
-        select: { communityId: true, status: true, trialEndsAt: true, currentPeriodEnd: true, graceDays: true },
+        select: {
+          communityId: true,
+          status: true,
+          trialEndsAt: true,
+          currentPeriodEnd: true,
+          graceDays: true,
+          billingAccount: { select: { status: true } },
+        },
       }),
       this.prisma.community.findMany({
         where: { AND: [scope, { deletedAt: null }, { OR: [{ parish: pilotParishWhere() }, trialHeirCommunityWhere(now)] }] },
         select: { id: true },
       }),
     ]);
-    const ids = new Set(rows.filter((row) => hasPaidAccess(row, now)).map((row) => row.communityId));
+    const ids = new Set(
+      rows
+        .filter((row) => hasPaidAccess({ ...row, billingStatus: row.billingAccount?.status ?? null }, now))
+        .map((row) => row.communityId),
+    );
     for (const row of extra ?? []) ids.add(row.id);
     return [...ids];
   }
@@ -537,13 +614,13 @@ export class PlanAccessService {
 
   /**
    * Decide o acesso de uma requisição ao recurso pago. Ordem:
-   *  1. recurso da rota (@PlanResource) → comunidade/paróquia dele
-   *     (recurso inexistente → libera: o service responde 404). Lista de ids
-   *     (ex.: scheduleIds): TODOS precisam de acesso. Em feature de nível
-   *     paróquia, alvo de comunidade (aqui e no passo 2) é avaliado pela
-   *     PARÓQUIA dela (`levelTarget`);
-   *  2. communityId explícito (params | query | body), depois parishId — só
-   *     valem DENTRO do escopo do usuário; fora dele → negado (`outOfScope`);
+   *  1. recursos da rota (@PlanResource, TODOS os preenchidos) → comunidade/
+   *     paróquia de cada um (nenhum encontrado → libera: o service responde
+   *     404). Lista de ids (ex.: scheduleIds): TODOS precisam de acesso. Em
+   *     feature de nível paróquia, alvo de comunidade (aqui e no passo 2) é
+   *     avaliado pela PARÓQUIA dela (`levelTarget`);
+   *  2. communityId explícito (params + query + body, todos), senão parishId —
+   *     só valem DENTRO do escopo do usuário; fora dele → negado (`outOfScope`);
    *  3. rota "minhas" (`personal`): comunidades dos recursos do usuário;
    *  4. pelo usuário: DIOCESAN/PARISH_ADMIN (ou recurso de nível paróquia) →
    *     alguma comunidade do escopo; demais → comunidade do usuário (ou algum
@@ -562,13 +639,18 @@ export class PlanAccessService {
     }
     const now = options.now ?? new Date();
 
+    // TODOS os @PlanResource preenchidos contam: o service pode usar o 2º
+    // (ex.: pastoralGroupId no lugar de communityPastoralId) — basta um sem
+    // acesso para negar
+    let fromResource: PlanDecision | null = null;
+    let firstMissing: string | null = null;
     for (const spec of resources) {
       const raws = pickAll(req, spec.from, spec.key);
       if (!raws.length) continue;
       if (raws.length > MAX_LIST_IDS) {
         return { allowed: false, communityId: null, target: `${spec.kind}: ${raws.length} ids (acima de ${MAX_LIST_IDS})` };
       }
-      let last: PlanDecision | null = null;
+      firstMissing ??= `${spec.kind}:${raws[0]}`;
       for (const raw of raws) {
         const target = await this.resolveResource(spec.kind, raw);
         if (!target) continue; // inexistente: o service responde 404
@@ -578,28 +660,32 @@ export class PlanAccessService {
         }
         const decision = await this.evaluate(await this.levelTarget(meta, target), now);
         if (!decision.allowed) return decision;
+        fromResource = decision;
+      }
+    }
+    if (fromResource) return fromResource;
+    if (firstMissing) return { allowed: true, communityId: null, target: `${firstMissing} (não encontrado)` };
+
+    // Todas as fontes juntas (params + query + body): o service costuma ler o
+    // body, então avaliar só a 1ª fonte deixava `?communityId=<paga>` liberar
+    // um body com a capela sem plano. parishId só quando não há communityId.
+    for (const key of ['communityId', 'parishId'] as const) {
+      const ids = [
+        ...new Set((['params', 'query', 'body'] as const).flatMap((from) => pickAll(req, from, key))),
+      ];
+      if (!ids.length) continue;
+      if (ids.length > MAX_LIST_IDS) {
+        return { allowed: false, communityId: null, target: `${key}: ${ids.length} ids (acima de ${MAX_LIST_IDS})` };
+      }
+      let last: PlanDecision | null = null;
+      for (const id of ids) {
+        const target: PlanTarget = key === 'communityId' ? { communityId: id } : { parishId: id };
+        if (!(await this.inPlanScope(user, target, meta.feature))) return outOfScope(target);
+        const decision = await this.evaluate(await this.levelTarget(meta, target), now);
+        if (!decision.allowed) return decision;
         last = decision;
       }
-      return last ?? { allowed: true, communityId: null, target: `${spec.kind}:${raws[0]} (não encontrado)` };
-    }
-
-    for (const key of ['communityId', 'parishId'] as const) {
-      for (const from of ['params', 'query', 'body'] as const) {
-        const ids = pickAll(req, from, key);
-        if (!ids.length) continue;
-        if (ids.length > MAX_LIST_IDS) {
-          return { allowed: false, communityId: null, target: `${key}: ${ids.length} ids (acima de ${MAX_LIST_IDS})` };
-        }
-        let last: PlanDecision | null = null;
-        for (const id of ids) {
-          const target: PlanTarget = key === 'communityId' ? { communityId: id } : { parishId: id };
-          if (!(await this.inPlanScope(user, target, meta.feature))) return outOfScope(target);
-          const decision = await this.evaluate(await this.levelTarget(meta, target), now);
-          if (!decision.allowed) return decision;
-          last = decision;
-        }
-        return last!;
-      }
+      return last!;
     }
 
     if (options.personal) return this.decidePersonal(meta, user, now);
@@ -831,6 +917,7 @@ export class PlanAccessService {
   ): Promise<Set<string> | null> {
     if (this.enforcement() !== 'on' || user?.role === UserRole.SYSTEM_ADMIN) return null;
     const unique = [...new Set(communityIds.filter((id): id is string => !!id))];
+    if (unique.length >= PREFETCH_MIN) await this.prefetchAccess(unique, now);
     const allowed = new Set<string>();
     for (const id of unique) {
       if (await this.communityHasAccess(id, now)) allowed.add(id);

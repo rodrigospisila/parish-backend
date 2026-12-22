@@ -64,6 +64,7 @@ describe('EventRemindersService (2.2)', () => {
       'Lembrete de evento',
       'Amanhã: "Missa" em 15/07, 19:00 — Matriz.',
       { eventId: 'e1' },
+      { bulk: true },
     );
     expect(prisma.event.updateMany).toHaveBeenCalledWith({
       where: {

@@ -114,4 +114,25 @@ describe('PlanningService (3.2)', () => {
       expect(prisma.pastoralAction.create).toHaveBeenCalled();
     });
   });
+
+  describe('prazo da ação (dia civil)', () => {
+    beforeEach(() => {
+      prisma.pastoralObjective.findUnique.mockResolvedValue({ id: 'o1', plan: { parishId: 'p1' } });
+    });
+
+    it('ISO à meia-noite UTC ou só o dia viram o dia às 12:00Z (não aparece um dia antes)', async () => {
+      await service.addAction('o1', { title: 'A', dueDate: '2026-12-20T00:00:00.000Z' }, coord);
+      await service.addAction('o1', { title: 'B', dueDate: '2026-12-20' }, coord);
+      const dues = prisma.pastoralAction.create.mock.calls.map(([args]: any[]) => args.data.dueDate.toISOString());
+      expect(dues).toEqual(['2026-12-20T12:00:00.000Z', '2026-12-20T12:00:00.000Z']);
+    });
+
+    it('prazo inválido → 400; vazio → sem prazo', async () => {
+      await expect(service.addAction('o1', { title: 'A', dueDate: '20/12/2026' }, coord)).rejects.toBeInstanceOf(
+        BadRequestException,
+      );
+      await service.addAction('o1', { title: 'B', dueDate: '' }, coord);
+      expect(prisma.pastoralAction.create.mock.calls[0][0].data.dueDate).toBeNull();
+    });
+  });
 });

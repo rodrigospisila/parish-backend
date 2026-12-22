@@ -9,7 +9,8 @@ import { BadRequestException } from '@nestjs/common';
  *    ("2026-10-31") vale o dia inteiro: vira "< 2026-11-01T00:00Z".
  *  • `page` (1, 2, ...) e `pageSize` (padrão 50, máx. 200): só com `page` a
  *    resposta muda para `{ items, total, page, pageSize }`.
- *  • Sem nenhum desses parâmetros a resposta é exatamente a de antes (lista).
+ *  • Sem nenhum desses parâmetros a resposta é a de antes (lista) — exceto
+ *    fiel/voluntário em GET /events, que ganha a janela padrão abaixo.
  */
 export const DEFAULT_PAGE_SIZE = 50;
 export const MAX_PAGE_SIZE = 200;
@@ -97,6 +98,26 @@ export function dateWindowFilter(window?: DateWindow): { gte?: Date; lte?: Date;
   }
   return filter;
 }
+
+/**
+ * Janela padrão de GET /events para fiel/voluntário que não manda `from`/`to`
+ * nem `page` (o app 1.2.0 pede a comunidade inteira a cada abertura do
+ * calendário): de 90 dias atrás a 400 dias à frente. Gestão continua sem
+ * janela padrão (o painel lista tudo).
+ */
+export const DEFAULT_FAITHFUL_PAST_DAYS = 90;
+export const DEFAULT_FAITHFUL_FUTURE_DAYS = 400;
+
+export function defaultFaithfulWindow(now: Date = new Date()): DateWindow {
+  const day = 24 * 60 * 60 * 1000;
+  return {
+    from: new Date(now.getTime() - DEFAULT_FAITHFUL_PAST_DAYS * day),
+    to: new Date(now.getTime() + DEFAULT_FAITHFUL_FUTURE_DAYS * day),
+  };
+}
+
+/** Teto das rotas antigas da agenda (/events/type/:type, /range, /recurring), que não paginam. */
+export const LEGACY_LIST_MAX = 500;
 
 /** skip/take do Prisma para a página. */
 export function pageArgs(page: PageRequest): { skip: number; take: number } {

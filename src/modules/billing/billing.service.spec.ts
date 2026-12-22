@@ -85,6 +85,8 @@ function setup(
       update: jest.fn().mockResolvedValue({}),
     },
     community: { findMany: jest.fn() },
+    // Comunidades arquivadas/inativas que seguem na assinatura (GET /billing/me)
+    communityPlan: { findMany: jest.fn().mockResolvedValue([]) },
     // Teste já usado pela paróquia? (AUTO_TRIAL / START_TRIAL / TRIAL_REQUESTED)
     communityPlanEvent: { findFirst: jest.fn().mockResolvedValue(opts.trialEvent ?? null) },
     planTier: { findMany: jest.fn().mockResolvedValue(tiers) },
@@ -146,7 +148,7 @@ describe('BillingService', () => {
       const res = await ctx.service.me(admin);
       expect(res).toMatchObject({ checkoutAvailable: false, billingAccount: null, payments: [], trialDays: 30, enforcement: 'log' });
       expect(res.communities[0].plan).toMatchObject({ status: 'FREE', tierKey: null, activeMembers: 12, pilot: false });
-      expect(res.communities[1].plan).toMatchObject({ status: 'ACTIVE', pilot: true, paidAccess: true });
+      expect(res.communities[1].plan).toMatchObject({ status: 'ACTIVE', pilot: true, paidAccess: true, accessEndsAt: null });
       expect(res.tiers).toHaveLength(2);
       expect(ctx.prisma.platformPayment.findMany).not.toHaveBeenCalled();
     });
@@ -198,19 +200,41 @@ describe('BillingService', () => {
       pilot.prisma.community.findMany.mockResolvedValue([{ id: 'nova', name: 'Capela nova', communityPlan: null }]);
       const res = await pilot.service.me(admin);
       expect(res.trial).toEqual({ available: false, usedAt: null, endsAt: null });
-      expect(res.communities[0].plan).toMatchObject({ status: 'FREE', paidAccess: true });
+      // Comunidade nova (sem plano) de paróquia do piloto também é piloto: não vira "grátis" na tela
+      expect(res.communities[0].plan).toMatchObject({ status: 'FREE', paidAccess: true, pilot: true, accessEndsAt: null });
 
       const paid = setup();
+      const periodEnd = new Date(Date.now() + 10 * DAY);
       paid.prisma.community.findMany.mockResolvedValue([
-        { id: 'c1', name: 'Matriz', communityPlan: plan({ status: 'ACTIVE', currentPeriodEnd: new Date(Date.now() + 10 * DAY) }) },
+        { id: 'c1', name: 'Matriz', communityPlan: plan({ status: 'ACTIVE', currentPeriodEnd: periodEnd }) },
       ]);
-      expect((await paid.service.me(admin)).trial.available).toBe(false);
+      const paidRes = await paid.service.me(admin);
+      expect(paidRes.trial.available).toBe(false);
+      // Acesso até o fim do período + 15 dias de carência
+      expect(paidRes.communities[0].plan.accessEndsAt).toEqual(new Date(periodEnd.getTime() + 15 * DAY));
     });
 
     it('com as envs: checkoutAvailable=true', async () => {
       const ctx = setup(fullEnv);
       ctx.prisma.community.findMany.mockResolvedValue([]);
       expect((await ctx.service.me(admin)).checkoutAvailable).toBe(true);
+    });
+
+    it('comunidade arquivada que segue na assinatura aparece em outsideCommunitiesInBilling', async () => {
+      const ctx = setup({}, { account: { ...account, providerSubscriptionId: 'sub_1', status: 'ACTIVE' } });
+      ctx.prisma.community.findMany.mockResolvedValue([{ id: 'c1', name: 'Matriz', communityPlan: null }]);
+      ctx.prisma.communityPlan.findMany.mockResolvedValue([{ communityId: 'c9', priceCents: 4900, community: { name: 'Capela antiga' } }]);
+      const res = await ctx.service.me(admin);
+      expect(res.outsideCommunitiesInBilling).toEqual([{ id: 'c9', name: 'Capela antiga', priceCents: 4900 }]);
+      expect(ctx.prisma.communityPlan.findMany.mock.calls[0][0].where).toMatchObject({
+        billingAccountId: 'acc1',
+        community: { parishId: 'p1', OR: [{ deletedAt: { not: null } }, { status: { not: 'ACTIVE' } }] },
+      });
+      // Sem conta de faturamento: lista vazia, sem consulta
+      const none = setup();
+      none.prisma.community.findMany.mockResolvedValue([]);
+      expect((await none.service.me(admin)).outsideCommunitiesInBilling).toEqual([]);
+      expect(none.prisma.communityPlan.findMany).not.toHaveBeenCalled();
     });
 
     it('fora do escopo → 403; sem paróquia → 400', async () => {
@@ -267,6 +291,19 @@ describe('BillingService', () => {
       expect(ctx.prisma.billingAccount.update).not.toHaveBeenCalled();
     });
 
+    it('paróquia do piloto → 400 PILOT_PARISH antes de falar com o Asaas (nem a comunidade nova vai para a cobrança)', async () => {
+      const ctx = setup(fullEnv, { account, pilot: true });
+      jest.spyOn(ctx.service, 'platformProvider').mockReturnValue(ctx.provider as any);
+      ctx.prisma.community.findMany.mockResolvedValue([{ id: 'nova', name: 'Capela nova', communityPlan: null }]);
+      const error = await ctx.service
+        .checkout(admin, { parishId: 'p1', cycle: 'MONTHLY', items: [{ communityId: 'nova', tierKey: 'capela' }] }, now)
+        .catch((e) => e);
+      expect(error).toBeInstanceOf(BadRequestException);
+      expect(error.getResponse()).toMatchObject({ code: 'PILOT_PARISH' });
+      expect(ctx.prisma.$transaction).not.toHaveBeenCalled();
+      expect(ctx.provider.savePlatformCustomer).not.toHaveBeenCalled();
+    });
+
     it('sem conta de faturamento → 400 BILLING_ACCOUNT_REQUIRED', async () => {
       const ctx = setup(fullEnv, { account: null });
       const error = await ctx.service.checkout(admin, { parishId: 'p1', cycle: 'MONTHLY', items }, now).catch((e) => e);
@@ -306,6 +343,23 @@ describe('BillingService', () => {
         expect.objectContaining({ data: { providerSubscriptionId: 'sub_1', status: 'PENDING' } }),
       );
       expect(ctx.prisma.platformPayment.create).toHaveBeenCalled();
+    });
+
+    it('faixa com limite menor que os membros ativos da comunidade → 400 TIER_TOO_SMALL, sem chamar o Asaas', async () => {
+      const ctx = setup(fullEnv, { account });
+      jest.spyOn(ctx.service, 'platformProvider').mockReturnValue(ctx.provider as any);
+      ctx.prisma.community.findMany.mockResolvedValue(communities);
+      ctx.prisma.planTier.findMany.mockResolvedValue([{ ...tiers[0], maxMembers: 10 }, { ...tiers[1], maxMembers: null }]);
+      // member.count devolve 12 ativos (setup)
+      const error = await ctx.service.checkout(admin, { parishId: 'p1', cycle: 'MONTHLY', items }, now).catch((e) => e);
+      expect(error).toBeInstanceOf(BadRequestException);
+      expect(error.getResponse()).toMatchObject({ code: 'TIER_TOO_SMALL', communityId: 'cap1', maxMembers: 10, activeMembers: 12 });
+      expect(ctx.provider.savePlatformCustomer).not.toHaveBeenCalled();
+      expect(ctx.tx.communityPlan.upsert).not.toHaveBeenCalled();
+
+      // Faixa que comporta (limite = membros ativos) passa
+      ctx.prisma.planTier.findMany.mockResolvedValue([{ ...tiers[0], maxMembers: 12 }, { ...tiers[1], maxMembers: null }]);
+      await expect(ctx.service.checkout(admin, { parishId: 'p1', cycle: 'MONTHLY', items }, now)).resolves.toMatchObject({ created: true });
     });
 
     it('anual: yearlyPriceCents', async () => {

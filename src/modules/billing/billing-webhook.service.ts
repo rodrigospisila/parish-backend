@@ -10,6 +10,7 @@ import { EmailService } from '../messaging/email.service';
 import { NotificationsService } from '../notifications/notifications.service';
 import { BillingService } from './billing.service';
 import {
+  CheckoutSnapshot,
   PAID_EVENTS,
   REFUND_EVENTS,
   brDate,
@@ -73,8 +74,8 @@ const PARSER = new AsaasProvider({ apiKey: '', env: 'sandbox' });
  *   cobrança cobre e com o ciclo dela (retrato da contratação, ver
  *   billing-rules: pickChargeCoverage), currentPeriodEnd = vencimento + ciclo
  *   e CommunityPlanEvent 'BILLING' (byUserId null, data.paidPaymentId). A
- *   mesma cobrança paga de novo (CONFIRMED e depois RECEIVED) não reativa a
- *   comunidade que ela já ativou. Vencido (OVERDUE) → MARK_PAST_DUE. Estorno/chargeback →
+ *   mesma cobrança paga de novo (CONFIRMED e depois RECEIVED) reusa a cobertura
+ *   do 1º evento e não reativa a comunidade que ela já ativou. Vencido (OVERDUE) → MARK_PAST_DUE. Estorno/chargeback →
  *   alerta ao SYSTEM_ADMIN (planos não mudam sozinhos). INVOICE_AUTHORIZED →
  *   link da NFS-e. Planos do piloto (ACTIVE sem prazo) nunca são tocados.
  */
@@ -260,6 +261,21 @@ export class BillingWebhookService {
     return new Set(events.map((event) => event.communityId));
   }
 
+  /** Primeira ativação feita por esta cobrança nesta conta (o 1º evento de pago já processado). */
+  private firstActivationBy(account: WebhookAccount, paymentId: string) {
+    return this.prisma.communityPlanEvent.findFirst({
+      where: {
+        action: 'BILLING',
+        AND: [
+          { data: { path: ['paidPaymentId'], equals: paymentId } },
+          { data: { path: ['billingAccountId'], equals: account.id } },
+        ],
+      },
+      select: { data: true },
+      orderBy: { createdAt: 'asc' },
+    });
+  }
+
   /**
    * Pagamento confirmado: ACTIVATE das comunidades que a cobrança cobre, com
    * currentPeriodEnd = vencimento + ciclo DA COBRANÇA (nunca recua o período).
@@ -278,7 +294,18 @@ export class BillingWebhookService {
     ) {
       throw new Error(`Contratação ${checkoutRef} ainda não gravada; aguardando o reenvio do Asaas`);
     }
-    const coverage = pickChargeCoverage(snapshots, { checkoutRef, valueCents });
+    // 2º evento de pago da mesma cobrança (CONFIRMED e depois RECEIVED): reusa a
+    // cobertura do 1º. Uma troca de comunidade feita entre os dois não ativa a nova.
+    const previous = paymentId ? await this.firstActivationBy(account, paymentId) : null;
+    let coverage: CheckoutSnapshot | null;
+    if (previous) {
+      const previousRef = (previous.data as Record<string, unknown> | null)?.checkoutRef;
+      coverage = snapshots.find((snapshot) => typeof previousRef === 'string' && snapshot.checkoutRef === previousRef) ?? null;
+      // Retrato do 1º evento sumiu (ou evento antigo sem retrato): não ativa nada, sem alerta
+      if (!coverage) return { action: 'already_processed', communityIds: [] as string[] };
+    } else {
+      coverage = pickChargeCoverage(snapshots, { checkoutRef, valueCents });
+    }
     if (!coverage) {
       this.logger.warn(`Pagamento ${paymentId ?? '?'} da conta ${account.id} sem contratação correspondente: nada ativado`);
       await this.alertSystemAdmins(account, 'PAYMENT_UNMATCHED', payment);
@@ -429,8 +456,9 @@ export class BillingWebhookService {
       title,
       body,
       { kind: 'PLATFORM_BILLING_ALERT', event: eventName, billingAccountId: account.id, parishId: account.parishId },
-      // O e-mail vai logo abaixo, explícito: sem o e-mail/SMS de reserva (não duplica)
-      { skipFallback: true },
+      // O e-mail vai logo abaixo, explícito: sem o e-mail/SMS de reserva (não duplica).
+      // Alerta operacional de cobrança: o opt-out de comunicações não o corta.
+      { skipFallback: true, essential: true },
     );
     for (const admin of admins) {
       if (admin.email) await this.email.trySend(admin.email, title, body);

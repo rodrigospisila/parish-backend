@@ -81,4 +81,41 @@ describe('MessagingService', () => {
       expect(service.smsConfigured).toBe(false);
     });
   });
+
+  describe('sendSms com Twilio (BAUT-08)', () => {
+    const configured = {
+      TWILIO_ACCOUNT_SID: 'ACxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx',
+      TWILIO_AUTH_TOKEN: 'token',
+      TWILIO_PHONE_NUMBER: '+15550000000',
+    };
+    const withClient = async (config: Record<string, string | undefined>, create: jest.Mock) => {
+      const service = await buildService(config);
+      (service as any).twilioClient = { messages: { create } };
+      jest.spyOn((service as any).logger, 'warn').mockImplementation(() => undefined);
+      jest.spyOn((service as any).logger, 'error').mockImplementation(() => undefined);
+      return service;
+    };
+
+    it('número inválido ou fixo (21211/21614) vira 400 em português', async () => {
+      const service = await withClient(configured, jest.fn().mockRejectedValue(Object.assign(new Error('Invalid To'), { code: 21614 })));
+      await expect(service.sendSms('+554133334444', 'código')).rejects.toMatchObject({
+        status: 400,
+        message: 'Não foi possível enviar o SMS para este número. Confira o DDD e o número.',
+      });
+    });
+
+    it('outra falha do Twilio vira 503 (não "Erro interno")', async () => {
+      const service = await withClient(configured, jest.fn().mockRejectedValue(Object.assign(new Error('saldo'), { code: 20003 })));
+      await expect(service.sendSms('+5541999998888', 'código')).rejects.toMatchObject({ status: 503 });
+    });
+
+    it('teto diário (SMS_DAILY_LIMIT) recusa com 503 sem chamar o Twilio', async () => {
+      const create = jest.fn().mockResolvedValue({});
+      const service = await withClient({ ...configured, SMS_DAILY_LIMIT: '2' }, create);
+      await service.sendSms('+5541999998881', 'a');
+      await service.sendSms('+5541999998882', 'b');
+      await expect(service.sendSms('+5541999998883', 'c')).rejects.toMatchObject({ status: 503 });
+      expect(create).toHaveBeenCalledTimes(2);
+    });
+  });
 });

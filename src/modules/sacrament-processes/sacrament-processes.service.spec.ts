@@ -86,7 +86,11 @@ describe('SacramentProcessesService — membro do processo (create/celebrate)', 
         updateMany: jest.fn().mockResolvedValue({ count: 1 }),
         update: jest.fn().mockResolvedValue({ id: 'sp1', status: SacramentProcessStatus.CELEBRATED }),
       },
-      sacrament: { create: jest.fn().mockResolvedValue({ id: 'sac1' }), findMany: jest.fn().mockResolvedValue([]) },
+      sacrament: {
+        create: jest.fn().mockResolvedValue({ id: 'sac1' }),
+        update: jest.fn(async ({ where, data }: any) => ({ id: where.id, ...data })),
+        findMany: jest.fn().mockResolvedValue([]),
+      },
     };
     prisma = {
       sacramentProcess: {
@@ -299,6 +303,23 @@ describe('SacramentProcessesService — status, celebração e certidão (M9/M40
     );
     await expect(service.updateStatus('sp1', 'X' as any, parishAdmin)).rejects.toBeInstanceOf(BadRequestException);
     expect(prisma.sacramentProcess.updateMany).not.toHaveBeenCalled();
+  });
+
+  it('WPAS-12: remarca a data (dia civil) e o celebrante; processo celebrado não muda', async () => {
+    prisma.sacramentProcess.findFirst.mockResolvedValue(scheduled);
+    await service.updateDetails('sp1', { scheduledDate: '2026-12-05', celebrant: '  Pe. Novo ' }, parishAdmin);
+    expect(prisma.sacramentProcess.updateMany).toHaveBeenCalledWith({
+      where: { id: 'sp1', deletedAt: null, status: { not: SacramentProcessStatus.CELEBRATED } },
+      data: { scheduledDate: new Date('2026-12-05T12:00:00-03:00'), celebrant: 'Pe. Novo' },
+    });
+    expect(audit.log.mock.calls.at(-1)[0].before).toEqual({ scheduledDate: '2026-11-10T00:00:00.000Z', celebrant: 'Pe. Agendado' });
+    await expect(service.updateDetails('sp1', { scheduledDate: '05/12/2026' }, parishAdmin)).rejects.toBeInstanceOf(
+      BadRequestException,
+    );
+    await expect(service.updateDetails('sp1', {}, parishAdmin)).rejects.toBeInstanceOf(BadRequestException);
+    prisma.sacramentProcess.findFirst.mockResolvedValue({ ...scheduled, status: SacramentProcessStatus.CELEBRATED });
+    await expect(service.updateDetails('sp1', { celebrant: 'Pe. X' }, parishAdmin)).rejects.toThrow(/já celebrado/);
+    expect(prisma.sacramentProcess.updateMany).toHaveBeenCalledTimes(1);
   });
 
   it('processo celebrado não sai de CELEBRATED (nem pelo CAS concorrente)', async () => {
@@ -655,8 +676,23 @@ describe('SacramentProcessesService — status, celebração e certidão (M9/M40
       prisma.sacramentProcess.findFirst.mockResolvedValue({ ...scheduled, type });
       await service.celebrate('sp1', {}, parishAdmin);
     }
-    expect(tx.sacrament.findMany).not.toHaveBeenCalled();
+    // Só a Eucaristia consulta (para lavrar sobre o informado da catequese);
+    // com assento já lavrado, cria como antes
+    expect(tx.sacrament.findMany).toHaveBeenCalledTimes(1);
+    expect(tx.sacrament.update).not.toHaveBeenCalled();
     expect(tx.sacrament.create).toHaveBeenCalledTimes(3);
+  });
+
+  it('BCAT-09: Primeira Eucaristia lavra o assento sobre o "Concluído na catequese" (sem duplicar)', async () => {
+    tx.sacrament.findMany.mockResolvedValue([
+      { id: 'inf1', recordKind: 'INFORMED', notes: 'Concluído na catequese: Eucaristia' },
+    ]);
+    prisma.sacramentProcess.findFirst.mockResolvedValue({ ...scheduled, type: 'FIRST_COMMUNION' });
+    await service.celebrate('sp1', {}, parishAdmin);
+    expect(tx.sacrament.create).not.toHaveBeenCalled();
+    expect(tx.sacrament.update.mock.calls[0][0].where).toEqual({ id: 'inf1' });
+    expect(tx.sacrament.update.mock.calls[0][0].data.recordKind).toBe('RECORD');
+    expect(tx.sacramentProcess.update.mock.calls[0][0].data.sacramentId).toBe('inf1');
   });
 
   it('create: tipo fora do enum ou data agendada inválida → 400', async () => {

@@ -7,6 +7,7 @@ import { runExclusiveJob } from '../../common/scheduled-job-lock';
 import { DEFAULT_PARISH_TIME_ZONE } from '../../common/schedule-time';
 import { PlanAccessService } from '../plans/plan-access.service';
 import { planTransition } from '../plans/plan-transitions';
+import { hasPaidAccess } from '../plans/plan-rules';
 import { EmailService } from '../messaging/email.service';
 import { NotificationsService } from '../notifications/notifications.service';
 import {
@@ -49,6 +50,8 @@ export interface PlanLifecycleResult {
  *    simples) aos PARISH_ADMIN ativos e ao e-mail de cobrança, e notificação
  *    in-app + push (NotificationsService.notifyUsers com `skipFallback`) aos
  *    PARISH_ADMIN — o e-mail já saiu, a notificação não manda outro (S2).
+ *    Sem canal que entregue (nenhum e-mail saiu — SMTP ausente — e nenhum
+ *    admin com o app), a marca do aviso é desfeita e ele sai no dia seguinte.
  * 0. Teste herdado: comunidade ATIVA criada depois do pedido de teste (sem
  *    linha de plano) em paróquia com teste PEDIDO ainda vigente ganha o MESMO
  *    `trialEndsAt` (evento 'TRIAL_INHERITED', byUserId null). Roda ANTES da
@@ -60,9 +63,10 @@ export interface PlanLifecycleResult {
  *    TRIAL_ENDED já foi registrado (ou que não tem aviso a receber: já pagou,
  *    ou venceu há mais de uma semana) — a régua nunca perde o "o teste
  *    terminou". Contratação com a 1ª cobrança ainda em aberto (PENDING) no
- *    fim do teste espera a janela de 7 dias: se o checkout for abandonado, o
- *    aviso TRIAL_ENDED ainda sai (o plano precisa continuar TRIAL para a régua
- *    achá-lo); o acesso já acabou de qualquer forma (hasPaidAccess).
+ *    fim do teste espera a janela de 7 dias e a carência do pagamento
+ *    compensando (hasPaidAccess: trialEndsAt + graceDays): se o checkout for
+ *    abandonado, o aviso TRIAL_ENDED ainda sai (o plano precisa continuar
+ *    TRIAL para a régua achá-lo); se pagar, o webhook ativa o plano.
  *
  * O teste NÃO é mais automático: a paróquia aprovada entra no plano grátis e
  * pede o teste de 30 dias uma vez (POST /billing/trial).
@@ -206,13 +210,15 @@ export class PlanLifecycleService {
     let expired = 0;
     for (const plan of plans) {
       // Checkout com a 1ª cobrança em aberto no fim do teste: não expira antes
-      // da janela do aviso. Se a contratação for abandonada (conta volta a
-      // NONE/CANCELED), o plano ainda está TRIAL e a régua manda o TRIAL_ENDED;
-      // se pagar, o webhook ativa o plano. Passada a janela, expira direto.
+      // da janela do aviso nem da carência do pagamento compensando (boleto
+      // pago no vencimento leva dias úteis). Se a contratação for abandonada
+      // (conta volta a NONE/CANCELED), o plano ainda está TRIAL e a régua manda
+      // o TRIAL_ENDED; se pagar, o webhook ativa o plano. Depois, expira direto.
       if (
         plan.billingAccount?.status === 'PENDING' &&
         plan.trialEndsAt &&
-        now.getTime() - plan.trialEndsAt.getTime() < LATE_NOTICE_WINDOW_DAYS * DAY_MS
+        (now.getTime() - plan.trialEndsAt.getTime() < LATE_NOTICE_WINDOW_DAYS * DAY_MS ||
+          hasPaidAccess({ ...plan, billingStatus: 'PENDING' }, now))
       ) {
         continue;
       }
@@ -347,7 +353,7 @@ export class PlanLifecycleService {
       group.items.push({ ...notice, name: plan.community.name });
     }
 
-    const recipientsCache = new Map<string, Array<{ id: string; email: string | null }>>();
+    const recipientsCache = new Map<string, Array<{ id: string; email: string | null; hasPush: boolean }>>();
     const planUrl = this.planUrl();
     const supportLine = this.supportLine();
     let notices = 0;
@@ -356,10 +362,12 @@ export class PlanLifecycleService {
     for (const group of groups.values()) {
       let admins = recipientsCache.get(group.parishId);
       if (!admins) {
-        admins = await this.prisma.user.findMany({
+        const rows = await this.prisma.user.findMany({
           where: { role: UserRole.PARISH_ADMIN, parishId: group.parishId, isActive: true },
-          select: { id: true, email: true },
+          select: { id: true, email: true, pushToken: true },
         });
+        // Só se há aparelho para o push; o token em si não sai daqui
+        admins = rows.map((row) => ({ id: row.id, email: row.email, hasPush: Boolean(row.pushToken) }));
         recipientsCache.set(group.parishId, admins);
       }
       const emails = new Set<string>(group.billingEmails);
@@ -378,7 +386,6 @@ export class PlanLifecycleService {
         }
       }
       if (!claimed.length) continue;
-      notices += claimed.length;
       claimed.sort((a, b) => a.date.getTime() - b.date.getTime() || a.name.localeCompare(b.name, 'pt-BR'));
 
       const message = noticeMessage(group.kind, {
@@ -390,7 +397,21 @@ export class PlanLifecycleService {
         // Só afirma "ficaram indisponíveis/suspensos" com o bloqueio ligado
         enforced: this.access.enforcement() === 'on',
       });
-      for (const address of emails) await this.email.trySend(address, message.subject, message.text);
+      let emailed = false;
+      for (const address of emails) {
+        if (await this.email.trySend(address, message.subject, message.text)) emailed = true;
+      }
+      // Nenhum e-mail saiu (SMTP ausente ou falhou) e nenhum admin tem o app
+      // (o painel web não tem central de avisos): desfaz a marca para tentar de
+      // novo amanhã — senão o aviso contava como dado e nunca era refeito
+      if (!emailed && !admins.some((admin) => admin.hasPush)) {
+        await this.prisma.planNotice.deleteMany({
+          where: { OR: claimed.map((item) => ({ kind: item.kind, refKey: item.refKey })) },
+        });
+        this.logger.warn(`Aviso de plano ${group.kind} sem canal de entrega na paróquia ${group.parishId}; nova tentativa amanhã`);
+        continue;
+      }
+      notices += claimed.length;
       if (admins.length) {
         await this.notifications.notifyUsers(
           admins.map((admin) => admin.id),
@@ -398,8 +419,9 @@ export class PlanLifecycleService {
           message.title,
           message.body,
           { kind: 'PLAN_NOTICE', notice: group.kind, parishId: group.parishId, url: PLAN_PAGE_PATH },
-          // O e-mail (texto completo) já foi acima: sem a cadeia e-mail/SMS do notifyUser (S2)
-          { skipFallback: true },
+          // O e-mail (texto completo) já foi acima: sem a cadeia e-mail/SMS do notifyUser (S2).
+          // Aviso de plano/cobrança é operacional: o opt-out de comunicações não o corta (LGPD-08)
+          { skipFallback: true, essential: true },
         );
       }
       messages += 1;

@@ -18,7 +18,7 @@ Este script irá:
 
 ## 📋 **Pré-requisitos**
 
-1. ✅ Node.js instalado
+1. ✅ Node.js 22 instalado
 2. ✅ npm instalado (dependências com `npm ci`)
 3. ✅ PostgreSQL rodando
 4. ✅ Arquivo `.env` configurado com a conexão do banco
@@ -43,10 +43,15 @@ scripts\reset-database.bat
 
 ### **Manual (qualquer sistema):**
 
+> **Só no banco local.** Os scripts acima recusam banco de produção (trava
+> `prisma/lib/prod-guard`); o `prisma migrate reset` direto **não** tem essa trava e apaga o
+> banco do `DATABASE_URL`. Confira o `.env` antes. Problema de migration em produção:
+> [`docs/MIGRATIONS.md`](docs/MIGRATIONS.md) (nunca reset).
+
 ```bash
 cd parish-backend
 
-# Resetar banco
+# Resetar banco LOCAL
 npx prisma migrate reset --force --skip-seed
 
 # Aplicar migrations
@@ -60,14 +65,15 @@ npx prisma db seed
 
 ## 👤 **Credenciais do SYSTEM_ADMIN**
 
-Após executar o script, use estas credenciais para fazer login:
+Após executar o script, entre com:
 
 ```
 Email: system@parish.app
-Senha: System@Admin123
+Senha: a impressa pelo seed no terminal (gerada aleatoriamente, mostrada uma única vez)
 ```
 
-**⚠️ IMPORTANTE:** Altere a senha após o primeiro login!
+Para escolher a senha, defina `SEED_ADMIN_PASSWORD` (pelo menos 12 caracteres) antes de rodar o seed.
+A troca de senha é pedida no primeiro login.
 
 ---
 
@@ -107,11 +113,11 @@ O arquivo `prisma/seed.ts` cria o seguinte usuário:
 {
   name: 'Administrador do Sistema',
   email: 'system@parish.app',
-  password: 'System@Admin123', // Hash com bcrypt
+  password: '<SEED_ADMIN_PASSWORD ou aleatória>', // Hash com bcrypt
   phone: '+55 11 99999-9999',
   role: UserRole.SYSTEM_ADMIN,
   isActive: true,
-  forcePasswordChange: false,
+  forcePasswordChange: true,
 }
 ```
 
@@ -169,7 +175,7 @@ curl -X POST http://localhost:3000/api/v1/auth/login \
   -H "Content-Type: application/json" \
   -d '{
     "email": "system@parish.app",
-    "password": "System@Admin123"
+    "password": "<senha impressa pelo seed>"
   }'
 ```
 
@@ -268,9 +274,8 @@ npx prisma migrate status
 ```
 
 ### **Criar nova migration:**
-```bash
-npx prisma migrate dev --name nome_da_migration
-```
+Escrita à mão em `prisma/migrations/<AAAAMMDDHHMMSS>_<nome>/migration.sql`, só com mudanças
+aditivas — ver [`docs/MIGRATIONS.md`](docs/MIGRATIONS.md).
 
 ### **Abrir Prisma Studio:**
 ```bash
@@ -320,7 +325,7 @@ http://localhost:5173
 # Via API
 curl -X POST http://localhost:3000/api/v1/auth/login \
   -H "Content-Type: application/json" \
-  -d '{"email": "system@parish.app", "password": "System@Admin123"}'
+  -d '{"email": "system@parish.app", "password": "<senha impressa pelo seed>"}'
 ```
 
 2. **Criar estrutura inicial:**

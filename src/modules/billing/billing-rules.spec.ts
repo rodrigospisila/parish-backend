@@ -173,7 +173,18 @@ describe('retrato da contratação e cobertura da cobrança (revisão S5/S6)', (
     ]);
   });
 
-  it('cobertura: retrato da cobrança > retrato posterior de mesmo valor > o próprio > mais recente de mesmo valor', () => {
+  it('troca de uma comunidade por outra de MESMO preço antes de pagar: ativa a escolhida, não a que saiu', () => {
+    const swap = snapshotsFromCheckoutEvents([
+      ev('capela-b', { checkoutRef: 'rB', billingCycle: 'MONTHLY', subscriptionValueCents: 4900 }, 2),
+      ev('capela-a', { checkoutRef: 'rA', billingCycle: 'MONTHLY', subscriptionValueCents: 4900 }, 10),
+    ]);
+    // A cobrança em aberto manteve o externalReference de rA (updatePendingPayments)
+    expect(pickChargeCoverage(swap, { checkoutRef: 'rA', valueCents: 4900 })?.communityIds).toEqual(['capela-b']);
+    // Cobrança gerada já com rB
+    expect(pickChargeCoverage(swap, { checkoutRef: 'rB', valueCents: 4900 })?.communityIds).toEqual(['capela-b']);
+  });
+
+  it('cobertura: retrato posterior de mesmo valor > o próprio > mais recente de mesmo valor', () => {
     const snapshots = snapshotsFromCheckoutEvents(events);
     expect(pickChargeCoverage(snapshots, { checkoutRef: 'r1', valueCents: 4900 })?.checkoutRef).toBe('r1');
     // cobrança gerada em r1, reajustada para o valor de r2 (updatePendingPayments)

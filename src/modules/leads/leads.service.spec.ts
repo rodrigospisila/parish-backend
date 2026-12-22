@@ -1,5 +1,5 @@
 import { BadRequestException, NotFoundException } from '@nestjs/common';
-import { LeadsService, PUBLIC_LEAD_OK } from './leads.service';
+import { LEAD_REMOVED_NAME, LeadsService, PUBLIC_LEAD_OK } from './leads.service';
 
 const PARISH_ID = 'ckparish0000000000000001';
 
@@ -74,6 +74,18 @@ describe('LeadsService (contrato C4 — leads)', () => {
     expect(email.trySend).toHaveBeenCalledWith('suporte@exemplo.com.br', expect.any(String), expect.any(String));
   });
 
+  it('WCAS-08: pedido de contratação do painel (PLAN_REQUEST) fica registrado com título próprio no aviso', async () => {
+    await service.createPublic({
+      ...base,
+      parishId: PARISH_ID,
+      source: 'PLAN_REQUEST',
+      message: 'Comunidades: Matriz (faixa Média); ciclo mensal',
+    });
+    expect(prisma.lead.create.mock.calls[0][0].data).toMatchObject({ source: 'PLAN_REQUEST', status: 'NEW' });
+    await flush();
+    expect(notifications.notifyUsers.mock.calls[0][2]).toBe('Pedido de contratação do plano');
+  });
+
   it('sem SUPPORT_EMAIL não manda e-mail (só in-app)', async () => {
     await service.createPublic(base);
     await flush();
@@ -114,7 +126,7 @@ describe('LeadsService (contrato C4 — leads)', () => {
     expect(prisma.lead.create).not.toHaveBeenCalled();
     expect(prisma.lead.update).not.toHaveBeenCalled();
     const where = prisma.lead.findFirst.mock.calls[0][0].where;
-    expect(where.source).toEqual({ in: ['SITE', 'DEMO_REQUEST'] });
+    expect(where.source).toEqual({ in: ['SITE', 'DEMO_REQUEST', 'PLAN_REQUEST'] });
     expect(where.email).toBe('joao@exemplo.com');
     expect(where.phone).toBeUndefined();
     expect(where.parishId).toBe(PARISH_ID);
@@ -178,5 +190,23 @@ describe('LeadsService (contrato C4 — leads)', () => {
     await expect(service.update('l1', {})).rejects.toBeInstanceOf(BadRequestException);
     prisma.lead.findUnique.mockResolvedValue(null);
     await expect(service.update('x', { status: 'WON' as any })).rejects.toBeInstanceOf(NotFoundException);
+  });
+
+  it('DELETE: apaga os dados pessoais (mantém origem/status/paróquia) e registra na auditoria; inexistente → 404', async () => {
+    const audit = { log: jest.fn() };
+    service = new LeadsService(prisma, notifications, email, { get: (k: string) => env[k] } as any, audit as any);
+    prisma.lead.findUnique.mockResolvedValue({ id: 'l1', source: 'SITE', status: 'LOST' });
+    await expect(service.anonymize('l1', { id: 'sys' })).resolves.toEqual({ anonymized: true });
+    expect(prisma.lead.update.mock.calls[0][0].data).toEqual({
+      name: LEAD_REMOVED_NAME,
+      email: null,
+      phone: null,
+      role: null,
+      message: null,
+      notes: null,
+    });
+    expect(audit.log).toHaveBeenCalledWith(expect.objectContaining({ action: 'ANONYMIZE', entity: 'Lead', entityId: 'l1' }));
+    prisma.lead.findUnique.mockResolvedValue(null);
+    await expect(service.anonymize('x', { id: 'sys' })).rejects.toBeInstanceOf(NotFoundException);
   });
 });

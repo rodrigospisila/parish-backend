@@ -99,7 +99,7 @@ describe('dízimo — plano por rota (feature tithe, nível paróquia)', () => {
     expect(gateOf(TitheAgentController, 'register')).not.toBe('aberta');
   });
 
-  it('campanhas: só retirar o próprio compromisso fica aberto', () => {
+  it('campanhas: retirar o próprio compromisso, encerrar e estornar lançamento ficam abertos (BDIZ-04)', () => {
     const campaign = 'tithe@parish titheCampaign:params.id';
     expect(gatesOf(TitheCampaignsController)).toEqual({
       list: USER,
@@ -110,23 +110,23 @@ describe('dízimo — plano por rota (feature tithe, nível paróquia)', () => {
       create: USER,
       update: campaign,
       activate: campaign,
-      close: campaign,
+      close: 'aberta',
       addEntry: campaign,
-      reverseEntry: campaign,
+      reverseEntry: 'aberta',
       report: campaign,
       reportCsv: campaign,
       qrPdf: campaign,
     });
   });
 
-  it('visitantes (tesouraria): conciliação aberta; modo agente e retenção: pagos', () => {
+  it('visitantes (tesouraria): conciliação aberta; modo agente e retenção: pagos (desfazer aberto — BDIZ-04)', () => {
     // Só trata de oferta que JÁ existe — a oferta nova é barrada na página pública (service)
     expect(gatesOf(TitheGuestController)).toEqual({ list: 'aberta', confirm: 'aberta', reject: 'aberta', sync: 'aberta', resend: 'aberta' });
     expect(gatesOf(TitheAgentController)).toEqual({
       search: USER,
       register: 'tithe@parish member:body.memberId',
       recent: USER,
-      undo: 'tithe@parish titheIntent:params.id',
+      undo: 'aberta',
     });
     const member = 'tithe@parish member:params.memberId';
     expect(gatesOf(TitheRetentionController)).toEqual({ summary: USER, list: USER, csv: USER, actions: member, addAction: member });

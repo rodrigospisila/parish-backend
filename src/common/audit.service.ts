@@ -1,7 +1,19 @@
 import { Injectable, Logger, OnModuleInit } from '@nestjs/common';
-import { Prisma } from '@prisma/client';
+import { Prisma, UserRole } from '@prisma/client';
 import { createHmac } from 'crypto';
 import { PrismaService } from '../database/prisma.service';
+
+/** Papéis cujas ações cada nível de gestão vê na auditoria da equipe (findScoped). */
+const AUDIT_TEAM_ROLES: Record<string, UserRole[]> = {
+  [UserRole.DIOCESAN_ADMIN]: [
+    UserRole.DIOCESAN_ADMIN,
+    UserRole.PARISH_ADMIN,
+    UserRole.COMMUNITY_COORDINATOR,
+    UserRole.PASTORAL_COORDINATOR,
+  ],
+  [UserRole.PARISH_ADMIN]: [UserRole.PARISH_ADMIN, UserRole.COMMUNITY_COORDINATOR, UserRole.PASTORAL_COORDINATOR],
+  [UserRole.COMMUNITY_COORDINATOR]: [UserRole.COMMUNITY_COORDINATOR, UserRole.PASTORAL_COORDINATOR],
+};
 
 /**
  * Prazo de retenção da trilha de auditoria (LGPD art. 15/16 — achado M49).
@@ -219,23 +231,40 @@ export class AuditService implements OnModuleInit {
    * Auditoria escopada (D4.7): a administração paroquial vê o que a própria
    * equipe fez (atores da paróquia); a diocesana, a diocese; a coordenação, a
    * comunidade. Sem filtro por entidade sensível de outro escopo.
+   * "Equipe" = papéis de gestão do mesmo nível ou abaixo: fiel e voluntário
+   * também têm paróquia/comunidade no cadastro, e os acessos deles (login, IP,
+   * aparelho) não são da conta da coordenação (BCAD-07). Fora do
+   * SYSTEM_ADMIN, IP e aparelho (metadata.userAgent) não saem.
    */
   async findScoped(
     user: { id: string; role: string; parishId?: string | null; dioceseId?: string | null; communityId?: string | null },
     query: AuditQuery,
   ) {
-    let actorWhere: Record<string, unknown> | null = null;
-    if (user.role === 'SYSTEM_ADMIN') actorWhere = {};
-    else if (user.role === 'DIOCESAN_ADMIN' && user.dioceseId) actorWhere = { dioceseId: user.dioceseId };
-    else if (user.role === 'PARISH_ADMIN' && user.parishId) actorWhere = { parishId: user.parishId };
-    else if (user.role === 'COMMUNITY_COORDINATOR' && user.communityId) actorWhere = { communityId: user.communityId };
-    if (!actorWhere) return { total: 0, page: 1, pageSize: 25, items: [] };
-    const actors = actorWhere && Object.keys(actorWhere).length
-      ? (await this.prisma.user.findMany({ where: actorWhere, select: { id: true }, take: 5000 })).map((u) => u.id)
-      : null;
-    const scopedQuery: AuditQuery & { actorIds?: string[] } = { ...query };
-    if (actors) scopedQuery.actorIds = actors.length ? actors : ['__none__'];
-    return this.findAll(scopedQuery as AuditQuery);
+    if (user.role === UserRole.SYSTEM_ADMIN) return this.findAll(query);
+
+    let actorWhere: Prisma.UserWhereInput | null = null;
+    if (user.role === UserRole.DIOCESAN_ADMIN && user.dioceseId) actorWhere = { dioceseId: user.dioceseId };
+    else if (user.role === UserRole.PARISH_ADMIN && user.parishId) actorWhere = { parishId: user.parishId };
+    else if (user.role === UserRole.COMMUNITY_COORDINATOR && user.communityId) actorWhere = { communityId: user.communityId };
+    const teamRoles = AUDIT_TEAM_ROLES[user.role];
+    if (!actorWhere || !teamRoles) return { total: 0, page: 1, pageSize: 25, items: [] };
+
+    // Só papéis de gestão: a equipe cabe folgada num `in` (sem o corte de 5.000)
+    const actors = (
+      await this.prisma.user.findMany({ where: { ...actorWhere, role: { in: teamRoles } }, select: { id: true } })
+    ).map((u) => u.id);
+    const result = await this.findAll({ ...query, actorIds: actors.length ? actors : ['__none__'] });
+    return { ...result, items: result.items.map((item) => this.withoutAccessDetails(item)) };
+  }
+
+  /** Tira IP e aparelho de um registro (consulta fora do SYSTEM_ADMIN). */
+  private withoutAccessDetails<T extends { ip: string | null; metadata: Prisma.JsonValue | null }>(item: T): T {
+    if (!item.metadata || typeof item.metadata !== 'object' || Array.isArray(item.metadata)) {
+      return { ...item, ip: null };
+    }
+    const metadata = { ...(item.metadata as Record<string, Prisma.JsonValue>) };
+    delete metadata.userAgent;
+    return { ...item, ip: null, metadata };
   }
 
   async findAll(query: AuditQuery & { actorIds?: string[] }) {

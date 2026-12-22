@@ -6,7 +6,7 @@ import { AuditService } from '../../common/audit.service';
 import { NotificationsService } from '../notifications/notifications.service';
 import { PdfService } from '../pdf/pdf.service';
 import { isRoleAtLeast } from '../auth/constants/role-hierarchy';
-import { isRevenueReversal } from './money';
+import { isExpenseReversal, isRevenueReversal } from './money';
 import { PlanAccessService } from '../plans/plan-access.service';
 import { planFilter } from '../../common/plan-list';
 
@@ -39,6 +39,8 @@ export interface StatementSnapshot {
   expense: { total: number; count: number; byCategory: Array<{ name: string; total: number; count: number }>; byCostCenter: Array<{ name: string; total: number; count: number }> };
   /** Estornos de receita (Pix estornado, lançamento desfeito): deduzem a receita, não são despesa */
   reversals: { total: number; count: number };
+  /** Estornos de despesa (despesa manual lançada errado): deduzem a despesa, não são receita. Ausente em balancetes antigos */
+  expenseReversals?: { total: number; count: number };
   balance: number;
   campaigns: Array<{ id: string; name: string; total: number }>;
   communities: Array<{ id: string | null; name: string; income: number; expense: number }>;
@@ -136,8 +138,14 @@ export class StatementsService {
     return target;
   }
 
-  private present(s: any) {
+  /**
+   * `stale` = os lançamentos do mês mudaram depois da fotografia (Pix
+   * confirmado depois, registro desfeito, lançamento com data retroativa) — a
+   * mesma conferência do CSV contábil, somada no banco. Só nos GET de gestão.
+   */
+  private present(s: any, stale?: boolean) {
     return {
+      ...(stale !== undefined ? { stale } : {}),
       id: s.id,
       parishId: s.parishId,
       communityId: s.communityId,
@@ -156,6 +164,39 @@ export class StatementsService {
   }
 
   private include = { community: { select: { id: true, name: true } } } as const;
+
+  /** Balancete(s) da mesma paróquia × lançamentos atuais: id → mudou desde a geração. */
+  private async staleById(parishId: string, statements: Array<{ id: string; communityId: string | null; referenceMonth: string; snapshot: unknown }>) {
+    const out = new Map<string, boolean>();
+    if (!statements.length) return out;
+    const months = statements.map((s) => s.referenceMonth).sort();
+    const from = this.monthRange(months[0]).from;
+    const to = this.monthRange(months[months.length - 1]).to;
+    const sums = await this.prisma.financialTransaction.groupBy({
+      by: ['communityId', 'type', 'date'],
+      where: { parishId, date: { gte: from, lt: to } },
+      _sum: { amount: true },
+    });
+    for (const s of statements) {
+      const snap = s.snapshot as StatementSnapshot | null;
+      if (!snap?.income || !snap?.expense) continue;
+      let income = 0;
+      let expense = 0;
+      for (const row of sums) {
+        if (row.date.toISOString().slice(0, 7) !== s.referenceMonth) continue;
+        if (s.communityId && row.communityId !== s.communityId) continue;
+        if (row.type === TransactionType.INCOME) income += row._sum.amount ?? 0;
+        else expense += row._sum.amount ?? 0;
+      }
+      // Entradas = receitas + estornos (os dois tipos); saídas = despesas + estornos — como no CSV
+      const reversed = (snap.reversals?.total ?? 0) + (snap.expenseReversals?.total ?? 0);
+      out.set(
+        s.id,
+        Math.abs(round2(snap.income.total + reversed) - round2(income)) > 0.01 || Math.abs(round2(snap.expense.total + reversed) - round2(expense)) > 0.01,
+      );
+    }
+    return out;
+  }
 
   /** Fotografia dos totais do mês (sem descrições nem nomes). */
   private async buildSnapshot(parishId: string, communityId: string | null, referenceMonth: string): Promise<StatementSnapshot> {
@@ -185,12 +226,29 @@ export class StatementsService {
     let expenseCount = 0;
     let reversalTotal = 0;
     let reversalCount = 0;
+    let expenseReversalTotal = 0;
+    let expenseReversalCount = 0;
     for (const t of transactions) {
       const isIncome = t.type === TransactionType.INCOME;
       // Taxa do provedor tem vínculo com o Pix, mas é despesa (não estorno)
       const isReversal = isRevenueReversal(t);
       const category = (t.category || 'Outros').trim();
       const cc = (t.costCenter || 'Sem centro de custo').trim();
+      if (isExpenseReversal(t)) {
+        // Estorno de despesa: a despesa volta (por categoria e centro de custo), não vira receita
+        expenseReversalTotal = round2(expenseReversalTotal + t.amount);
+        expenseReversalCount += 1;
+        for (const [map, key] of [[expenseCat, category], [expenseCc, cc]] as const) {
+          const row = map.get(key) ?? { total: 0, count: 0 };
+          row.total = round2(row.total - t.amount);
+          map.set(key, row);
+        }
+        const key = t.communityId ?? '';
+        const c = byCommunity.get(key) ?? { income: 0, expense: 0 };
+        c.expense = round2(c.expense - t.amount);
+        byCommunity.set(key, c);
+        continue;
+      }
       if (isReversal) {
         // Estorno de receita: sai da receita, não vira despesa
         reversalTotal = round2(reversalTotal + t.amount);
@@ -234,9 +292,10 @@ export class StatementsService {
       referenceMonth,
       generatedAt: new Date().toISOString(),
       income: { total: round2(income - reversalTotal), count: incomeCount, byCategory: list(incomeCat), byCostCenter: list(incomeCc) },
-      expense: { total: expense, count: expenseCount, byCategory: list(expenseCat), byCostCenter: list(expenseCc) },
+      expense: { total: round2(expense - expenseReversalTotal), count: expenseCount, byCategory: list(expenseCat), byCostCenter: list(expenseCc) },
       reversals: { total: reversalTotal, count: reversalCount },
-      balance: round2(income - reversalTotal - expense),
+      expenseReversals: { total: expenseReversalTotal, count: expenseReversalCount },
+      balance: round2(income - reversalTotal - (expense - expenseReversalTotal)),
       campaigns: [...campaigns.values()].sort((a, b) => b.total - a.total),
       communities: [...byCommunity.entries()]
         .map(([id, v]) => ({ id: id || null, name: nameOf.get(id) ?? (id ? '—' : 'Paróquia (sem comunidade)'), ...v }))
@@ -265,7 +324,8 @@ export class StatementsService {
     // Lista da paróquia: no modo `on` saem os balancetes das comunidades sem
     // plano; os da paróquia (sem comunidade) ficam
     const visible = await planFilter(this.planAccess, user, rows, (row) => row.communityId);
-    return visible.map((r) => this.present(r));
+    const stale = await this.staleById(parishId, visible);
+    return visible.map((r) => this.present(r, stale.get(r.id)));
   }
 
   /** Gera (ou regenera) o balancete do mês: sempre volta a rascunho — aprovação é sobre uma fotografia específica. */
@@ -292,7 +352,7 @@ export class StatementsService {
       entityId: saved.id,
       metadata: { referenceMonth, communityId, income: snapshot.income.total, expense: snapshot.expense.total, regenerated: !!existing },
     });
-    return this.present(saved);
+    return this.present(saved, false);
   }
 
   private async load(user: CurrentUser, id: string) {
@@ -308,7 +368,8 @@ export class StatementsService {
     if (!(statement.communityId === null && statement.status === 'PUBLISHED' && user.parishId === statement.parishId)) {
       await this.assertScope(user, statement.parishId, statement.communityId);
     }
-    return this.present(statement);
+    const stale = await this.staleById(statement.parishId, [statement]);
+    return this.present(statement, stale.get(statement.id));
   }
 
   async updateNotes(user: CurrentUser, id: string, dto: { notes?: string | null }) {
@@ -371,8 +432,11 @@ export class StatementsService {
           ids,
           NotificationType.NEWS,
           `Balancete de ${monthLabel(saved.referenceMonth)} publicado`,
-          `${saved.community ? saved.community.name : 'Paróquia'}: receitas ${money(snap.income.total)}, despesas ${money(snap.expense.total)}, saldo ${money(snap.balance)}. Veja os detalhes na área do dízimo.`,
+          // Sem apontar a área do dízimo: no iPhone ela fica escondida (regra da loja)
+          `${saved.community ? saved.community.name : 'Paróquia'}: receitas ${money(snap.income.total)}, despesas ${money(snap.expense.total)}, saldo ${money(snap.balance)}.`,
           { kind: 'finance-statement', statementId: id },
+          // Difusão: quem não tem o app não recebe SMS pago do balancete
+          { bulk: true },
         );
       }
     } catch {
@@ -434,7 +498,7 @@ export class StatementsService {
       lines.push(
         [
           day(t.date),
-          isIncome ? 'Receita' : isReversal ? 'Estorno de receita' : 'Despesa',
+          isIncome ? (isExpenseReversal(t) ? 'Estorno de despesa' : 'Receita') : isReversal ? 'Estorno de receita' : 'Despesa',
           t.category,
           t.costCenter ?? '',
           nameOf.get(t.communityId ?? '') ?? (t.communityId ? '—' : 'Paróquia'),
@@ -452,8 +516,10 @@ export class StatementsService {
     // Totais das linhas exportadas (não da fotografia): o arquivo sempre fecha
     lines.push(['', 'Totais', '', '', '', '', '', '', entradas.toFixed(2).replace('.', ','), saidas.toFixed(2).replace('.', ','), ''].map(csvCell).join(';'));
     const snap = statement.snapshot as unknown as StatementSnapshot;
-    const snapIncome = round2(snap.income.total + (snap.reversals?.total ?? 0));
-    if (Math.abs(snapIncome - entradas) > 0.01 || Math.abs(snap.expense.total + (snap.reversals?.total ?? 0) - saidas) > 0.01) {
+    // Entradas = receitas + estornos de despesa; saídas = despesas + estornos de receita (+ os de despesa, que a fotografia já abateu)
+    const expenseReversed = snap.expenseReversals?.total ?? 0;
+    const snapIncome = round2(snap.income.total + (snap.reversals?.total ?? 0) + expenseReversed);
+    if (Math.abs(snapIncome - entradas) > 0.01 || Math.abs(snap.expense.total + (snap.reversals?.total ?? 0) + expenseReversed - saidas) > 0.01) {
       lines.push(['', 'Atenção', '', '', '', '', '', 'Lançamentos mudaram desde a geração do balancete — regenere antes de aprovar', '', '', ''].map(csvCell).join(';'));
     }
     if (transactions.length >= 20000) {

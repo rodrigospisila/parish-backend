@@ -1,4 +1,4 @@
-import { Injectable, NotFoundException, ForbiddenException, BadRequestException } from '@nestjs/common';
+import { Injectable, NotFoundException, ForbiddenException, BadRequestException, ConflictException } from '@nestjs/common';
 import { Prisma, UserRole } from '@prisma/client';
 import { PrismaService } from '../../database/prisma.service';
 import { AuditService } from '../../common/audit.service';
@@ -241,7 +241,17 @@ export class ParishesService {
       (user.role === UserRole.SYSTEM_ADMIN ||
         (user.role === UserRole.DIOCESAN_ADMIN && !!user.dioceseId && user.dioceseId === found.dioceseId) ||
         (user.role === UserRole.PARISH_ADMIN && !!user.parishId && user.parishId === found.id));
-    if (administers) return found;
+    if (administers) {
+      // Quem pode exportar e pedir o encerramento (titular): a tela "Minha
+      // paróquia" diz a quem pedir em vez de deixar a secretaria tentar e levar 403
+      const holders = await this.prisma.user.findMany({
+        where: { parishId: found.id, role: UserRole.PARISH_ADMIN, parishHolder: true, isActive: true },
+        select: { name: true },
+        orderBy: { name: 'asc' },
+        take: 5,
+      });
+      return { ...found, holders };
+    }
     const { closureRequestedAt: _requested, closureEffectiveAt: _effective, ...parish } = found;
     return parish;
   }
@@ -323,7 +333,11 @@ export class ParishesService {
   /**
    * Excluir paróquia: só SYSTEM_ADMIN. A exclusão é FÍSICA e em cascata
    * (comunidades, membros, catequese, dízimo...) e Parish não tem deletedAt —
-   * por isso nenhum administrador diocesano ou paroquial a dispara.
+   * por isso nenhum administrador diocesano ou paroquial a dispara. E só de
+   * paróquia SEM uso (cadastro do território com comunidades e horários):
+   * com gestão, membros (inclusive excluídos — a cascata os leva), lançamentos
+   * financeiros, dízimo, reivindicação aprovada ou conta de cobrança, 409.
+   * Conferência e exclusão na mesma transação.
    */
   async remove(id: string, user: CurrentUser) {
     if (user?.role !== UserRole.SYSTEM_ADMIN) {
@@ -332,14 +346,27 @@ export class ParishesService {
       );
     }
 
-    const parish = await this.prisma.parish.findUnique({ where: { id }, select: { id: true, name: true, dioceseId: true } });
-    if (!parish) {
-      throw new NotFoundException(`Paróquia com ID ${id} não encontrada`);
-    }
+    const { parish, removed } = await this.prisma.$transaction(async (tx) => {
+      const parish = await tx.parish.findUnique({
+        where: { id },
+        select: { id: true, name: true, dioceseId: true, managedAt: true },
+      });
+      if (!parish) {
+        throw new NotFoundException(`Paróquia com ID ${id} não encontrada`);
+      }
 
-    const removed = await this.prisma.parish.delete({
-      where: { id },
-      omit: PARISH_SECRETS,
+      const reasons = await this.removalBlockers(tx, parish);
+      if (reasons.length) {
+        throw new ConflictException(
+          `Esta paróquia não pode ser excluída porque já tem ${reasons.join(', ')}. Inative-a em vez de excluir.`,
+        );
+      }
+
+      const removed = await tx.parish.delete({
+        where: { id },
+        omit: PARISH_SECRETS,
+      });
+      return { parish, removed };
     });
 
     await this.auditService.log({
@@ -351,5 +378,40 @@ export class ParishesService {
     });
 
     return removed;
+  }
+
+  /**
+   * O que a cascata apagaria sem volta (livros de sacramento, dízimo, cadastros)
+   * ou deixaria órfão (lançamentos financeiros e cobrança não têm chave para a
+   * paróquia). Lista vazia = cadastro sem uso, pode ser excluído.
+   */
+  private async removalBlockers(
+    tx: Prisma.TransactionClient,
+    parish: { id: string; managedAt: Date | null },
+  ): Promise<string[]> {
+    const parishId = parish.id;
+    const communityIds = (
+      await tx.community.findMany({ where: { parishId }, select: { id: true } })
+    ).map((community) => community.id);
+
+    const [member, transaction, titheIntent, claim, billing] = await Promise.all([
+      tx.member.findFirst({ where: { community: { parishId } }, select: { id: true } }),
+      tx.financialTransaction.findFirst({
+        where: { OR: [{ parishId }, ...(communityIds.length ? [{ communityId: { in: communityIds } }] : [])] },
+        select: { id: true },
+      }),
+      tx.titheIntent.findFirst({ where: { parishId }, select: { id: true } }),
+      tx.parishClaim.findFirst({ where: { parishId, status: 'APPROVED' }, select: { id: true } }),
+      tx.billingAccount.findFirst({ where: { parishId }, select: { id: true } }),
+    ]);
+
+    const reasons: string[] = [];
+    if (parish.managedAt) reasons.push('gestão ativa no Parish');
+    if (member) reasons.push('membros cadastrados (e com eles sacramentos e dízimo)');
+    if (transaction) reasons.push('lançamentos financeiros');
+    if (titheIntent) reasons.push('dízimo registrado');
+    if (claim) reasons.push('reivindicação aprovada');
+    if (billing) reasons.push('conta de cobrança do plano');
+    return reasons;
   }
 }

@@ -1,11 +1,12 @@
 import { Controller, Get, Post, Patch, Delete, Body, Param, Query, UseGuards, Request } from '@nestjs/common';
 import { SaintsService } from './saints.service';
+import { AddPatronageDto, CreateSaintDto, UpdateSaintDto } from './dto/saint.dto';
 import { JwtAuthGuard } from '../auth/guards/jwt-auth.guard';
 
 /**
  * Catálogo de santos + padroeiros.
  * Leitura aberta a qualquer usuário logado; escrita validada no service
- * (catálogo: SYSTEM/DIOCESAN_ADMIN; vínculo: administrador do nível).
+ * (catálogo: SYSTEM_ADMIN; vínculo: administrador do nível).
  */
 @Controller('saints')
 @UseGuards(JwtAuthGuard)
@@ -13,7 +14,7 @@ export class SaintsController {
   constructor(private readonly service: SaintsService) {}
 
   @Post()
-  create(@Body() dto: any, @Request() req: any) {
+  create(@Body() dto: CreateSaintDto, @Request() req: any) {
     return this.service.create(dto, req.user);
   }
 
@@ -27,15 +28,17 @@ export class SaintsController {
     return this.service.ofTheDay(date);
   }
 
-  // Padroeiros de uma diocese/paróquia/comunidade (ou de todo um nível via ?level=)
+  // Padroeiros de uma diocese/paróquia/comunidade (ou de um nível via ?level=,
+  // de preferência com ?ids= das entidades da página exibida)
   @Get('patronages')
   listByEntity(
     @Query('dioceseId') dioceseId?: string,
     @Query('parishId') parishId?: string,
     @Query('communityId') communityId?: string,
     @Query('level') level?: 'diocese' | 'parish' | 'community',
+    @Query('ids') ids?: string,
   ) {
-    return this.service.listByEntity({ dioceseId, parishId, communityId, level });
+    return this.service.listByEntity({ dioceseId, parishId, communityId, level, ids });
   }
 
   @Get(':id')
@@ -44,7 +47,7 @@ export class SaintsController {
   }
 
   @Patch(':id')
-  update(@Param('id') id: string, @Body() dto: any, @Request() req: any) {
+  update(@Param('id') id: string, @Body() dto: UpdateSaintDto, @Request() req: any) {
     return this.service.update(id, dto, req.user);
   }
 
@@ -54,7 +57,7 @@ export class SaintsController {
   }
 
   @Post(':id/patronages')
-  addPatronage(@Param('id') id: string, @Body() dto: any, @Request() req: any) {
+  addPatronage(@Param('id') id: string, @Body() dto: AddPatronageDto, @Request() req: any) {
     return this.service.addPatronage(id, dto, req.user);
   }
 

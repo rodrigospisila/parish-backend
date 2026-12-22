@@ -24,7 +24,10 @@ export class RegisterDto {
   @IsNotEmpty({ message: 'Nome é obrigatório' })
   name: string;
 
-  @IsString({ message: 'Telefone deve ser uma string' })
+  // Mantido para o app 1.2.0, que ainda manda o celular digitado: o servidor
+  // o ignora (só vale o verifiedPhoneToken), mas tirá-lo daria 400 no cadastro
+  // (forbidNonWhitelisted). Coberto por app-contract.spec.ts.
+  @IsString({ message: 'Celular inválido' })
   @IsOptional()
   phone?: string;
 

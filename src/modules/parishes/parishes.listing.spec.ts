@@ -19,6 +19,7 @@ describe('ParishesService — listas leves e por escopo', () => {
         findMany: jest.fn().mockResolvedValue([{ id: 'p1', name: 'Santa Rita' }]),
         findUnique: jest.fn().mockResolvedValue({ id: 'p1', name: 'Santa Rita' }),
       },
+      user: { findMany: jest.fn().mockResolvedValue([{ name: 'Pe. Titular' }]) },
     };
     service = new ParishesService(prisma, { log: jest.fn() } as any);
   });
@@ -92,8 +93,14 @@ describe('ParishesService — listas leves e por escopo', () => {
       await expect(service.findOne('p1', who)).resolves.toMatchObject({
         closureRequestedAt: requested,
         closureEffectiveAt: effective,
+        // WINI-08: o nome do titular, para a tela dizer a quem pedir
+        holders: [{ name: 'Pe. Titular' }],
       });
     }
+    expect(prisma.user.findMany.mock.calls[0][0]).toMatchObject({
+      where: { parishId: 'p1', role: UserRole.PARISH_ADMIN, parishHolder: true, isActive: true },
+      select: { name: true },
+    });
     const hides = [
       user(UserRole.PARISH_ADMIN, { parishId: 'p9', dioceseId: 'd1' }),
       user(UserRole.DIOCESAN_ADMIN, { dioceseId: 'd9' }),
@@ -106,6 +113,7 @@ describe('ParishesService — listas leves e por escopo', () => {
       const out: any = await service.findOne('p1', who);
       expect(out).not.toHaveProperty('closureRequestedAt');
       expect(out).not.toHaveProperty('closureEffectiveAt');
+      expect(out).not.toHaveProperty('holders');
       expect(out.name).toBe('Santa Rita');
     }
     const { select } = prisma.parish.findUnique.mock.calls[0][0];

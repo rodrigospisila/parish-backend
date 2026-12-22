@@ -68,6 +68,7 @@ describe('sacramentos e processos — plano por rota', () => {
       list: 'sacrament-processes@community',
       updateStatus: process,
       updateChecklist: process,
+      updateDetails: process,
       celebrate: process,
       certificate: process,
     });

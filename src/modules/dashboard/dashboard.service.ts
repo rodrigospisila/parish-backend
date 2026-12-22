@@ -6,6 +6,7 @@ import { isRoleAtLeast } from '../auth/constants/role-hierarchy';
 import { PlanAccessService } from '../plans/plan-access.service';
 import { PAID_FEATURES, PaidFeature } from '../plans/plan-rules';
 import { COORDINATOR_MEMBER_ROLES, loadCoordinatedPastoralIds } from '../pastorals/coordination-scope';
+import { todayYmd } from '../../common/schedule-time';
 
 /**
  * Escopo exibido no Início. `communityIds` vazio + `unrestricted: true` =
@@ -192,9 +193,9 @@ export class DashboardService {
     @Optional() private readonly planAccess?: PlanAccessService,
   ) {}
 
+  /** Meia-noite UTC do dia civil de Brasília (não depende do TZ do processo). */
   private startOfTodayUtc(): Date {
-    const now = new Date();
-    return new Date(Date.UTC(now.getFullYear(), now.getMonth(), now.getDate()));
+    return new Date(`${todayYmd()}T00:00:00.000Z`);
   }
 
   /** Segunda-feira (UTC) da semana que contém a data */
@@ -483,7 +484,8 @@ export class DashboardService {
         : zero,
       catechesisOn
         ? this.prisma.catechesisSession.count({
-            where: { date: { lte: today }, attendances: { none: {} }, class: classWhere },
+            // Encontro de hoje ainda pode acontecer: só vira pendência no dia seguinte
+            where: { date: { lt: today }, attendances: { none: {} }, class: classWhere },
           })
         : zero,
       catechesisOn
@@ -723,7 +725,7 @@ export class DashboardService {
           name: true,
           capacity: true,
           stage: { select: { id: true, name: true, ordering: true } },
-          _count: { select: { sessions: { where: { date: { lte: today }, attendances: { none: {} } } } } },
+          _count: { select: { sessions: { where: { date: { lt: today }, attendances: { none: {} } } } } },
         },
         orderBy: [{ stage: { ordering: 'asc' } }, { name: 'asc' }],
       }),

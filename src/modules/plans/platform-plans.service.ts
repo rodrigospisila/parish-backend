@@ -1,6 +1,7 @@
 import { BadRequestException, Injectable, NotFoundException } from '@nestjs/common';
-import { BillingCycle, CommunityPlanStatus, PlanTier, Prisma, UserRole } from '@prisma/client';
+import { BillingAccountStatus, BillingCycle, CommunityPlanStatus, PlanTier, Prisma, UserRole } from '@prisma/client';
 import { PrismaService } from '../../database/prisma.service';
+import { pilotParishWhere } from '../jobs/plan-lifecycle-rules';
 import { PlanAccessService, activeMembersWhere } from './plan-access.service';
 import { addDays, graceEndsAt, hasPaidAccess, isPeriodOverdue, monthlyEquivalentCents } from './plan-rules';
 import { planTransition, tierPrice } from './plan-transitions';
@@ -39,15 +40,36 @@ const PLAN_SELECT = {
   notes: true,
   updatedAt: true,
   tier: { select: { key: true, name: true, monthlyPriceCents: true, yearlyPriceCents: true, maxMembers: true } },
+  // Só a situação da assinatura que paga o plano — nada do cadastro nem do provedor
+  billingAccountId: true,
+  billingAccount: { select: { status: true, nextDueDate: true } },
 } satisfies Prisma.CommunityPlanSelect;
 
 type PlanRow = Prisma.CommunityPlanGetPayload<{ select: typeof PLAN_SELECT }>;
+
+/** Acesso pago como o guarda vê: o teste com a 1ª cobrança compensando (PENDING) ganha a carência. */
+function planHasPaidAccess(plan: PlanRow | null, now: Date): boolean {
+  return hasPaidAccess(plan && { ...plan, billingStatus: plan.billingAccount?.status ?? null }, now);
+}
+
+/** Assinatura que ainda cobra: suspender/cancelar o plano aqui NÃO para a cobrança. */
+const LIVE_BILLING_STATUSES: BillingAccountStatus[] = [
+  BillingAccountStatus.PENDING,
+  BillingAccountStatus.ACTIVE,
+  BillingAccountStatus.PAST_DUE,
+];
 
 export interface ListPlansQuery {
   status?: string;
   search?: string;
   state?: string;
   dioceseId?: string;
+  /** Todas as comunidades desta paróquia (mesmo sem uso nem plano) */
+  parishId?: string;
+  /** Testes que acabam nos próximos N dias (1 a 90) */
+  endingInDays?: number;
+  /** Período pago vencido: PAST_DUE ou ACTIVE com o período no passado (mesma regra do resumo) */
+  overdue?: boolean;
   limit?: number;
   offset?: number;
 }
@@ -81,6 +103,21 @@ export class PlatformPlansService {
       /** Fim da carência: depois disso o acesso pago acaba */
       graceEndsAt: graceEndsAt(plan),
       maxMembers: plan.tier?.maxMembers ?? null,
+      /**
+       * Assinatura da paróquia que paga este plano. `live` = ainda cobra:
+       * suspender, cancelar ou voltar ao grátis por aqui não para a cobrança, e
+       * o próximo pagamento reativa o plano — para parar, cancele a assinatura
+       * em Plano e assinatura (POST /billing/cancel)
+       */
+      subscription:
+        plan.billingAccountId && plan.billingAccount
+          ? {
+              billingAccountId: plan.billingAccountId,
+              status: plan.billingAccount.status,
+              nextDueDate: plan.billingAccount.nextDueDate,
+              live: LIVE_BILLING_STATUSES.includes(plan.billingAccount.status),
+            }
+          : null,
     };
   }
 
@@ -91,16 +128,23 @@ export class PlatformPlansService {
   async list(query: ListPlansQuery) {
     const limit = Math.min(Math.max(Number(query.limit) || 50, 1), 200);
     const offset = Math.max(Number(query.offset) || 0, 0);
+    const now = new Date();
+    const search = query.search?.trim();
+    const parishId = query.parishId?.trim();
 
-    const and: Prisma.CommunityWhereInput[] = [
-      {
-        OR: [
-          { communityPlan: { isNot: null } },
-          { memberLinks: { some: MEMBER_WITH_ACCOUNT } },
-          ...COMMUNITY_IN_USE_WHERE,
-        ],
-      },
+    // Filtro-base: comunidade com plano, fiéis com conta ou em uso — sem ele a
+    // lista traria as 53 mil comunidades do território. Paróquia recém-aprovada
+    // (gerida, mas só com membros no grátis) não passa nele: com busca ela
+    // também entra, para o dono achar e ativar o plano; com parishId, todas
+    // as comunidades daquela paróquia
+    const used: Prisma.CommunityWhereInput[] = [
+      { communityPlan: { isNot: null } },
+      { memberLinks: { some: MEMBER_WITH_ACCOUNT } },
+      ...COMMUNITY_IN_USE_WHERE,
     ];
+    const and: Prisma.CommunityWhereInput[] = [];
+    if (parishId) and.push({ parishId });
+    else and.push({ OR: search ? [...used, { parish: { managedAt: { not: null } } }] : used });
 
     if (query.status) {
       const status = String(query.status).toUpperCase();
@@ -113,7 +157,21 @@ export class PlatformPlansService {
           : { communityPlan: { is: { status: status as CommunityPlanStatus } } },
       );
     }
-    const search = query.search?.trim();
+    const endingInDays = Math.trunc(Number(query.endingInDays) || 0);
+    if (endingInDays) {
+      if (endingInDays < 1 || endingInDays > 90) throw new BadRequestException('O filtro de testes acabando aceita de 1 a 90 dias');
+      and.push({
+        communityPlan: { is: { status: CommunityPlanStatus.TRIAL, trialEndsAt: { gt: now, lte: addDays(now, endingInDays) } } },
+      });
+    }
+    if (query.overdue) {
+      and.push({
+        OR: [
+          { communityPlan: { is: { status: CommunityPlanStatus.PAST_DUE } } },
+          { communityPlan: { is: { status: CommunityPlanStatus.ACTIVE, currentPeriodEnd: { lte: now } } } },
+        ],
+      });
+    }
     if (search) {
       and.push({
         OR: [
@@ -127,7 +185,14 @@ export class PlatformPlansService {
     if (query.dioceseId?.trim()) and.push({ parish: { dioceseId: query.dioceseId.trim() } });
 
     const where: Prisma.CommunityWhereInput = { deletedAt: null, AND: and };
-    const now = new Date();
+
+    // Filtro de prazo (teste acabando, período vencido): o que vence primeiro vem primeiro
+    const statusFilter = query.status ? String(query.status).toUpperCase() : null;
+    const orderBy: Prisma.CommunityOrderByWithRelationInput[] = [{ memberLinks: { _count: 'desc' } }, { name: 'asc' }];
+    if (endingInDays || statusFilter === CommunityPlanStatus.TRIAL) orderBy.unshift({ communityPlan: { trialEndsAt: 'asc' } });
+    else if (query.overdue || statusFilter === CommunityPlanStatus.PAST_DUE) {
+      orderBy.unshift({ communityPlan: { currentPeriodEnd: 'asc' } });
+    }
 
     const [total, rows] = await Promise.all([
       this.prisma.community.count({ where }),
@@ -142,11 +207,25 @@ export class PlatformPlansService {
           communityPlan: { select: PLAN_SELECT },
           _count: { select: { memberLinks: { where: MEMBER_WITH_ACCOUNT } } },
         },
-        orderBy: [{ memberLinks: { _count: 'desc' } }, { name: 'asc' }],
+        orderBy,
         take: limit,
         skip: offset,
       }),
     ]);
+
+    // Piloto é por PARÓQUIA (pilotParishWhere): comunidade nova dela, sem
+    // plano, também tem acesso total — mesmo critério do PlanAccessService
+    const parishIds = [...new Set(rows.map((row) => row.parish?.id).filter((id): id is string => !!id))];
+    const pilotParishIds = new Set(
+      parishIds.length
+        ? (
+            await this.prisma.parish.findMany({
+              where: { AND: [{ id: { in: parishIds } }, pilotParishWhere()] },
+              select: { id: true },
+            })
+          ).map((parish) => parish.id)
+        : [],
+    );
 
     // Limite da faixa (B32): conta os membros ativos só das comunidades cuja
     // faixa tem maxMembers (poucas) — mesmo critério do MemberLimitGuard
@@ -162,6 +241,7 @@ export class PlatformPlansService {
       items: rows.map((row) => {
         const maxMembers = row.communityPlan?.tier?.maxMembers ?? null;
         const activeMembers = activeByCommunity.get(row.id) ?? null;
+        const pilot = !!row.parish && pilotParishIds.has(row.parish.id);
         return {
           communityId: row.id,
           name: row.name,
@@ -179,7 +259,12 @@ export class PlatformPlansService {
           /** Acima do limite de membros da faixa */
           overTierLimit: maxMembers !== null && activeMembers !== null && activeMembers > maxMembers,
           plan: this.serializePlan(row.communityPlan, now),
-          paidAccess: hasPaidAccess(row.communityPlan, now),
+          paidAccess: pilot || planHasPaidAccess(row.communityPlan, now),
+          /**
+           * Paróquia do piloto (acesso total por dado, não pelo plano desta
+           * comunidade): suspender/cancelar o plano daqui não tira o acesso
+           */
+          pilot,
         };
       }),
     };
@@ -226,10 +311,17 @@ export class PlatformPlansService {
     let mrrCents = 0;
     let overdueMrrCents = 0;
     let periodOverdue = 0;
+    // ACTIVE dividido pelo preço: piloto e cortesia (preço 0) não são venda
+    let activePaying = 0;
+    let activeCourtesy = 0;
     for (const plan of paying) {
       const cycle = plan.billingCycle ?? BillingCycle.MONTHLY;
       const price = plan.priceCents ?? (plan.tier ? tierPrice(plan.tier, cycle) : 0);
       const monthly = monthlyEquivalentCents(price, cycle);
+      if (plan.status === CommunityPlanStatus.ACTIVE) {
+        if (price > 0) activePaying += 1;
+        else activeCourtesy += 1;
+      }
       if (plan.status === CommunityPlanStatus.ACTIVE && !isPeriodOverdue(plan, now)) {
         mrrCents += monthly;
       } else {
@@ -238,7 +330,18 @@ export class PlatformPlansService {
       }
     }
 
-    return { byStatus, trialsEndingIn15d, pastDue: byStatus.PAST_DUE, periodOverdue, mrrCents, overdueMrrCents };
+    return {
+      byStatus,
+      trialsEndingIn15d,
+      pastDue: byStatus.PAST_DUE,
+      periodOverdue,
+      mrrCents,
+      overdueMrrCents,
+      /** ACTIVE com preço acima de zero: as comunidades que de fato pagam */
+      activePaying,
+      /** ACTIVE com preço zero: piloto e cortesia */
+      activeCourtesy,
+    };
   }
 
   // ------------------------------------------------------------------
@@ -295,7 +398,7 @@ export class PlatformPlansService {
     });
 
     this.access.invalidate(communityId);
-    return { communityId, plan: this.serializePlan(plan, now), paidAccess: hasPaidAccess(plan, now) };
+    return { communityId, plan: this.serializePlan(plan, now), paidAccess: planHasPaidAccess(plan, now) };
   }
 
   /**

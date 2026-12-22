@@ -1,4 +1,4 @@
-import { Injectable, NotFoundException, ForbiddenException, BadRequestException } from '@nestjs/common';
+import { Injectable, NotFoundException, ForbiddenException, BadRequestException, ConflictException } from '@nestjs/common';
 import { PrismaService } from '../../database/prisma.service';
 import { CreateGlobalPastoralDto } from './dto/create-global-pastoral.dto';
 import { UpdateGlobalPastoralDto } from './dto/update-global-pastoral.dto';
@@ -12,12 +12,14 @@ import { CreateMeetingDto } from './dto/create-meeting.dto';
 import { UpdateMeetingDto } from './dto/update-meeting.dto';
 import { MarkAttendanceDto } from './dto/mark-attendance.dto';
 import { CreateActivityDto } from './dto/create-activity.dto';
-import { UserRole, NotificationType } from '@prisma/client';
+import { Prisma, UserRole, NotificationType } from '@prisma/client';
 import { HierarchyService, CurrentUser } from '../../common/hierarchy.service';
 import { NotificationsService } from '../notifications/notifications.service';
-import { SessionUser, resolveCoordinatedPastoralIds } from './coordination-scope';
+import { COORDINATOR_MEMBER_ROLES, SessionUser, resolveCoordinatedPastoralIds } from './coordination-scope';
 import { AuditService } from '../../common/audit.service';
 import { BROADCAST_AUTHOR_ENTITIES, finishBroadcast, reserveBroadcastQuota } from './broadcast-quota';
+import { parseDayInput } from './civil-day';
+import { loadMemberConsentFlags } from '../members/member-consent-flags';
 
 /**
  * Dados do membro devolvidos nas listas de equipe: só o necessário para a tela.
@@ -235,6 +237,24 @@ export class PastoralsService {
 
     await this.findOneGlobalPastoral(id);
 
+    // Excluir apaga em cascata, em TODAS as paróquias, as pastorais vinculadas
+    // (equipes, coordenação, vínculos de escala). Em uso → recusa; o caminho é
+    // marcar como Inativa. Conta também as excluídas logicamente (também cairiam).
+    const [communities, parishes, dioceses] = await Promise.all([
+      this.prisma.communityPastoral.count({ where: { globalPastoralId: id } }),
+      this.prisma.parishPastoral.count({ where: { globalPastoralId: id } }),
+      this.prisma.diocesanPastoral.count({ where: { globalPastoralId: id } }),
+    ]);
+    if (communities + parishes + dioceses > 0) {
+      const usage =
+        communities > 0
+          ? `${communities} ${communities === 1 ? 'comunidade' : 'comunidades'}`
+          : `${parishes + dioceses} ${parishes + dioceses === 1 ? 'vínculo' : 'vínculos'} de paróquia ou diocese`;
+      throw new ConflictException(
+        `Esta pastoral está em uso (${usage}). Marque como Inativa em vez de excluir.`,
+      );
+    }
+
     return this.prisma.globalPastoral.delete({
       where: { id },
     });
@@ -314,7 +334,7 @@ export class PastoralsService {
         where: { id: existing.id },
         data: {
           ...fields,
-          foundedAt: dto.foundedAt ? new Date(dto.foundedAt) : undefined,
+          foundedAt: dto.foundedAt ? parseDayInput(dto.foundedAt, 'Data de fundação') : undefined,
           status: dto.status ?? 'ACTIVE',
           deletedAt: null,
         },
@@ -336,7 +356,7 @@ export class PastoralsService {
     return this.prisma.communityPastoral.create({
       data: {
         ...dto,
-        foundedAt: dto.foundedAt ? new Date(dto.foundedAt) : undefined,
+        foundedAt: dto.foundedAt ? parseDayInput(dto.foundedAt, 'Data de fundação') : undefined,
       },
       include: {
         globalPastoral: true,
@@ -659,7 +679,7 @@ export class PastoralsService {
       data: {
         ...editable,
         // null limpa a data; undefined mantém o valor atual
-        foundedAt: dto.foundedAt ? new Date(dto.foundedAt) : dto.foundedAt === null ? null : undefined,
+        foundedAt: dto.foundedAt ? parseDayInput(dto.foundedAt, 'Data de fundação') : dto.foundedAt === null ? null : undefined,
       },
       include: {
         globalPastoral: true,
@@ -811,46 +831,44 @@ export class PastoralsService {
   }
 
   /**
-   * Torna o membro coordenador oficial da pastoral: encerra a coordenacao vigente,
-   * registra o historico (PastoralCoordinator) e promove o usuario vinculado a
-   * PASTORAL_COORDINATOR quando ele tem papel inferior (FAITHFUL/VOLUNTEER).
-   * Mesmo efeito do fluxo de cadastro de usuarios (syncPastoralCoordinatorLinks).
+   * Torna o membro coordenador oficial da pastoral: registra o historico
+   * (PastoralCoordinator) e promove o usuario vinculado a PASTORAL_COORDINATOR
+   * quando ele tem papel inferior (FAITHFUL/VOLUNTEER). Pode haver mais de um
+   * coordenador vigente (casal coordenador, dupla): nomear um não encerra os
+   * demais — antes encerrava, mas o vínculo do anterior seguia "Coordenador" e
+   * ele geria a pastoral sem receber os avisos. Mesmo efeito do fluxo de
+   * cadastro de usuarios (syncPastoralCoordinatorLinks).
    */
-  private async promoteMemberToCoordinator(memberId: string, communityPastoralId: string) {
+  private async promoteMemberToCoordinator(
+    memberId: string,
+    communityPastoralId: string,
+    db: Prisma.TransactionClient | PrismaService = this.prisma,
+  ) {
     const now = new Date();
 
-    await this.prisma.pastoralCoordinator.updateMany({
-      where: {
-        communityPastoralId,
-        isCurrent: true,
-        memberId: { not: memberId },
-      },
-      data: { isCurrent: false, endDate: now },
-    });
-
-    const existingCurrent = await this.prisma.pastoralCoordinator.findFirst({
+    const existingCurrent = await db.pastoralCoordinator.findFirst({
       where: { communityPastoralId, memberId, isCurrent: true },
     });
 
     if (!existingCurrent) {
-      await this.prisma.pastoralCoordinator.create({
+      await db.pastoralCoordinator.create({
         data: { communityPastoralId, memberId, startDate: now, isCurrent: true },
       });
     }
 
-    const member = await this.prisma.member.findUnique({
+    const member = await db.member.findUnique({
       where: { id: memberId },
       select: { userId: true },
     });
 
     if (member?.userId) {
-      const user = await this.prisma.user.findUnique({
+      const user = await db.user.findUnique({
         where: { id: member.userId },
         select: { role: true },
       });
 
       if (user && (user.role === UserRole.FAITHFUL || user.role === UserRole.VOLUNTEER)) {
-        await this.prisma.user.update({
+        await db.user.update({
           where: { id: member.userId },
           data: { role: UserRole.PASTORAL_COORDINATOR },
         });
@@ -862,13 +880,17 @@ export class PastoralsService {
    * Encerra a coordenacao do membro nesta pastoral e, se ele nao coordena mais
    * nenhuma outra, rebaixa o usuario PASTORAL_COORDINATOR para VOLUNTEER.
    */
-  private async demoteMemberFromCoordinator(memberId: string, communityPastoralId: string) {
-    await this.prisma.pastoralCoordinator.updateMany({
+  private async demoteMemberFromCoordinator(
+    memberId: string,
+    communityPastoralId: string,
+    db: Prisma.TransactionClient | PrismaService = this.prisma,
+  ) {
+    await db.pastoralCoordinator.updateMany({
       where: { communityPastoralId, memberId, isCurrent: true },
       data: { isCurrent: false, endDate: new Date() },
     });
 
-    const remainingCoordinations = await this.prisma.pastoralCoordinator.count({
+    const remainingCoordinations = await db.pastoralCoordinator.count({
       where: { memberId, isCurrent: true },
     });
 
@@ -876,19 +898,19 @@ export class PastoralsService {
       return;
     }
 
-    const member = await this.prisma.member.findUnique({
+    const member = await db.member.findUnique({
       where: { id: memberId },
       select: { userId: true },
     });
 
     if (member?.userId) {
-      const user = await this.prisma.user.findUnique({
+      const user = await db.user.findUnique({
         where: { id: member.userId },
         select: { role: true },
       });
 
       if (user?.role === UserRole.PASTORAL_COORDINATOR) {
-        await this.prisma.user.update({
+        await db.user.update({
           where: { id: member.userId },
           data: { role: UserRole.VOLUNTEER },
         });
@@ -973,28 +995,32 @@ export class PastoralsService {
 
     const normalizedRole = this.normalizeMemberRole(dto.role);
 
-    const pastoralMember = await this.prisma.pastoralMember.create({
-      data: {
-        ...dto,
-        role: normalizedRole,
-      },
-      include: {
-        // Resposta do POST: nunca o cadastro completo (CPF/RG/observações)
-        member: { select: TEAM_MEMBER_SELECT },
-        communityPastoral: {
-          include: {
-            globalPastoral: true,
-          },
+    // Vínculo e coordenação (histórico + papel do usuário) juntos: uma falha no
+    // meio não deixa o usuário com papel errado
+    return this.prisma.$transaction(async (tx) => {
+      const pastoralMember = await tx.pastoralMember.create({
+        data: {
+          ...dto,
+          role: normalizedRole,
         },
-        pastoralGroup: true,
-      },
+        include: {
+          // Resposta do POST: nunca o cadastro completo (CPF/RG/observações)
+          member: { select: TEAM_MEMBER_SELECT },
+          communityPastoral: {
+            include: {
+              globalPastoral: true,
+            },
+          },
+          pastoralGroup: true,
+        },
+      });
+
+      if (normalizedRole === 'COORDINATOR' && dto.communityPastoralId) {
+        await this.promoteMemberToCoordinator(dto.memberId, dto.communityPastoralId, tx);
+      }
+
+      return pastoralMember;
     });
-
-    if (normalizedRole === 'COORDINATOR' && dto.communityPastoralId) {
-      await this.promoteMemberToCoordinator(dto.memberId, dto.communityPastoralId);
-    }
-
-    return pastoralMember;
   }
 
   async findPastoralMembers(
@@ -1016,7 +1042,7 @@ export class PastoralsService {
       await this.ensureGroupAccess(pastoralGroupId, currentUser);
     }
 
-    return this.prisma.pastoralMember.findMany({
+    const rows = await this.prisma.pastoralMember.findMany({
       where: {
         ...(communityPastoralId ? { communityPastoralId } : {}),
         ...(pastoralGroupId ? { pastoralGroupId } : {}),
@@ -1035,6 +1061,10 @@ export class PastoralsService {
         joinedAt: 'desc',
       },
     });
+
+    // Selos só-leitura de LGPD (revogou o consentimento / não autoriza imagem), numa consulta só
+    const flags = await loadMemberConsentFlags(this.prisma, rows.map((row) => row.member.id));
+    return rows.map((row) => ({ ...row, member: { ...row.member, ...flags.get(row.member.id)! } }));
   }
 
   async updateMember(id: string, dto: UpdatePastoralMemberDto, currentUser?: CurrentUser) {
@@ -1042,7 +1072,13 @@ export class PastoralsService {
 
     const existing = await this.prisma.pastoralMember.findUnique({
       where: { id },
-      select: { memberId: true, communityPastoralId: true, role: true, isActive: true },
+      select: {
+        memberId: true,
+        communityPastoralId: true,
+        role: true,
+        isActive: true,
+        member: { select: { userId: true } },
+      },
     });
 
     if (!existing) {
@@ -1050,38 +1086,47 @@ export class PastoralsService {
     }
 
     const normalizedRole = dto.role !== undefined ? this.normalizeMemberRole(dto.role) : undefined;
-
-    const updated = await this.prisma.pastoralMember.update({
-      where: { id },
-      data: {
-        ...dto,
-        ...(normalizedRole !== undefined ? { role: normalizedRole } : {}),
-      },
-      include: {
-        // Resposta do PATCH: nunca o cadastro completo (CPF/RG/observações)
-        member: { select: TEAM_MEMBER_SELECT },
-        communityPastoral: {
-          include: {
-            globalPastoral: true,
-            community: true,
-          },
-        },
-      },
-    });
-
-    if (existing.communityPastoralId) {
-      const wasCoordinator = this.isCoordinatorRole(existing.role) && existing.isActive;
-      const isNowCoordinator = this.isCoordinatorRole(updated.role) && updated.isActive;
-
-      if (isNowCoordinator) {
-        // Idempotente — também regulariza vínculos legados gravados como 'Coordenador'
-        await this.promoteMemberToCoordinator(existing.memberId, existing.communityPastoralId);
-      } else if (wasCoordinator) {
-        await this.demoteMemberFromCoordinator(existing.memberId, existing.communityPastoralId);
-      }
+    const leavesCoordination =
+      this.isCoordinatorRole(existing.role) &&
+      existing.isActive &&
+      ((normalizedRole !== undefined && !this.isCoordinatorRole(normalizedRole)) || dto.isActive === false);
+    if (leavesCoordination) {
+      await this.assertNotLastSelfCoordinator(existing, currentUser);
     }
 
-    return updated;
+    return this.prisma.$transaction(async (tx) => {
+      const updated = await tx.pastoralMember.update({
+        where: { id },
+        data: {
+          ...dto,
+          ...(normalizedRole !== undefined ? { role: normalizedRole } : {}),
+        },
+        include: {
+          // Resposta do PATCH: nunca o cadastro completo (CPF/RG/observações)
+          member: { select: TEAM_MEMBER_SELECT },
+          communityPastoral: {
+            include: {
+              globalPastoral: true,
+              community: true,
+            },
+          },
+        },
+      });
+
+      if (existing.communityPastoralId) {
+        const wasCoordinator = this.isCoordinatorRole(existing.role) && existing.isActive;
+        const isNowCoordinator = this.isCoordinatorRole(updated.role) && updated.isActive;
+
+        if (isNowCoordinator) {
+          // Idempotente — também regulariza vínculos legados gravados como 'Coordenador'
+          await this.promoteMemberToCoordinator(existing.memberId, existing.communityPastoralId, tx);
+        } else if (wasCoordinator) {
+          await this.demoteMemberFromCoordinator(existing.memberId, existing.communityPastoralId, tx);
+        }
+      }
+
+      return updated;
+    });
   }
 
   async removeMemberFromPastoral(id: string, currentUser?: CurrentUser) {
@@ -1089,18 +1134,80 @@ export class PastoralsService {
 
     const existing = await this.prisma.pastoralMember.findUnique({
       where: { id },
-      select: { memberId: true, communityPastoralId: true, role: true },
+      select: {
+        memberId: true,
+        communityPastoralId: true,
+        role: true,
+        isActive: true,
+        member: { select: { userId: true } },
+      },
     });
 
-    const removed = await this.prisma.pastoralMember.delete({
-      where: { id },
-    });
-
-    if (existing?.communityPastoralId && this.isCoordinatorRole(existing.role)) {
-      await this.demoteMemberFromCoordinator(existing.memberId, existing.communityPastoralId);
+    if (existing?.isActive && this.isCoordinatorRole(existing.role)) {
+      await this.assertNotLastSelfCoordinator(existing, currentUser);
     }
 
-    return removed;
+    return this.prisma.$transaction(async (tx) => {
+      const removed = await tx.pastoralMember.delete({
+        where: { id },
+      });
+
+      if (existing?.communityPastoralId) {
+        // Quem sai da pastoral sai também dos subgrupos dela (coral, equipe):
+        // senão continuaria escalável com o grupo e até como líder dele
+        await tx.pastoralMember.deleteMany({
+          where: {
+            memberId: existing.memberId,
+            pastoralGroup: { communityPastoralId: existing.communityPastoralId },
+          },
+        });
+        if (this.isCoordinatorRole(existing.role)) {
+          await this.demoteMemberFromCoordinator(existing.memberId, existing.communityPastoralId, tx);
+        }
+      }
+
+      return removed;
+    });
+  }
+
+  /**
+   * O coordenador de pastoral que tira a PRÓPRIA coordenação perde o acesso de
+   * gestão na hora; sendo o único coordenador, a pastoral fica sem ninguém e
+   * ele depende de outra pessoa para voltar. Papéis de comunidade para cima
+   * não perdem o acesso e seguem livres.
+   */
+  private async assertNotLastSelfCoordinator(
+    link: { memberId: string; communityPastoralId: string | null; member?: { userId: string | null } | null },
+    currentUser?: CurrentUser,
+  ) {
+    if (!link.communityPastoralId || !currentUser) return;
+    if (!link.member?.userId || link.member.userId !== currentUser.id) return;
+    if (currentUser.role !== UserRole.PASTORAL_COORDINATOR) return;
+
+    const [otherLinks, otherCoordinations] = await Promise.all([
+      this.prisma.pastoralMember.count({
+        where: {
+          communityPastoralId: link.communityPastoralId,
+          memberId: { not: link.memberId },
+          isActive: true,
+          role: { in: COORDINATOR_MEMBER_ROLES },
+          member: { deletedAt: null },
+        },
+      }),
+      this.prisma.pastoralCoordinator.count({
+        where: {
+          communityPastoralId: link.communityPastoralId,
+          memberId: { not: link.memberId },
+          isCurrent: true,
+          member: { deletedAt: null },
+        },
+      }),
+    ]);
+    if (otherLinks + otherCoordinations === 0) {
+      throw new BadRequestException(
+        'Você é o único coordenador desta pastoral. Defina outro coordenador antes de deixar a coordenação.',
+      );
+    }
   }
 
   /**

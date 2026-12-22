@@ -6,6 +6,7 @@ import { AuditService } from '../../common/audit.service';
 import { NotificationsService } from '../notifications/notifications.service';
 import { PlanAccessService } from '../plans/plan-access.service';
 import { planFilter } from '../../common/plan-list';
+import { BROADCAST_AUTHOR_ENTITIES, finishBroadcast, reserveBroadcastQuota } from '../pastorals/broadcast-quota';
 
 /**
  * Rótulo dinâmico da mensagem conforme o cargo eclesiástico do remetente.
@@ -56,6 +57,28 @@ export class ClergyMessagesService {
     );
   }
 
+  /**
+   * Link do vídeo: só https e de tamanho razoável. Vira href no painel e
+   * Linking.openURL no app — javascript:, intent: ou tel: não podem passar.
+   */
+  private cleanVideoUrl(raw: unknown): string | null {
+    if (raw === undefined || raw === null) return null;
+    if (typeof raw !== 'string') throw new BadRequestException('Link do vídeo inválido');
+    const trimmed = raw.trim();
+    if (!trimmed) return null;
+    if (trimmed.length > 2000) throw new BadRequestException('Link do vídeo muito longo');
+    let url: URL;
+    try {
+      url = new URL(trimmed);
+    } catch {
+      throw new BadRequestException('Link do vídeo inválido — use um endereço https://');
+    }
+    if (url.protocol !== 'https:') {
+      throw new BadRequestException('Link do vídeo inválido — use um endereço https://');
+    }
+    return url.toString();
+  }
+
   // ===== PUBLICAÇÃO =====
 
   async create(
@@ -77,11 +100,31 @@ export class ClergyMessagesService {
       throw new ForbiddenException('Somente o clero e a coordenação podem publicar mensagens');
     }
     if (!dto.title?.trim()) throw new BadRequestException('Título é obrigatório');
-    if (!dto.body?.trim() && !dto.videoUrl?.trim()) {
+    const videoUrl = this.cleanVideoUrl(dto.videoUrl);
+    if (!dto.body?.trim() && !videoUrl) {
       throw new BadRequestException('Informe a mensagem (texto) e/ou o link do vídeo');
     }
 
     const target = await this.resolveAndValidateTarget(dto, user);
+
+    // Push para a pastoral ou a comunidade inteira tem teto diário (por alvo e
+    // por autor, somado aos avisos de pastoral/catequese/escala): freio de
+    // spam e de custo. A trilha reservada é o próprio contador.
+    const broadcastTargetId =
+      dto.audience === ClergyMessageAudience.COMMUNITY
+        ? target.communityId
+        : dto.audience === ClergyMessageAudience.PASTORAL
+          ? target.communityPastoralId
+          : null;
+    const broadcastAuditId = broadcastTargetId
+      ? await reserveBroadcastQuota(this.prisma, {
+          entity: 'ClergyMessageBroadcast',
+          entityId: broadcastTargetId,
+          actor: { id: user.id, role: user.role },
+          authorEntities: BROADCAST_AUTHOR_ENTITIES,
+          metadata: { audience: dto.audience },
+        })
+      : null;
 
     // Denormaliza o cargo do remetente no momento da publicação (rótulo estável)
     const sender = await this.prisma.user.findUnique({
@@ -93,7 +136,7 @@ export class ClergyMessagesService {
       data: {
         title: dto.title.trim(),
         body: dto.body?.trim() || null,
-        videoUrl: dto.videoUrl?.trim() || null,
+        videoUrl,
         senderUserId: user.id,
         senderTitle: dto.senderTitle?.trim() || null,
         senderClergyTitle: sender?.clergyTitle ?? null,
@@ -117,7 +160,7 @@ export class ClergyMessagesService {
 
     // Push para alvos pequenos (membro/pastoral/comunidade). Diocese/paróquia
     // inteira fica só no feed para evitar tempestade de notificações.
-    this.notifyTargets(message.id, dto, user).catch(() => undefined);
+    this.notifyTargets(message.id, dto, user, broadcastAuditId).catch(() => undefined);
 
     return this.withLabel(message);
   }
@@ -125,6 +168,55 @@ export class ClergyMessagesService {
   /** Anexa o rótulo dinâmico (Palavra do Bispo/Pároco/Diácono) à mensagem. */
   private withLabel<T extends { senderClergyTitle?: ClergyTitle | null }>(message: T) {
     return { ...message, senderLabel: clergyMessageLabel(message.senderClergyTitle) };
+  }
+
+  /**
+   * Corrige a mensagem já publicada (título, texto, vídeo, assinatura) — só o
+   * autor. O alcance não muda e ninguém é avisado de novo: antes, um erro de
+   * digitação obrigava a excluir e publicar outra vez (segundo aviso a todos).
+   */
+  async update(
+    id: string,
+    dto: { title?: string; body?: string | null; videoUrl?: string | null; senderTitle?: string | null },
+    user: CurrentUser,
+  ) {
+    const message = await this.prisma.clergyMessage.findFirst({
+      where: { id, deletedAt: null },
+      select: { id: true, senderUserId: true, body: true, videoUrl: true },
+    });
+    if (!message) throw new NotFoundException('Mensagem não encontrada');
+    if (message.senderUserId !== user.id) {
+      throw new ForbiddenException('Somente o autor pode editar a mensagem');
+    }
+
+    const data: { title?: string; body?: string | null; videoUrl?: string | null; senderTitle?: string | null } = {};
+    if (dto.title !== undefined) {
+      if (!dto.title?.trim()) throw new BadRequestException('Título é obrigatório');
+      data.title = dto.title.trim();
+    }
+    if (dto.body !== undefined) data.body = dto.body?.trim() || null;
+    if (dto.videoUrl !== undefined) data.videoUrl = this.cleanVideoUrl(dto.videoUrl);
+    if (dto.senderTitle !== undefined) data.senderTitle = dto.senderTitle?.trim() || null;
+
+    const body = data.body !== undefined ? data.body : message.body;
+    const videoUrl = data.videoUrl !== undefined ? data.videoUrl : message.videoUrl;
+    if (!body && !videoUrl) {
+      throw new BadRequestException('Informe a mensagem (texto) e/ou o link do vídeo');
+    }
+
+    const updated = await this.prisma.clergyMessage.update({
+      where: { id },
+      data,
+      include: this.messageInclude(),
+    });
+    await this.auditService.log({
+      actor: this.auditActor(user),
+      action: 'UPDATE',
+      entity: 'ClergyMessage',
+      entityId: id,
+      metadata: { fields: Object.keys(data) },
+    });
+    return this.withLabel(updated);
   }
 
   async remove(id: string, user: CurrentUser) {
@@ -398,6 +490,7 @@ export class ClergyMessagesService {
       senderTitle?: string;
     },
     user: CurrentUser,
+    broadcastAuditId: string | null = null,
   ) {
     let userIds: string[] = [];
 
@@ -437,6 +530,16 @@ export class ClergyMessagesService {
       `📜 ${sender}`,
       dto.title,
       { clergyMessageId: messageId },
+      // Difusão sem SMS cobrado (B8); a comunidade inteira recebe só push (a
+      // mensagem fica no feed do app)
+      dto.audience === ClergyMessageAudience.COMMUNITY
+        ? { skipFallback: true }
+        : dto.audience === ClergyMessageAudience.PASTORAL
+          ? { bulk: true }
+          : undefined,
     );
+    if (broadcastAuditId) {
+      await finishBroadcast(this.prisma, broadcastAuditId, { audience: dto.audience, notified: userIds.length });
+    }
   }
 }

@@ -1,16 +1,18 @@
 import { Test, TestingModule } from '@nestjs/testing';
-import { ForbiddenException, NotFoundException } from '@nestjs/common';
+import { BadRequestException, ForbiddenException, NotFoundException } from '@nestjs/common';
 import { UserRole, PrayerRequestStatus } from '@prisma/client';
 import { PrayerRequestsService } from './prayer-requests.service';
 import { PrismaService } from '../../database/prisma.service';
 import { HierarchyService } from '../../common/hierarchy.service';
 import { AuditService } from '../../common/audit.service';
+import { NotificationsService } from '../notifications/notifications.service';
 
 describe('PrayerRequestsService (blindagem - Fase 0)', () => {
   let service: PrayerRequestsService;
   let prisma: any;
   let hierarchy: { isCommunityInScope: jest.Mock; canManageMember: jest.Mock; getCommunityScopeIds: jest.Mock };
   let audit: { log: jest.Mock };
+  let notifications: { notifyUsers: jest.Mock };
 
   // Comunidades: c1 e c2 são da paróquia p1 (diocese PG); cX é de outra paróquia
   const faithful = { id: 'u-fiel', role: UserRole.FAITHFUL, communityId: 'c1', member: { id: 'm-fiel' } } as any;
@@ -41,6 +43,7 @@ describe('PrayerRequestsService (blindagem - Fase 0)', () => {
         findUnique: jest.fn(),
         create: jest.fn(),
         update: jest.fn(async ({ where }: any) => ({ id: where.id, communityId: 'c1' })),
+        updateMany: jest.fn().mockResolvedValue({ count: 1 }),
         delete: jest.fn(async ({ where }: any) => ({ id: where.id })),
         count: jest.fn().mockResolvedValue(0),
         aggregate: jest.fn().mockResolvedValue({ _sum: { prayerCount: 0 } }),
@@ -53,6 +56,13 @@ describe('PrayerRequestsService (blindagem - Fase 0)', () => {
       },
       member: { findUnique: jest.fn(), findFirst: jest.fn() },
       memberCommunity: { findMany: jest.fn().mockResolvedValue([]) },
+      user: { findMany: jest.fn().mockResolvedValue([{ id: 'u-coord' }]) },
+      prayerRequestReport: { upsert: jest.fn().mockResolvedValue({}) },
+      prayerRequestAuthorBlock: {
+        findMany: jest.fn().mockResolvedValue([]),
+        upsert: jest.fn().mockResolvedValue({}),
+        deleteMany: jest.fn().mockResolvedValue({ count: 0 }),
+      },
     };
     hierarchy = {
       isCommunityInScope: jest.fn(),
@@ -60,6 +70,7 @@ describe('PrayerRequestsService (blindagem - Fase 0)', () => {
       getCommunityScopeIds: jest.fn(async (u: any) => (u?.communityId ? [u.communityId] : [])),
     };
     audit = { log: jest.fn().mockResolvedValue(undefined) };
+    notifications = { notifyUsers: jest.fn().mockResolvedValue(undefined) };
 
     const module: TestingModule = await Test.createTestingModule({
       providers: [
@@ -67,6 +78,7 @@ describe('PrayerRequestsService (blindagem - Fase 0)', () => {
         { provide: PrismaService, useValue: prisma },
         { provide: HierarchyService, useValue: hierarchy },
         { provide: AuditService, useValue: audit },
+        { provide: NotificationsService, useValue: notifications },
       ],
     }).compile();
 
@@ -84,6 +96,22 @@ describe('PrayerRequestsService (blindagem - Fase 0)', () => {
 
       expect(result[0].member).toBeNull();
       expect(result[1].member).toEqual({ fullName: 'José' });
+    });
+
+    it('mural: chave opaca do autor só em pedido NÃO anônimo, sem memberId', async () => {
+      prisma.prayerRequest.findMany.mockResolvedValue([
+        { id: 'pr-1', isAnonymous: true, member: { id: 'm-maria', fullName: 'Maria da Silva' } },
+        { id: 'pr-2', isAnonymous: false, member: { id: 'm-jose', fullName: 'José' } },
+        { id: 'pr-3', isAnonymous: false, member: { id: 'm-jose', fullName: 'José' } },
+      ]);
+
+      const result: any[] = await service.findApproved(faithful);
+
+      expect(result[0].authorKey).toBeNull();
+      expect(result[1].authorKey).toEqual(expect.any(String));
+      expect(result[1].authorKey).toBe(result[2].authorKey);
+      expect(JSON.stringify(result)).not.toContain('m-jose');
+      expect(JSON.stringify(result)).not.toContain('m-maria');
     });
 
     it('findOne mascara o autor de pedido anônimo para fiel da comunidade', async () => {
@@ -180,6 +208,179 @@ describe('PrayerRequestsService (blindagem - Fase 0)', () => {
     });
   });
 
+  describe('mural em páginas (ADIZ-04)', () => {
+    it('padrão: 50 itens dos últimos 60 dias', async () => {
+      await service.findApproved(faithful);
+      const query = prisma.prayerRequest.findMany.mock.calls[0][0];
+      expect(query.take).toBe(50);
+      const days = (Date.now() - query.where.createdAt.gte.getTime()) / 86_400_000;
+      expect(Math.round(days)).toBe(60);
+      expect(query.where.createdAt.lt).toBeUndefined();
+    });
+
+    it('limit/before/days: limite máximo 100 e cursor pelo createdAt', async () => {
+      await service.findApproved(faithful, undefined, undefined, {
+        limit: '500',
+        before: '2026-12-01T10:00:00.000Z',
+        days: '365',
+      });
+      const query = prisma.prayerRequest.findMany.mock.calls[0][0];
+      expect(query.take).toBe(100);
+      expect(query.where.createdAt.lt).toEqual(new Date('2026-12-01T10:00:00.000Z'));
+    });
+
+    it('valores inválidos → 400', async () => {
+      await expect(service.findApproved(faithful, undefined, undefined, { limit: 'abc' })).rejects.toBeInstanceOf(
+        BadRequestException,
+      );
+      await expect(service.findApproved(faithful, undefined, undefined, { before: 'ontem' })).rejects.toBeInstanceOf(
+        BadRequestException,
+      );
+    });
+  });
+
+  describe('denúncia (diretriz 1.2)', () => {
+    it('quem vê o pedido denuncia: sai do mural (CAS em APROVADO), audita e avisa a moderação', async () => {
+      prisma.prayerRequest.findUnique.mockResolvedValue(row());
+      prisma.community.findUnique.mockResolvedValue({ name: 'Matriz', parishId: 'p1', parish: { dioceseId: 'd1' } });
+
+      await expect(service.report('pr-1', faithful, ' ofensivo ')).resolves.toEqual({ id: 'pr-1', reported: true });
+
+      expect(prisma.prayerRequest.updateMany).toHaveBeenCalledWith({
+        where: { id: 'pr-1', status: PrayerRequestStatus.APPROVED },
+        data: { status: PrayerRequestStatus.PENDING },
+      });
+      expect(audit.log).toHaveBeenCalledWith(
+        expect.objectContaining({ entityId: 'pr-1', metadata: expect.objectContaining({ reported: true, reason: 'ofensivo' }) }),
+      );
+      const userWhere = prisma.user.findMany.mock.calls[0][0].where;
+      expect(userWhere.id).toEqual({ not: 'u-fiel' });
+      expect(userWhere.OR).toEqual(
+        expect.arrayContaining([
+          { role: UserRole.COMMUNITY_COORDINATOR, communityId: 'c1' },
+          { role: UserRole.PARISH_ADMIN, parishId: 'p1' },
+        ]),
+      );
+      const [targets, type, , body, data] = notifications.notifyUsers.mock.calls[0];
+      expect(targets).toEqual(['u-coord']);
+      expect(type).toBe('PRAYER_REQUEST');
+      // Sem o texto do pedido nem o autor no aviso
+      expect(body).not.toContain('Saúde da mãe');
+      expect(body).not.toContain('Maria');
+      expect(data).toEqual(expect.objectContaining({ kind: 'prayer-request-reported', prayerRequestId: 'pr-1' }));
+    });
+
+    it('segunda denúncia (já saiu do mural): só audita, sem novo aviso', async () => {
+      prisma.prayerRequest.findUnique.mockResolvedValue(row({ status: PrayerRequestStatus.PENDING }));
+      prisma.prayerRequest.updateMany.mockResolvedValue({ count: 0 });
+
+      await service.report('pr-1', faithful);
+
+      expect(audit.log).toHaveBeenCalled();
+      expect(notifications.notifyUsers).not.toHaveBeenCalled();
+    });
+
+    it('pedido fora do mural do usuário → 404, nada muda', async () => {
+      prisma.prayerRequest.findUnique.mockResolvedValue(row({ communityId: 'cX' }));
+
+      await expect(service.report('pr-1', faithful)).rejects.toBeInstanceOf(NotFoundException);
+      expect(prisma.prayerRequest.updateMany).not.toHaveBeenCalled();
+      expect(prisma.prayerRequestReport.upsert).not.toHaveBeenCalled();
+    });
+
+    it('registra uma denúncia por pessoa e pedido, com o motivo', async () => {
+      prisma.prayerRequest.findUnique.mockResolvedValue(row());
+      prisma.community.findUnique.mockResolvedValue({ name: 'Matriz', parishId: 'p1', parish: { dioceseId: 'd1' } });
+
+      await service.report('pr-1', faithful, ' ofensivo ');
+
+      expect(prisma.prayerRequestReport.upsert).toHaveBeenCalledWith({
+        where: { prayerRequestId_reporterUserId: { prayerRequestId: 'pr-1', reporterUserId: 'u-fiel' } },
+        create: { prayerRequestId: 'pr-1', reporterUserId: 'u-fiel', reason: 'ofensivo' },
+        update: { reason: 'ofensivo' },
+      });
+    });
+  });
+
+  describe('não ver mais pedidos desta pessoa (BESC-04)', () => {
+    it('bloqueia no servidor o autor de pedido com nome, sem devolver o id dele', async () => {
+      prisma.prayerRequest.findUnique.mockResolvedValue(row({ isAnonymous: false }));
+
+      const result = await service.blockAuthor('pr-1', faithful);
+
+      expect(result).toEqual({ id: 'pr-1', blocked: true });
+      expect(JSON.stringify(result)).not.toContain('m-autor');
+      expect(prisma.prayerRequestAuthorBlock.upsert).toHaveBeenCalledWith({
+        where: { userId_blockedMemberId: { userId: 'u-fiel', blockedMemberId: 'm-autor' } },
+        create: { userId: 'u-fiel', blockedMemberId: 'm-autor' },
+        update: {},
+      });
+    });
+
+    it('pedido anônimo → 400, nada gravado (o efeito no mural revelaria o autor)', async () => {
+      prisma.prayerRequest.findUnique.mockResolvedValue(row({ isAnonymous: true }));
+
+      await expect(service.blockAuthor('pr-1', faithful)).rejects.toBeInstanceOf(BadRequestException);
+      expect(prisma.prayerRequestAuthorBlock.upsert).not.toHaveBeenCalled();
+    });
+
+    it('pedido fora do mural → 404; o próprio pedido → 400', async () => {
+      prisma.prayerRequest.findUnique.mockResolvedValue(row({ communityId: 'cX' }));
+      await expect(service.blockAuthor('pr-1', faithful)).rejects.toBeInstanceOf(NotFoundException);
+
+      prisma.prayerRequest.findUnique.mockResolvedValue(row({ memberId: 'm-fiel' }));
+      await expect(service.blockAuthor('pr-1', faithful)).rejects.toBeInstanceOf(BadRequestException);
+      expect(prisma.prayerRequestAuthorBlock.upsert).not.toHaveBeenCalled();
+    });
+
+    it('o mural tira só os pedidos com nome dos autores bloqueados (sem autor e anônimos continuam)', async () => {
+      prisma.prayerRequestAuthorBlock.findMany.mockResolvedValue([{ blockedMemberId: 'm-autor' }]);
+
+      await service.findApproved(faithful);
+
+      expect(prisma.prayerRequest.findMany.mock.calls[0][0].where.OR).toEqual([
+        { memberId: null },
+        { isAnonymous: true },
+        { memberId: { notIn: ['m-autor'] } },
+      ]);
+    });
+
+    it('desfazer apaga só os bloqueios do próprio usuário', async () => {
+      prisma.prayerRequestAuthorBlock.deleteMany.mockResolvedValue({ count: 2 });
+      await expect(service.clearAuthorBlocks(faithful)).resolves.toEqual({ removed: 2 });
+      expect(prisma.prayerRequestAuthorBlock.deleteMany).toHaveBeenCalledWith({ where: { userId: 'u-fiel' } });
+    });
+  });
+
+  describe('meus pedidos e retirada pelo autor (ADIZ-03)', () => {
+    it('lista os pedidos do próprio membro em qualquer situação, autor só pelo nome', async () => {
+      prisma.prayerRequest.findMany.mockResolvedValue([
+        row({ status: PrayerRequestStatus.PENDING, memberId: 'm-fiel', member: { fullName: 'Eu' } }),
+      ]);
+
+      const result: any[] = await service.findMine(faithful);
+
+      expect(prisma.prayerRequest.findMany.mock.calls[0][0].where).toEqual({ memberId: 'm-fiel' });
+      expect(result[0]).toEqual(expect.objectContaining({ isOwn: true, status: PrayerRequestStatus.PENDING, memberId: null }));
+    });
+
+    it('o autor retira o próprio pedido (apaga e audita)', async () => {
+      prisma.prayerRequest.findUnique.mockResolvedValue(row({ memberId: 'm-fiel' }));
+
+      await expect(service.withdraw('pr-1', faithful)).resolves.toEqual({ id: 'pr-1', removed: true });
+
+      expect(prisma.prayerRequest.delete).toHaveBeenCalledWith({ where: { id: 'pr-1' } });
+      expect(audit.log).toHaveBeenCalledWith(expect.objectContaining({ action: 'DELETE', metadata: { byAuthor: true } }));
+    });
+
+    it('pedido de outra pessoa → 404, nada apagado', async () => {
+      prisma.prayerRequest.findUnique.mockResolvedValue(row());
+
+      await expect(service.withdraw('pr-1', faithful)).rejects.toBeInstanceOf(NotFoundException);
+      expect(prisma.prayerRequest.delete).not.toHaveBeenCalled();
+    });
+  });
+
   describe('escopo na escrita (C9)', () => {
     it('PARISH_ADMIN NÃO apaga pedido de outra paróquia', async () => {
       prisma.prayerRequest.findUnique.mockResolvedValue(row({ communityId: 'cX' }));
@@ -223,6 +424,40 @@ describe('PrayerRequestsService (blindagem - Fase 0)', () => {
       await service.approve('pr-1', coordC1);
       expect(prisma.prayerRequest.update).toHaveBeenCalledWith(
         expect.objectContaining({ data: { status: PrayerRequestStatus.APPROVED } }),
+      );
+    });
+
+    it('BESC-10: aprovar avisa o autor (sem avisar quem moderou o próprio pedido)', async () => {
+      prisma.prayerRequest.findUnique.mockResolvedValue(row({ status: PrayerRequestStatus.PENDING }));
+      prisma.member.findUnique.mockResolvedValue({ userId: 'u-autor' });
+      await service.approve('pr-1', coordC1);
+      expect(notifications.notifyUsers).toHaveBeenCalledWith(
+        ['u-autor'],
+        'PRAYER_REQUEST',
+        'Pedido de oração aprovado',
+        expect.stringContaining('Saúde da mãe'),
+        expect.objectContaining({ kind: 'prayer-request-approved', prayerRequestId: 'pr-1' }),
+      );
+
+      notifications.notifyUsers.mockClear();
+      prisma.member.findUnique.mockResolvedValue({ userId: 'u-coord' });
+      await service.approve('pr-1', coordC1);
+      expect(notifications.notifyUsers).not.toHaveBeenCalled();
+    });
+
+    it('BESC-10: rejeitar com motivo audita o motivo e avisa o autor', async () => {
+      prisma.prayerRequest.findUnique.mockResolvedValue(row({ status: PrayerRequestStatus.PENDING }));
+      prisma.member.findUnique.mockResolvedValue({ userId: 'u-autor' });
+      await service.reject('pr-1', coordC1, '  Texto com dados de terceiros  ');
+      expect(audit.log).toHaveBeenCalledWith(
+        expect.objectContaining({ entityId: 'pr-1', metadata: { rejected: true, reason: 'Texto com dados de terceiros' } }),
+      );
+      expect(notifications.notifyUsers).toHaveBeenCalledWith(
+        ['u-autor'],
+        'PRAYER_REQUEST',
+        'Pedido de oração não publicado',
+        expect.stringContaining('Motivo: Texto com dados de terceiros'),
+        expect.objectContaining({ kind: 'prayer-request-rejected' }),
       );
     });
 
@@ -293,6 +528,29 @@ describe('PrayerRequestsService (blindagem - Fase 0)', () => {
       expect(audit.log).toHaveBeenCalledWith(
         expect.objectContaining({ action: 'CREATE', entity: 'PrayerRequest' }),
       );
+    });
+
+    it('BESC-10: pedido novo avisa a moderação só quando a fila estava vazia', async () => {
+      prisma.community.findUnique.mockResolvedValue({ id: 'c1', name: 'Matriz', parishId: 'p1', parish: { dioceseId: 'd1' } });
+      hierarchy.isCommunityInScope.mockResolvedValue(true);
+      prisma.prayerRequest.create.mockResolvedValue({ id: 'pr-novo', isAnonymous: false, category: 'HEALTH' });
+      const dto = { communityId: 'c1', title: 't', description: 'd', category: 'HEALTH' } as any;
+
+      await service.create(dto, faithful);
+      expect(prisma.user.findMany.mock.calls[0][0].where.id).toEqual({ not: 'u-fiel' });
+      expect(notifications.notifyUsers).toHaveBeenCalledWith(
+        ['u-coord'],
+        'PRAYER_REQUEST',
+        'Pedido de oração para aprovar',
+        expect.stringContaining('da Matriz'),
+        expect.objectContaining({ kind: 'prayer-request-pending', prayerRequestId: 'pr-novo' }),
+        { bulk: true },
+      );
+
+      notifications.notifyUsers.mockClear();
+      prisma.prayerRequest.count.mockResolvedValue(3);
+      await service.create(dto, faithful);
+      expect(notifications.notifyUsers).not.toHaveBeenCalled();
     });
   });
 });

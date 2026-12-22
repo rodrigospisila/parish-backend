@@ -66,6 +66,9 @@ export class ScheduleConflictsService {
           deletedAt: null,
           status: { not: 'CANCELLED' },
           date: { gte: rangeStart, lte: rangeEnd },
+          // Excluir/cancelar o EVENTO não mexe nas escalas dele: elas não
+          // podem mais bloquear a escalação (BAGE-08)
+          OR: [{ eventId: null }, { event: { deletedAt: null, status: { not: 'CANCELLED' } } }],
         },
       },
       include: {

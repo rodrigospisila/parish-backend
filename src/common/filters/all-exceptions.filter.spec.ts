@@ -8,6 +8,7 @@ import {
   UnauthorizedException,
 } from '@nestjs/common';
 import { ThrottlerException } from '@nestjs/throttler';
+import { Prisma } from '@prisma/client';
 import { AllExceptionsFilter, ERROR_MESSAGES, internalErrorMessage } from './all-exceptions.filter';
 import { ensureRequestId, generateRequestId, pickRequestId, requestIdMiddleware } from '../request-id';
 import * as sentry from './sentry';
@@ -79,6 +80,70 @@ describe('AllExceptionsFilter', () => {
     const { body } = run(new BadRequestException(['nome é obrigatório', 'e-mail inválido']));
     expect(body.message).toEqual(['nome é obrigatório', 'e-mail inválido']);
     expect(body.error).toBe('Bad Request');
+  });
+
+  it('traduz as mensagens padrão do class-validator e preserva as próprias na mesma lista', () => {
+    const { body } = run(
+      new BadRequestException([
+        'property foo should not exist',
+        'newPassword must be longer than or equal to 8 characters',
+        'email must be an email',
+        'role must be one of the following values: FAITHFUL, PARISH_ADMIN',
+        'nome é obrigatório',
+      ]),
+    );
+    expect(body.message).toEqual([
+      'Campo não permitido: foo',
+      'O campo newPassword precisa ter pelo menos 8 caracteres',
+      'O campo email precisa ser um e-mail válido',
+      'O campo role tem um valor inválido',
+      'nome é obrigatório',
+    ]);
+  });
+
+  it('upload acima do limite (multer) e corpo comprimido saem em português', () => {
+    expect(run(new HttpException('File too large', HttpStatus.PAYLOAD_TOO_LARGE)).body.message).toBe(
+      'O arquivo passa do tamanho permitido. Escolha um arquivo menor.',
+    );
+    expect(run(new HttpException('request entity too large', HttpStatus.PAYLOAD_TOO_LARGE)).body.message).toBe(
+      'Conteúdo grande demais.',
+    );
+    expect(
+      run(new HttpException('unsupported content encoding "gzip"', HttpStatus.UNSUPPORTED_MEDIA_TYPE)).body.message,
+    ).toBe('Formato de envio não aceito.');
+  });
+
+  it('corpo acima de 2 MB e corpo comprimido (body-parser, sem HttpException) → 413/415 em português, não 500', () => {
+    const capture = jest.spyOn(sentry, 'captureServerError').mockImplementation(() => undefined);
+    const tooLarge = Object.assign(new Error('request entity too large'), { status: 413, statusCode: 413, expose: true, type: 'entity.too.large' });
+    expect(run(tooLarge)).toMatchObject({ status: 413, body: { statusCode: 413, message: 'Conteúdo grande demais.' } });
+    const encoded = Object.assign(new Error('unsupported content encoding "gzip"'), { status: 415, expose: true });
+    expect(run(encoded)).toMatchObject({ status: 415, body: { message: 'Formato de envio não aceito.' } });
+    expect(capture).not.toHaveBeenCalled();
+  });
+
+  it('JSON malformado e endereço com % inválido saem em português', () => {
+    expect(run(new BadRequestException('Expected property name or \'}\' in JSON at position 1')).body.message).toBe(
+      'Dados inválidos na requisição.',
+    );
+    expect(run(new BadRequestException("Failed to decode param '%FF'")).body.message).toBe('Endereço inválido na requisição.');
+  });
+
+  it('conflitos conhecidos do Prisma → 404/409 sem a mensagem original; desconhecido continua 500', () => {
+    const capture = jest.spyOn(sentry, 'captureServerError').mockImplementation(() => undefined);
+    jest.spyOn((filter as any).logger, 'warn').mockImplementation(() => undefined);
+    const prismaError = (code: string) =>
+      new Prisma.PrismaClientKnownRequestError('Invalid `prisma.member.delete()` ... maria@x.com', { code, clientVersion: '6.18.0' });
+
+    const gone = run(prismaError('P2025'));
+    expect(gone).toMatchObject({ status: 404, body: { message: 'Registro não encontrado (pode ter sido removido).' } });
+    expect(run(prismaError('P2002'))).toMatchObject({ status: 409, body: { message: 'Já existe um registro com esses dados.' } });
+    expect(run(prismaError('P2003')).status).toBe(409);
+    expect(JSON.stringify(gone.body)).not.toContain('maria@x.com');
+    expect(capture).not.toHaveBeenCalled();
+    expect((filter as any).logger.error).not.toHaveBeenCalled();
+
+    expect(run(prismaError('P1001')).status).toBe(500);
   });
 
   it('erro inesperado → 500 genérico com o código; log sem query nem dado pessoal; Sentry com as tags', () => {

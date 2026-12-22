@@ -1,4 +1,4 @@
-import { ForbiddenException, NotFoundException } from '@nestjs/common';
+import { ConflictException, ForbiddenException, NotFoundException } from '@nestjs/common';
 import { UserRole } from '@prisma/client';
 import { ParishesService } from './parishes.service';
 import { ParishesController } from './parishes.controller';
@@ -36,7 +36,14 @@ describe('ParishesService (escopo — C1)', () => {
       diocese: {
         findUnique: jest.fn(async ({ where }: any) => (['dio-pg', 'dio-ctba'].includes(where.id) ? { id: where.id } : null)),
       },
+      community: { findMany: jest.fn(async () => [{ id: 'com-1' }]) },
+      member: { findFirst: jest.fn(async () => null) },
+      financialTransaction: { findFirst: jest.fn(async () => null) },
+      titheIntent: { findFirst: jest.fn(async () => null) },
+      parishClaim: { findFirst: jest.fn(async () => null) },
+      billingAccount: { findFirst: jest.fn(async () => null) },
     };
+    prisma.$transaction = jest.fn(async (fn: any) => fn(prisma));
     audit = { log: jest.fn().mockResolvedValue(undefined) };
     service = new ParishesService(prisma, audit as any);
   });
@@ -150,10 +157,30 @@ describe('ParishesService (escopo — C1)', () => {
       expect(prisma.parish.delete).not.toHaveBeenCalled();
     });
 
-    it('SYSTEM_ADMIN exclui e audita', async () => {
+    it('SYSTEM_ADMIN exclui paróquia sem uso (só território) e audita', async () => {
       await service.remove('par-santarita', system);
       expect(prisma.parish.delete).toHaveBeenCalledWith(expect.objectContaining({ where: { id: 'par-santarita' } }));
       expect(audit.log).toHaveBeenCalledWith(expect.objectContaining({ action: 'DELETE', entity: 'Parish' }));
+    });
+
+    it('paróquia com membros (mesmo excluídos) não é excluída — 409, nada apagado', async () => {
+      prisma.member.findFirst.mockResolvedValue({ id: 'm1' });
+      await expect(service.remove('par-santarita', system)).rejects.toBeInstanceOf(ConflictException);
+      expect(prisma.member.findFirst.mock.calls[0][0].where).toEqual({ community: { parishId: 'par-santarita' } });
+      expect(prisma.parish.delete).not.toHaveBeenCalled();
+      expect(audit.log).not.toHaveBeenCalled();
+    });
+
+    it('paróquia gerida ou com lançamento financeiro de uma comunidade dela → 409', async () => {
+      prisma.parish.findUnique.mockResolvedValueOnce({ ...parishes['par-santarita'], managedAt: new Date() });
+      await expect(service.remove('par-santarita', system)).rejects.toBeInstanceOf(ConflictException);
+
+      prisma.financialTransaction.findFirst.mockResolvedValue({ id: 'ft1' });
+      await expect(service.remove('par-santarita', system)).rejects.toBeInstanceOf(ConflictException);
+      expect(prisma.financialTransaction.findFirst.mock.calls[0][0].where).toEqual({
+        OR: [{ parishId: 'par-santarita' }, { communityId: { in: ['com-1'] } }],
+      });
+      expect(prisma.parish.delete).not.toHaveBeenCalled();
     });
   });
 

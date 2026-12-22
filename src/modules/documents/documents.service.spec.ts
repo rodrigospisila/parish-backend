@@ -210,4 +210,39 @@ describe('DocumentsService (3.3)', () => {
       });
     });
   });
+
+  describe('correção do documento e versões (WPAS-14/WPAS-04)', () => {
+    const doc = { id: 'd1', parishId: 'p1', communityId: 'c1', communityPastoralId: null, currentVersion: 1, storageKey: null, fileUrl: null };
+
+    it('nova versão sem link nem observação → 400, nada gravado', async () => {
+      prisma.pastoralDocument.findFirst.mockResolvedValue(doc);
+      await expect(service.addVersion('d1', {}, coord)).rejects.toThrow('Informe o link do arquivo ou uma observação');
+      expect(prisma.$transaction).not.toHaveBeenCalled();
+    });
+
+    it('PATCH corrige título e validade (dia civil ao meio-dia de Brasília), sem versão nova', async () => {
+      prisma.pastoralDocument.findFirst.mockResolvedValue(doc);
+      prisma.pastoralDocument.update.mockResolvedValue({ id: 'd1' });
+      await service.update('d1', { title: ' Ata 2026 ', validUntil: '2026-12-31' }, coord);
+      const args = prisma.pastoralDocument.update.mock.calls[0][0];
+      expect(args.data.title).toBe('Ata 2026');
+      expect(args.data.validUntil.toISOString()).toBe('2026-12-31T15:00:00.000Z');
+      expect(prisma.$transaction).not.toHaveBeenCalled();
+    });
+
+    it('validade em meia-noite UTC (painel) também vira o mesmo dia; null limpa', async () => {
+      prisma.pastoralDocument.findFirst.mockResolvedValue(doc);
+      await service.update('d1', { validUntil: '2026-12-31T00:00:00.000Z' }, coord);
+      expect(prisma.pastoralDocument.update.mock.calls[0][0].data.validUntil.toISOString()).toBe('2026-12-31T15:00:00.000Z');
+      await service.update('d1', { validUntil: null }, coord);
+      expect(prisma.pastoralDocument.update.mock.calls[1][0].data.validUntil).toBeNull();
+    });
+
+    it('PATCH para comunidade de outra paróquia → 403, nada gravado', async () => {
+      prisma.pastoralDocument.findFirst.mockResolvedValue(doc);
+      prisma.community.findUnique.mockResolvedValue({ parishId: 'p2' });
+      await expect(service.update('d1', { communityId: 'c-outra' }, coord)).rejects.toBeInstanceOf(ForbiddenException);
+      expect(prisma.pastoralDocument.update).not.toHaveBeenCalled();
+    });
+  });
 });

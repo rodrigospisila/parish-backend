@@ -10,18 +10,18 @@ Este repositório contém o código-fonte da API backend do sistema Parish. A AP
 
 - **Framework**: [NestJS](https://nestjs.com/) (v11.x)
 - **Linguagem**: TypeScript
-- **Banco de Dados**: [PostgreSQL](https://www.postgresql.org/) (v16.x ou 17.x)
+- **Banco de Dados**: [PostgreSQL](https://www.postgresql.org/) (18 em produção no Railway; 17 no docker-compose de desenvolvimento)
 - **ORM**: [Prisma](https://www.prisma.io/) (v6.x)
-- **Runtime**: [Node.js](https://nodejs.org/) (v20.x ou 22.x)
+- **Runtime**: [Node.js](https://nodejs.org/) 22.x (o mesmo do `Dockerfile` e do CI)
 - **Jobs agendados**: [`@nestjs/schedule`](https://docs.nestjs.com/techniques/task-scheduling) (crons de lembrete de escala)
 - **Mensageria**: SMS via [Twilio](https://www.twilio.com/) (OTP e fallback de notificações); push via Expo
 - **Autenticação**: JWT (JSON Web Tokens) + RBAC hierárquico
 - **PDF**: `pdfkit` (exportação de escalas)
 - **Documentação da API**: Swagger (OpenAPI)
 
-> **Planejado (ainda não integrado):** Redis + BullMQ para filas assíncronas e cache. O
-> agendamento atual usa `@nestjs/schedule` (cron in-process); a migração para filas está prevista
-> em fases futuras do [roadmap](../docs/roadmap-implementacao-fases.md).
+> **Sem Redis/filas:** o agendamento usa `@nestjs/schedule` (cron no próprio processo) e os
+> envios de push passam por uma fila no banco (outbox). O Redis do docker-compose não é usado
+> pelo código.
 
 ## 📁 Estrutura do Projeto
 
@@ -55,7 +55,8 @@ src/
 - ✅ Registro de usuários
 - ✅ Refresh token
 - ✅ Logout
-- ✅ RBAC com 6 perfis de acesso:
+- ✅ RBAC com 7 perfis de acesso:
+  - SYSTEM_ADMIN
   - DIOCESAN_ADMIN
   - PARISH_ADMIN
   - COMMUNITY_COORDINATOR
@@ -102,7 +103,7 @@ src/
 
 ### Pré-requisitos
 
-- Node.js (v20.x ou 22.x)
+- Node.js 22.x
 - Docker e Docker Compose (para PostgreSQL, Redis e MailHog)
 - Git
 - npm (gerenciador de pacotes do projeto — o `package-lock.json` é o único lockfile; não use pnpm/yarn)
@@ -139,10 +140,12 @@ src/
    npx prisma generate
    ```
 
-6. **Execute as migrations do banco de dados:**
+6. **Aplique as migrations do banco de dados:**
    ```bash
-   npx prisma migrate dev --name init
+   npx prisma migrate deploy
    ```
+   (`migrate dev` criaria uma migration nova; as migrations são escritas à mão — ver
+   `docs/MIGRATIONS.md`.)
 
 7. **Inicie a aplicação em modo de desenvolvimento:**
    ```bash
@@ -190,9 +193,8 @@ O schema do Prisma inclui as seguintes entidades principais:
 - **News**: Avisos e notícias paroquiais
 
 ### Financeiro e Notificações
-- **FinancialTransaction**: modelo-base de transações financeiras. **Sem módulo/endpoints ainda** —
-  serve de fundação para o módulo Financeiro/Dízimo previsto na Fase 4 do
-  [roadmap](../docs/roadmap-implementacao-fases.md). Não deve ser usado como se estivesse ativo.
+- **FinancialTransaction**: lançamentos do módulo Financeiro (entradas e saídas da paróquia e das
+  comunidades); o Dízimo tem modelos próprios (contribuições, campanhas, provedores de pagamento).
 - **Notification**: Notificações push (Expo), com fallback SMS e opt-out (LGPD)
 - **AuditLog**: trilha de auditoria (quem acessou/alterou dados sensíveis)
 - **Consent**: consentimentos granulares LGPD (tratamento, imagem, comunicações)
@@ -202,12 +204,13 @@ O schema do Prisma inclui as seguintes entidades principais:
 
 O sistema implementa controle de acesso baseado em funções:
 
-1. **DIOCESAN_ADMIN**: Acesso total à diocese e paróquias subordinadas
-2. **PARISH_ADMIN**: Acesso total à paróquia e comunidades subordinadas
-3. **COMMUNITY_COORDINATOR**: Gestão de uma comunidade específica
-4. **PASTORAL_COORDINATOR**: Gestão de pastoral/ministério específico
-5. **VOLUNTEER**: Acesso às escalas e eventos em que está envolvido
-6. **FAITHFUL**: Somente leitura de eventos e notícias públicas
+1. **SYSTEM_ADMIN**: a plataforma (planos, reivindicações, leads, território)
+2. **DIOCESAN_ADMIN**: Acesso total à diocese e paróquias subordinadas
+3. **PARISH_ADMIN**: Acesso total à paróquia e comunidades subordinadas
+4. **COMMUNITY_COORDINATOR**: Gestão de uma comunidade específica
+5. **PASTORAL_COORDINATOR**: Gestão das pastorais/ministérios que coordena
+6. **VOLUNTEER**: Acesso às escalas e eventos em que está envolvido
+7. **FAITHFUL**: o fiel (app): horários, liturgia, escalas próprias, catequese dos filhos, dízimo
 
 ## 📖 Documentação da API
 
@@ -269,19 +272,21 @@ Acesse em `http://localhost:5555`.
 ## 🔄 Migrations
 
 ### Criar uma nova migration
-```bash
-npx prisma migrate dev --name nome_da_migration
-```
+Escrita à mão em `prisma/migrations/<AAAAMMDDHHMMSS>_<nome>/migration.sql`, só com mudanças
+aditivas (expandir → código → contrair) — ver `docs/MIGRATIONS.md`.
 
 ### Aplicar migrations em produção
 ```bash
 npx prisma migrate deploy
 ```
 
-### Resetar o banco de dados (desenvolvimento)
+### Resetar o banco de dados (SÓ o banco local)
 ```bash
-npx prisma migrate reset
+npm run db:reset
 ```
+O script recusa banco de produção. **Nunca** rode `npx prisma migrate reset` fora do banco
+local: ele apaga o banco do `DATABASE_URL` sem passar pela trava. Migration que falhou em
+produção: `docs/MIGRATIONS.md`.
 
 ## 🌱 Seeds
 
@@ -303,19 +308,14 @@ npm run start:prod
 O projeto inclui um `docker-compose.yml` para facilitar o desenvolvimento local. Os serviços incluídos são:
 
 - **PostgreSQL**: Banco de dados principal
-- **Redis**: Cache e gerenciamento de filas
+- **Redis**: reservado (o código ainda não usa)
 - **MailHog**: Servidor SMTP para testes de email
 
 ## 📦 Módulos já implementados além da Fase 1
 
-Eventos/Calendário, Escalas de Serviço, Pedidos de Oração, Intenções de Missa, Pastorais/Ministérios
-e Notificações Push já existem no código. Consulte o
-[roadmap de implementação por fases](../docs/roadmap-implementacao-fases.md) para o estado real de
-cada área (o que está completo, parcial ou pendente) e as próximas entregas.
-
-## 🤝 Contribuição
-
-Consulte o arquivo `CONTRIBUTING.md` para mais detalhes sobre como contribuir com o projeto.
+Eventos/Calendário, Escalas de Serviço, Pedidos de Oração, Intenções de Missa, Pastorais/Ministérios,
+Catequese, Sacramentos, Finanças e Dízimo, Planos e faturamento da plataforma, Reivindicação de
+paróquia e Notificações Push já existem no código (`src/modules/`).
 
 ## 📄 Licença
 

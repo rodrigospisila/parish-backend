@@ -44,8 +44,15 @@ export class PlatformGrowthService {
 
     const counts = computeGrowth(links, earlier, now, days);
 
+    // Ativo = fez login OU renovou a sessão no período: o app reabre com a
+    // sessão guardada (biometria) sem novo login, e só a renovação registra o
+    // uso. Cada renovação grava um refresh token novo, apagado ao expirar
+    // (7 dias) — a renovação cobre bem a última semana; o login, os 30 dias
+    const activeSince = new Date(now.getTime() - 30 * DAY_MS);
     const [activeUsers30d, communities] = await Promise.all([
-      this.prisma.user.count({ where: { lastLogin: { gte: new Date(now.getTime() - 30 * DAY_MS) } } }),
+      this.prisma.user.count({
+        where: { OR: [{ lastLogin: { gte: activeSince } }, { refreshTokens: { some: { createdAt: { gte: activeSince } } } }] },
+      }),
       this.prisma.community.findMany({
         where: { id: { in: counts.top.map((t) => t.communityId) } },
         select: { id: true, name: true, city: true, state: true, communityPlan: { select: { status: true } } },

@@ -162,3 +162,38 @@ describe('runExclusiveJob — registro em JobRun', () => {
     expect(prisma.jobRun.deleteMany).toHaveBeenCalledWith({ where: { startedAt: { lt: before } } });
   });
 });
+
+/** Desligamento gracioso (BCON-02): módulo isolado, porque o dreno é de uma vez por processo. */
+describe('drainScheduledJobs', () => {
+  const load = () => {
+    let mod!: typeof import('./scheduled-job-lock');
+    jest.isolateModules(() => {
+      mod = require('./scheduled-job-lock');
+    });
+    return mod;
+  };
+  const lockedPrisma = () => ({
+    $transaction: jest.fn((fn: any, _options?: any) => fn({ $queryRaw: jest.fn().mockResolvedValue([{ locked: true }]) })),
+  });
+
+  it('espera a rodada em andamento e não começa execução nova', async () => {
+    const mod = load();
+    let finish!: () => void;
+    const running = mod.runExclusiveJob(lockedPrisma(), 'outbox', () => new Promise<number>((resolve) => (finish = () => resolve(5))));
+    await new Promise((resolve) => setImmediate(resolve));
+    const drained = mod.drainScheduledJobs(5_000);
+    finish();
+    await expect(drained).resolves.toBe(0);
+    await expect(running).resolves.toBe(5);
+    const work = jest.fn();
+    await expect(mod.runExclusiveJob(lockedPrisma(), 'outbox', work)).resolves.toBeNull();
+    expect(work).not.toHaveBeenCalled();
+  });
+
+  it('não espera além do prazo: devolve quantas ainda rodam', async () => {
+    const mod = load();
+    void mod.runExclusiveJob(lockedPrisma(), 'longo', () => new Promise(() => undefined));
+    await new Promise((resolve) => setImmediate(resolve));
+    await expect(mod.drainScheduledJobs(10)).resolves.toBe(1);
+  });
+});

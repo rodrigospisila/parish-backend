@@ -31,6 +31,11 @@ import { findUniqueUserIdByPhoneDigits } from './phone-lookup';
 export const INVALID_CREDENTIALS_MESSAGE = 'E-mail, celular ou senha incorretos';
 /** Só aparece para quem acertou a senha — antes disso a conta desativada é indistinguível. */
 export const ACCOUNT_DISABLED_MESSAGE = 'Conta desativada — procure a secretaria da sua paróquia';
+/**
+ * Renovação de sessão recusada (token inválido, vencido, já trocado): o app
+ * mostra esta mensagem na tela que disparou a chamada (CAPP-04).
+ */
+export const SESSION_ENDED_MESSAGE = 'Sua sessão terminou. Entre de novo na sua conta.';
 
 /** Única leitura do hash da senha no login (omitido globalmente no PrismaService). */
 const LOGIN_OMIT = { password: false } as const;
@@ -54,6 +59,9 @@ export const hashRefreshToken = (token: string) => createHash('sha256').update(t
  * como roubo: responde 401 sem derrubar a sessão.
  */
 export const REFRESH_REUSE_GRACE_MS = 60_000;
+
+/** Intervalo mínimo entre gravações de `lastLogin` pela renovação de sessão. */
+const LAST_ACCESS_REFRESH_MS = 24 * 60 * 60_000;
 
 /** Opções de sessão na emissão de tokens. */
 interface SessionOptions {
@@ -154,7 +162,7 @@ export class AuthService {
     // pessoa poderia se auto-registrar como SYSTEM_ADMIN.
     if (role && role !== UserRole.FAITHFUL) {
       throw new ForbiddenException(
-        'O registro público permite apenas o perfil FAITHFUL. Perfis administrativos são criados pela gestão da paróquia.',
+        'O cadastro pelo app é só para fiéis. Perfis da equipe são criados pela gestão da paróquia.',
       );
     }
 
@@ -513,10 +521,10 @@ export class AuthService {
         secret: this.configService.get('JWT_REFRESH_SECRET'),
       });
     } catch {
-      throw new UnauthorizedException('Refresh token inválido');
+      throw new UnauthorizedException(SESSION_ENDED_MESSAGE);
     }
     if (typeof payload?.sub !== 'string' || !payload.sub) {
-      throw new UnauthorizedException('Refresh token inválido');
+      throw new UnauthorizedException(SESSION_ENDED_MESSAGE);
     }
 
     // As recusas saem DEPOIS do commit: a revogação da família (reuso) e a
@@ -526,18 +534,18 @@ export class AuthService {
 
       const stored = await this.findStoredRefreshToken(refreshToken, tx);
       if (!stored || stored.userId !== payload.sub) {
-        return { error: 'Refresh token inválido' } as const;
+        return { error: SESSION_ENDED_MESSAGE } as const;
       }
 
       const now = new Date();
       if (stored.expiresAt < now) {
         await tx.refreshToken.deleteMany({ where: { id: stored.id } });
-        return { error: 'Refresh token expirado' } as const;
+        return { error: SESSION_ENDED_MESSAGE } as const;
       }
 
       if (stored.rotatedAt) {
         await this.handleRotatedTokenReuse(stored, tx);
-        return { error: 'Refresh token inválido' } as const;
+        return { error: SESSION_ENDED_MESSAGE } as const;
       }
 
       // Linha antiga (sem sessão): ganha uma agora e passa a ser rastreada
@@ -548,13 +556,18 @@ export class AuthService {
       });
       if (consumed.count === 0) {
         // Outra requisição trocou este mesmo token agora há pouco
-        return { error: 'Refresh token inválido' } as const;
+        return { error: SESSION_ENDED_MESSAGE } as const;
       }
 
       const user = await tx.user.findUnique({ where: { id: payload.sub } });
       if (!user || !user.isActive) {
         // Nada emitido: o consumo acima volta com o rollback
         throw new UnauthorizedException('Usuário não encontrado ou inativo');
+      }
+      // Quem reabre o app com biometria não digita a senha: a renovação também
+      // conta como acesso, no máximo uma gravação por dia (WPLA-16)
+      if (!user.lastLogin || now.getTime() - user.lastLogin.getTime() >= LAST_ACCESS_REFRESH_MS) {
+        await tx.user.update({ where: { id: user.id }, data: { lastLogin: now } });
       }
 
       const tokens = await this.generateTokens(
@@ -658,10 +671,10 @@ export class AuthService {
         ignoreExpiration: true,
       });
     } catch {
-      throw new UnauthorizedException('Refresh token inválido');
+      throw new UnauthorizedException(SESSION_ENDED_MESSAGE);
     }
     const userId = typeof payload?.sub === 'string' ? payload.sub : '';
-    if (!userId || payload.typ !== 'refresh') throw new UnauthorizedException('Refresh token inválido');
+    if (!userId || payload.typ !== 'refresh') throw new UnauthorizedException(SESSION_ENDED_MESSAGE);
 
     await this.prisma.$transaction(async (tx) => {
       await lockUserRow(tx, userId);

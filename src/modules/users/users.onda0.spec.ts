@@ -55,6 +55,7 @@ describe('UsersService — Onda 0 (acesso)', () => {
         updateMany: jest.fn().mockResolvedValue({ count: 1 }),
       },
       refreshToken: { deleteMany: jest.fn() },
+      consent: { upsert: jest.fn() },
       // candidatos à adoção (e trava da linha do usuário no reset)
       $queryRaw: jest.fn().mockResolvedValue([]),
     };
@@ -199,10 +200,25 @@ describe('UsersService — Onda 0 (acesso)', () => {
       ).rejects.toBeInstanceOf(ConflictException);
     });
 
-    it('edição dos próprios dados grava o telefone em E.164', async () => {
+    it('RB-AUTH-01: troca do próprio celular pelo /users/:id → 400, só pelo /users/me (senha + SMS)', async () => {
       prisma.user.findUnique.mockResolvedValue(dbUser({ phone: null }));
-      await service.update('f1', { phone: '42 99999-8888' } as any, { id: 'f1', role: UserRole.FAITHFUL });
-      expect(prisma.user.update.mock.calls[0][0].data.phone).toBe('+5542999998888');
+      const err = await service
+        .update('f1', { phone: '42 99999-8888' } as any, { id: 'f1', role: UserRole.FAITHFUL })
+        .catch((e) => e);
+      expect(err).toBeInstanceOf(BadRequestException);
+      expect(err.message).toContain('Minha conta');
+      expect(prisma.user.update).not.toHaveBeenCalled();
+    });
+
+    it('RB-AUTH-01: troca do próprio e-mail pelo /users/:id → 400; o mesmo e-mail reenviado segue aceito', async () => {
+      prisma.user.findUnique.mockResolvedValue(dbUser({ email: 'f1@x.com' }));
+      await expect(
+        service.update('f1', { email: 'outro@x.com' } as any, { id: 'f1', role: UserRole.FAITHFUL }),
+      ).rejects.toBeInstanceOf(BadRequestException);
+      expect(prisma.user.update).not.toHaveBeenCalled();
+
+      await service.update('f1', { name: 'João', email: 'F1@x.com' } as any, { id: 'f1', role: UserRole.FAITHFUL });
+      expect(prisma.user.update.mock.calls[0][0].data).toEqual({ name: 'João' });
     });
 
     it('edição: telefone antigo fora do padrão reenviado sem mudança fica como está (não bloqueia o formulário)', async () => {

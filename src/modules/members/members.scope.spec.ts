@@ -152,16 +152,30 @@ describe('MembersService — escopo de leitura do cadastro (C6)', () => {
       expect(prisma.member.findMany).not.toHaveBeenCalled();
     });
 
-    it('excludeId não sobrescreve o filtro impossível (admin diocesano sem diocese)', async () => {
-      await service.findPotentialDuplicates(
+    it('admin diocesano sem diocese: nega por padrão, sem consultar o cadastro', async () => {
+      (prisma as any).$queryRaw = jest.fn().mockResolvedValue([{ id: 'm-qualquer' }]);
+      const result = await service.findPotentialDuplicates(
         { fullName: 'Maria' },
         { id: 'u', role: UserRole.DIOCESAN_ADMIN } as any,
         'm-excluir',
       );
 
+      expect(result).toEqual([]);
+      expect((prisma as any).$queryRaw).not.toHaveBeenCalled();
+      expect(prisma.member.findMany).not.toHaveBeenCalled();
+    });
+
+    it('excludeId não sobrescreve o filtro de escopo do Prisma (palavra final)', async () => {
+      (prisma as any).$queryRaw = jest.fn().mockResolvedValue([{ id: 'm-maria' }]);
+      await service.findPotentialDuplicates(
+        { fullName: 'Maria' },
+        { id: 'u', role: UserRole.PARISH_ADMIN, parishId: 'p1' } as any,
+        'm-excluir',
+      );
+
       const where = lastQuery().where;
-      expect(where.id).toBe('__none__');
-      expect(where.AND).toEqual([{ id: { not: 'm-excluir' } }]);
+      expect(where.community).toEqual({ parishId: 'p1' });
+      expect(where.AND).toEqual([{ id: { in: ['m-maria'] } }, { id: { not: 'm-excluir' } }]);
     });
   });
 });

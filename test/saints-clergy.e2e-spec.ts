@@ -15,6 +15,7 @@ describe('Santos + Palavra do Pastor (e2e)', () => {
 
   let communityId: string;
   let memberId: string;
+  let adminToken: string; // SYSTEM_ADMIN (dono do catálogo de santos)
   let bishopToken: string; // DIOCESAN_ADMIN
   let priestToken: string; // PARISH_ADMIN
   let faithfulToken: string; // FAITHFUL (com member vinculado)
@@ -40,6 +41,9 @@ describe('Santos + Palavra do Pastor (e2e)', () => {
     communityId = community.id;
 
     const password = await bcrypt.hash(PASSWORD, 10);
+    await prisma.user.create({
+      data: { email: 'plataforma@test.com', password, name: 'Plataforma', role: UserRole.SYSTEM_ADMIN },
+    });
     await prisma.user.create({
       data: { email: 'bispo@test.com', password, name: 'Bispo', role: UserRole.DIOCESAN_ADMIN, dioceseId: diocese.id },
     });
@@ -68,6 +72,7 @@ describe('Santos + Palavra do Pastor (e2e)', () => {
       const res = await request(app.getHttpServer()).post('/auth/login').send({ email, password: PASSWORD }).expect(200);
       return res.body.accessToken as string;
     };
+    adminToken = await login('plataforma@test.com');
     bishopToken = await login('bispo@test.com');
     priestToken = await login('padre@test.com');
     faithfulToken = await login('fiel@test.com');
@@ -80,17 +85,15 @@ describe('Santos + Palavra do Pastor (e2e)', () => {
 
   const auth = (token: string) => ({ Authorization: `Bearer ${token}` });
 
-  it('catálogo: bispo cadastra santo; pároco não (403)', async () => {
-    await request(app.getHttpServer())
-      .post('/saints')
-      .set(auth(priestToken))
-      .send({ name: 'São Pedro' })
-      .expect(403);
+  it('catálogo: só a plataforma cadastra santo; pároco e bispo não (403)', async () => {
+    for (const token of [priestToken, bishopToken]) {
+      await request(app.getHttpServer()).post('/saints').set(auth(token)).send({ name: 'São Pedro' }).expect(403);
+    }
 
     const today = new Date();
     const res = await request(app.getHttpServer())
       .post('/saints')
-      .set(auth(bishopToken))
+      .set(auth(adminToken))
       .send({
         name: 'Nossa Senhora Aparecida',
         feastMonth: today.getMonth() + 1,

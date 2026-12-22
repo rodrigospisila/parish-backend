@@ -37,6 +37,29 @@ describe('SchedulesService — datas da agenda fixa (A17)', () => {
     expect(result.summary[0]).toContain('sabado');
   });
 
+  it('AESC-04: bloqueio por período vale mesmo sem horários semanais cadastrados', () => {
+    const result = service.evaluateAvailability({
+      scheduleWindow: service.getScheduleWindow(fixedMass),
+      rules: [],
+      exceptions: [
+        { startDate: new Date('2026-09-01T03:00:00Z'), endDate: new Date('2026-09-10T03:00:00Z'), notes: 'Viagem' },
+      ],
+    });
+    expect(result.status).toBe('UNAVAILABLE');
+    expect(result.hasConfig).toBe(true);
+  });
+
+  it('sem horários semanais e sem bloqueio no período: segue NOT_CONFIGURED', () => {
+    const result = service.evaluateAvailability({
+      scheduleWindow: service.getScheduleWindow(fixedMass),
+      rules: [],
+      exceptions: [
+        { startDate: new Date('2026-10-01T03:00:00Z'), endDate: new Date('2026-10-05T03:00:00Z'), notes: null },
+      ],
+    });
+    expect(result.status).toBe('NOT_CONFIGURED');
+  });
+
   it('rótulo da notificação: dia da agenda fixa sem voltar um dia', () => {
     expect(service.formatDateLabel(fixedMass)).toBe('05/09/2026');
     // Instante real (escala de evento) usa o dia de Brasília
@@ -96,7 +119,7 @@ describe('SchedulesService — datas da agenda fixa (A17)', () => {
         scheduleId: 'sch-natal',
         schedule: { ...eventSchedule, event: { ...eventSchedule.event, community: { id: 'c1', name: 'Matriz' } } },
       });
-      expect(service.notifyMember.mock.calls[0][3]).toBe('Voce foi escalado(a) para "Missa do Natal" · Matriz em 24/12/2026.');
+      expect(service.notifyMember.mock.calls[0][3]).toBe('Você foi escalado(a) para "Missa do Natal" · Matriz em 24/12/2026.');
     });
 
     it('push de escala cancelada: "em 24/12/2026"', async () => {

@@ -1,4 +1,5 @@
 import { ArgumentsHost, Catch, ExceptionFilter, HttpException, HttpStatus, Logger } from '@nestjs/common';
+import { Prisma } from '@prisma/client';
 import type { Request, Response } from 'express';
 import { ensureRequestId } from '../request-id';
 import { captureServerError } from './sentry';
@@ -13,6 +14,8 @@ import { captureServerError } from './sentry';
  * - 5xx: mensagem genérica com o código (o detalhe técnico não vai ao
  *   usuário), log com requestId, método e rota — sem corpo, query ou dado
  *   pessoal — e envio ao Sentry quando ligado.
+ * - Erros de cliente que não são HttpException (corpo grande demais do
+ *   body-parser, conflitos conhecidos do Prisma) saem com o status certo, não 500.
  */
 export const ERROR_MESSAGES = {
   401: 'Sessão expirada ou inválida. Entre novamente.',
@@ -33,6 +36,7 @@ const DEFAULT_MESSAGES: Record<number, RegExp> = {
   405: /^method not allowed$/i,
   409: /^conflict$/i,
   413: /^(payload|request entity) too large$/i,
+  415: /^unsupported (content encoding|charset)\b/i,
   429: /too many requests/i,
 };
 
@@ -41,6 +45,45 @@ const EXTRA_MESSAGES: Record<number, string> = {
   405: 'Operação não permitida.',
   409: 'Conflito com o estado atual do registro.',
   413: 'Conteúdo grande demais.',
+  415: 'Formato de envio não aceito.',
+};
+
+/**
+ * Mensagens em inglês de bibliotecas que chegam como texto próprio: o limite
+ * de tamanho do upload (multer → 413 "File too large") e as padrão do
+ * class-validator nas listas de validação (DTO sem `message`).
+ */
+const LIBRARY_MESSAGES: Array<[RegExp, (...groups: string[]) => string]> = [
+  [/^file too large$/i, () => 'O arquivo passa do tamanho permitido. Escolha um arquivo menor.'],
+  [/^too many files$/i, () => 'Arquivos demais no mesmo envio.'],
+  [/^property (\S+) should not exist$/, (field) => `Campo não permitido: ${field}`],
+  [/^(\S+) should not be empty$/, (field) => `O campo ${field} é obrigatório`],
+  [/^(\S+) must be an email$/, (field) => `O campo ${field} precisa ser um e-mail válido`],
+  [/^(\S+) must be longer than or equal to (\d+) characters$/, (field, n) => `O campo ${field} precisa ter pelo menos ${n} caracteres`],
+  [/^(\S+) must be shorter than or equal to (\d+) characters$/, (field, n) => `O campo ${field} pode ter no máximo ${n} caracteres`],
+  [/^(\S+) must be a string$/, (field) => `O campo ${field} precisa ser um texto`],
+  [/^(\S+) must be one of the following values: /, (field) => `O campo ${field} tem um valor inválido`],
+  [/^(\S+) must be an? (UUID|valid enum value)$/, (field) => `O campo ${field} tem um valor inválido`],
+  [/^(\S+) must be a valid ISO 8601 date string$/, (field) => `O campo ${field} precisa ser uma data válida`],
+  [/^(\S+) must be a boolean value$/, (field) => `O campo ${field} precisa ser verdadeiro ou falso`],
+  [/^(\S+) must be (an integer number|a number conforming to the specified constraints)$/, (field) => `O campo ${field} precisa ser um número`],
+  [/^(\S+) must not be less than (\S+)$/, (field, n) => `O campo ${field} precisa ser no mínimo ${n}`],
+  [/^(\S+) must not be greater than (\S+)$/, (field, n) => `O campo ${field} pode ser no máximo ${n}`],
+  [/^(\S+) must be an array$/, (field) => `O campo ${field} precisa ser uma lista`],
+  [/^(\S+) must be a Date instance$/, (field) => `O campo ${field} precisa ser uma data válida`],
+  // JSON malformado (o Nest repassa a mensagem do V8) e endereço com % inválido
+  [/(JSON at position|is not valid JSON|end of JSON input)/i, () => 'Dados inválidos na requisição.'],
+  [/^Failed to decode param /, () => 'Endereço inválido na requisição.'],
+];
+
+const translateLibraryMessage = (message: unknown): unknown => {
+  if (typeof message !== 'string') return message;
+  const text = message.trim();
+  for (const [pattern, render] of LIBRARY_MESSAGES) {
+    const match = pattern.exec(text);
+    if (match) return render(...match.slice(1));
+  }
+  return message;
 };
 
 const isDefaultMessage = (status: number, message: unknown): boolean => {
@@ -53,7 +96,9 @@ const isDefaultMessage = (status: number, message: unknown): boolean => {
 /** Mensagem final: traduz a padrão, preserva a própria (string ou lista de validação). */
 export const translateMessage = (status: number, message: unknown, requestId: string): unknown => {
   if (status >= 500) return internalErrorMessage(requestId);
-  if (!isDefaultMessage(status, message)) return message;
+  if (!isDefaultMessage(status, message)) {
+    return Array.isArray(message) ? message.map(translateLibraryMessage) : translateLibraryMessage(message);
+  }
   return (ERROR_MESSAGES as Record<number, string>)[status] ?? EXTRA_MESSAGES[status] ?? message;
 };
 
@@ -66,6 +111,37 @@ const serverMessage = (status: number, message: unknown, requestId: string, hand
     return message;
   }
   return internalErrorMessage(requestId);
+};
+
+/**
+ * Conflitos do Prisma que são do pedido, não defeito do servidor: duplo toque
+ * em "excluir" (P2025), corrida em cadastro com campo único (P2002), registro
+ * referenciado por outros (P2003/P2014). A mensagem original nunca vai ao
+ * usuário (traz trechos da consulta).
+ */
+const PRISMA_CLIENT_ERRORS: Record<string, { status: number; message: string }> = {
+  P2025: { status: HttpStatus.NOT_FOUND, message: 'Registro não encontrado (pode ter sido removido).' },
+  P2002: { status: HttpStatus.CONFLICT, message: 'Já existe um registro com esses dados.' },
+  P2003: { status: HttpStatus.CONFLICT, message: 'Este registro está ligado a outros dados e não pôde ser alterado ou removido.' },
+  P2014: { status: HttpStatus.CONFLICT, message: 'Este registro está ligado a outros dados e não pôde ser alterado ou removido.' },
+};
+
+/**
+ * Erro de cliente que chega sem ser HttpException: conflito conhecido do
+ * Prisma, ou erro do body-parser (http-errors com `expose`, ex.: corpo acima
+ * de 2 MB → 413, corpo comprimido → 415), que o Nest repassa cru.
+ */
+const clientErrorOf = (exception: unknown): { status: number; message: unknown; prismaCode?: string } | null => {
+  if (exception instanceof Prisma.PrismaClientKnownRequestError) {
+    const mapped = PRISMA_CLIENT_ERRORS[exception.code];
+    return mapped ? { ...mapped, prismaCode: exception.code } : null;
+  }
+  if (exception && typeof exception === 'object') {
+    const error = exception as { status?: unknown; statusCode?: unknown; expose?: unknown; message?: unknown };
+    const status = Number(error.status ?? error.statusCode);
+    if (error.expose === true && status >= 400 && status < 500) return { status, message: error.message };
+  }
+  return null;
 };
 
 /** Rota sem ids nem query: o padrão do Express ("/api/v1/users/:id") quando houver. */
@@ -97,10 +173,16 @@ export class AllExceptionsFilter implements ExceptionFilter {
     const requestId = ensureRequestId(req as any, res);
 
     const handled = exception instanceof HttpException;
-    const status = handled ? exception.getStatus() : HttpStatus.INTERNAL_SERVER_ERROR;
+    const clientError = handled ? null : clientErrorOf(exception);
+    const status = handled ? exception.getStatus() : (clientError?.status ?? HttpStatus.INTERNAL_SERVER_ERROR);
 
     let body: Record<string, any>;
-    if (handled) {
+    if (clientError) {
+      body = { statusCode: status, message: clientError.message };
+      if (clientError.prismaCode) {
+        this.logger.warn(`[${requestId}] ${req?.method ?? '-'} ${routeOf(req)} → ${status} Prisma ${clientError.prismaCode}`);
+      }
+    } else if (handled) {
       const response = exception.getResponse();
       body =
         typeof response === 'string'

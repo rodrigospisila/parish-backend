@@ -1,6 +1,7 @@
 import {
   Body,
   Controller,
+  Delete,
   Get,
   HttpCode,
   HttpStatus,
@@ -98,13 +99,20 @@ export class PublicClaimsController {
 export class PlatformClaimsController {
   constructor(private readonly claims: ClaimsService) {}
 
+  /** GET /platform/claims?status=&search=&limit=&offset= → `{ items, total, limit, offset }` */
   @Get()
   list(@Query() query: ListClaimsQueryDto) {
-    return this.claims.list(query.status);
+    return this.claims.list(query);
   }
 
   @Patch(':id')
   review(@Param('id') id: string, @Body() dto: ReviewClaimDto, @Request() req) {
     return this.claims.review(id, dto, req.user);
+  }
+
+  /** Apaga os dados pessoais de um pedido recusado/cancelado (LGPD) → `{ anonymized: true, leads }`. */
+  @Delete(':id')
+  anonymize(@Param('id') id: string, @Request() req) {
+    return this.claims.anonymize(id, req.user);
   }
 }

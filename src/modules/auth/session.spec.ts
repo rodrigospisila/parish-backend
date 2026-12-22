@@ -127,6 +127,23 @@ describe('AuthService — sessão por aparelho e refresh token', () => {
       );
     });
 
+    it('renovação conta como acesso: grava lastLogin no máximo uma vez por dia (WPLA-16)', async () => {
+      const first = await issue();
+      prisma.refreshToken.findFirst.mockResolvedValue({ ...first.row, id: 'rt1', userId: 'u1', rotatedAt: null });
+      prisma.user.findUnique.mockResolvedValue({ ...user, lastLogin: new Date(Date.now() - 2 * 24 * 60 * 60_000) });
+
+      await service.refreshToken(first.refreshToken);
+      expect(prisma.user.update).toHaveBeenCalledWith({ where: { id: 'u1' }, data: { lastLogin: expect.any(Date) } });
+
+      prisma.user.update.mockClear();
+      const second = await issue();
+      prisma.refreshToken.findFirst.mockResolvedValue({ ...second.row, id: 'rt2', userId: 'u1', rotatedAt: null });
+      prisma.user.findUnique.mockResolvedValue({ ...user, lastLogin: new Date(Date.now() - 60_000) });
+
+      await service.refreshToken(second.refreshToken);
+      expect(prisma.user.update).not.toHaveBeenCalled();
+    });
+
     it('linha antiga em claro (sem sessão) ainda vale e passa a ter sessão', async () => {
       const legacy = jwt.sign({ sub: 'u1', typ: 'refresh', jti: 'x' }, { secret: config.JWT_REFRESH_SECRET, expiresIn: '7d' });
       prisma.refreshToken.findFirst.mockResolvedValue({ id: 'rt-old', token: legacy, userId: 'u1', sessionId: null, rotatedAt: null, expiresAt: new Date(Date.now() + 1e6) });

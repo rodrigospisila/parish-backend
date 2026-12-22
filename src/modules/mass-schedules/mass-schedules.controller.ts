@@ -138,7 +138,9 @@ export class MassSchedulesController {
   // Gera uma escala (Schedule) para uma data deste horário fixo, copiando as
   // pastorais vinculadas — mesmo fluxo de uma escala de evento.
   @Post(':id/schedule')
-  @PlanGated('schedules') // sem comunidade na rota: decide pelo usuário
+  // Sem comunidade na rota o guard decide pelo usuário; o service confere o
+  // plano da comunidade DO HORÁRIO (capela sem plano → 403 PLAN_REQUIRED)
+  @PlanGated('schedules')
   @UseGuards(JwtAuthGuard, RolesGuard)
   @Roles(
     UserRole.SYSTEM_ADMIN,
@@ -253,7 +255,7 @@ export class MassSchedulesController {
 
   @Get(':id')
   findOne(@Param('id') id: string) {
-    return this.massSchedulesService.findOne(id);
+    return this.massSchedulesService.findPublicOne(id);
   }
 
   @Patch(':id')

@@ -3,6 +3,8 @@ import { SwapsService } from './swaps.service';
 import { JwtAuthGuard } from '../auth/guards/jwt-auth.guard';
 import { PlanFeatureGuard } from '../plans/plan-feature.guard';
 import { PlanResource, RequiresFeature } from '../plans/plan.decorators';
+import { RequestSwapDto } from './dto/request-swap.dto';
+import { AcceptSwapDto } from './dto/accept-swap.dto';
 
 // Recurso pago da comunidade (planos) — comunidade da escala da troca
 @Controller('swaps')
@@ -13,7 +15,7 @@ export class SwapsController {
 
   @Post()
   @PlanResource('assignment:body.assignmentId')
-  request(@Body() dto: any, @Request() req: any) {
+  request(@Body() dto: RequestSwapDto, @Request() req: any) {
     return this.service.requestSwap(dto, req.user);
   }
 
@@ -35,7 +37,7 @@ export class SwapsController {
 
   @Patch(':id/accept')
   @PlanResource('swap')
-  accept(@Param('id') id: string, @Body() body: any, @Request() req: any) {
+  accept(@Param('id') id: string, @Body() body: AcceptSwapDto, @Request() req: any) {
     return this.service.accept(id, req.user, body?.overrideConflict === true);
   }
 

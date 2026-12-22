@@ -1,9 +1,17 @@
-import { Controller, Get, Post, Patch, Body, Param, Query, Res, UseGuards, Request } from '@nestjs/common';
+import { Controller, Get, Post, Patch, Delete, Body, Param, Query, Res, UseGuards, Request } from '@nestjs/common';
 import type { Response } from 'express';
 import { FormationService } from './formation.service';
+import {
+  CompleteFormationDto,
+  CreateFormationCourseDto,
+  CreateFormationTrackDto,
+  EnrollFormationDto,
+  UpdateFormationCourseDto,
+  UpdateFormationTrackDto,
+} from './dto/formation.dto';
 import { JwtAuthGuard } from '../auth/guards/jwt-auth.guard';
 import { PlanFeatureGuard } from '../plans/plan-feature.guard';
-import { PlanResource, RequiresFeature } from '../plans/plan.decorators';
+import { PlanResource, RequiresFeature, SkipPlanCheck } from '../plans/plan.decorators';
 import { RolesGuard } from '../auth/guards/roles.guard';
 import { Roles } from '../auth/decorators/roles.decorator';
 import { UserRole } from '@prisma/client';
@@ -17,7 +25,7 @@ export class FormationController {
 
   @Post('tracks')
   @Roles(UserRole.PARISH_ADMIN)
-  createTrack(@Body() dto: any, @Request() req: any) {
+  createTrack(@Body() dto: CreateFormationTrackDto, @Request() req: any) {
     return this.service.createTrack(dto, req.user);
   }
 
@@ -27,10 +35,25 @@ export class FormationController {
     return this.service.listTracks(req.user);
   }
 
+  @Patch('tracks/:id')
+  @PlanResource('formationTrack')
+  @Roles(UserRole.PARISH_ADMIN)
+  updateTrack(@Param('id') id: string, @Body() dto: UpdateFormationTrackDto, @Request() req: any) {
+    return this.service.updateTrack(id, dto, req.user);
+  }
+
+  // Exclusões sem plano: corrigir um cadastro errado nunca fica bloqueado
+  @Delete('tracks/:id')
+  @SkipPlanCheck()
+  @Roles(UserRole.PARISH_ADMIN)
+  removeTrack(@Param('id') id: string, @Request() req: any) {
+    return this.service.removeTrack(id, req.user);
+  }
+
   @Post('courses')
   @PlanResource('formationTrack:body.trackId')
   @Roles(UserRole.COMMUNITY_COORDINATOR)
-  createCourse(@Body() dto: any, @Request() req: any) {
+  createCourse(@Body() dto: CreateFormationCourseDto, @Request() req: any) {
     return this.service.createCourse(dto, req.user);
   }
 
@@ -38,6 +61,20 @@ export class FormationController {
   @Roles(UserRole.PASTORAL_COORDINATOR)
   listCourses(@Request() req: any) {
     return this.service.listCourses(req.user);
+  }
+
+  @Patch('courses/:id')
+  @PlanResource('formationCourse', 'formationTrack:body.trackId')
+  @Roles(UserRole.COMMUNITY_COORDINATOR)
+  updateCourse(@Param('id') id: string, @Body() dto: UpdateFormationCourseDto, @Request() req: any) {
+    return this.service.updateCourse(id, dto, req.user);
+  }
+
+  @Delete('courses/:id')
+  @SkipPlanCheck()
+  @Roles(UserRole.COMMUNITY_COORDINATOR)
+  removeCourse(@Param('id') id: string, @Request() req: any) {
+    return this.service.removeCourse(id, req.user);
   }
 
   @Get('courses/:id/enrollments')
@@ -50,15 +87,30 @@ export class FormationController {
   @Post('courses/:id/enroll')
   @PlanResource('formationCourse')
   @Roles(UserRole.PASTORAL_COORDINATOR)
-  enroll(@Param('id') id: string, @Body() body: { memberId: string }, @Request() req: any) {
+  enroll(@Param('id') id: string, @Body() body: EnrollFormationDto, @Request() req: any) {
     return this.service.enroll(id, body.memberId, req.user);
   }
 
   @Patch('enrollments/:id/complete')
   @PlanResource('formationEnrollment')
   @Roles(UserRole.PASTORAL_COORDINATOR)
-  complete(@Param('id') id: string, @Body() dto: { date?: string }, @Request() req: any) {
+  complete(@Param('id') id: string, @Body() dto: CompleteFormationDto, @Request() req: any) {
     return this.service.complete(id, dto, req.user);
+  }
+
+  // Desfaz a conclusão lançada por engano (sem certificado emitido)
+  @Patch('enrollments/:id/reopen')
+  @PlanResource('formationEnrollment')
+  @Roles(UserRole.PASTORAL_COORDINATOR)
+  reopen(@Param('id') id: string, @Request() req: any) {
+    return this.service.reopenEnrollment(id, req.user);
+  }
+
+  @Delete('enrollments/:id')
+  @SkipPlanCheck()
+  @Roles(UserRole.PASTORAL_COORDINATOR)
+  removeEnrollment(@Param('id') id: string, @Request() req: any) {
+    return this.service.removeEnrollment(id, req.user);
   }
 
   @Get('pending')

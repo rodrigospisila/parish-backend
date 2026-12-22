@@ -1,11 +1,13 @@
-import { BadRequestException, ForbiddenException, Injectable, NotFoundException } from '@nestjs/common';
-import { NotificationType, TransactionType, UserRole } from '@prisma/client';
+import { createHash } from 'crypto';
+import { BadRequestException, ConflictException, ForbiddenException, Injectable, NotFoundException } from '@nestjs/common';
+import { NotificationType, Prisma, TransactionType, UserRole } from '@prisma/client';
 import { PrismaService } from '../../database/prisma.service';
 import { CurrentUser } from '../../common/hierarchy.service';
 import { AuditService } from '../../common/audit.service';
 import { NotificationsService } from '../notifications/notifications.service';
 import { isRoleAtLeast } from '../auth/constants/role-hierarchy';
 import { TitheService, appMethodLabel, safeName } from './tithe.service';
+import { assertMonthOpen } from '../finance/closed-month';
 
 const MAX_AMOUNT = 50000;
 const UNDO_WINDOW_MS = 24 * 60 * 60 * 1000;
@@ -126,6 +128,8 @@ export class TitheAgentService {
       date?: string;
       note?: string | null;
       receiptNumber?: string | null;
+      /** Uma por formulário (uuid): reenvio com a mesma chave não duplica o lançamento */
+      idempotencyKey?: string | null;
     },
   ) {
     const scopeWhere = await this.memberScopeWhere(user);
@@ -171,31 +175,56 @@ export class TitheAgentService {
       if (paidAt.getTime() > Date.now() + 24 * 60 * 60 * 1000) throw new BadRequestException('Data no futuro');
       if (paidAt.getTime() < Date.now() - 366 * 24 * 60 * 60 * 1000) throw new BadRequestException('Data muito antiga (mais de um ano)');
     }
+    await assertMonthOpen(this.prisma, { parishId: parish.id, communityId: member.communityId, date: paidAt });
     // Oferta retroativa sem mês informado: mês do pagamento (o extrato anual fica no ano certo)
     const referenceMonth = this.tithe.validateReferenceMonth(
       typeof dto.referenceMonth === 'string' && dto.referenceMonth ? dto.referenceMonth : kind === 'OFFERING' ? civilDay(paidAt).slice(0, 7) : undefined,
     );
     const note = text(dto.note, 200) || null;
     const receiptNumber = text(dto.receiptNumber, 40) || undefined;
-    const txid = this.tithe.newTxid();
-    const intent = await this.prisma.titheIntent.create({
-      data: {
-        memberId: member.id,
-        parishId: parish.id,
-        communityId: member.communityId,
-        amount,
-        referenceMonth,
-        kind,
-        anonymous: false,
-        campaignId: campaign?.id ?? null,
-        method: 'MANUAL',
-        paymentMethod: method,
-        txid,
-        brCode: null,
-        note,
-        declaredAt: paidAt,
-      },
-    });
+    // Idempotência (rede ruim): a mesma chave do mesmo agente vira o mesmo txid
+    // (único no banco) — o reenvio devolve o lançamento já feito em vez de duplicar
+    const idempotencyKey = typeof dto.idempotencyKey === 'string' ? dto.idempotencyKey.trim() : '';
+    if (idempotencyKey && !/^[A-Za-z0-9-]{8,64}$/.test(idempotencyKey)) throw new BadRequestException('Chave de envio inválida');
+    let txid = this.tithe.newTxid();
+    if (idempotencyKey) {
+      const keyed = `AGT${createHash('sha256').update(`${user.id}:${idempotencyKey}`).digest('hex').toUpperCase().slice(0, 22)}`;
+      const previous = await this.prisma.titheIntent.findUnique({ where: { txid: keyed }, include: { campaign: { select: { id: true, name: true } } } });
+      if (previous && previous.memberId === member.id && previous.status === 'CONFIRMED') {
+        return { ...(await this.tithe.presentIntent(previous)), member: { id: member.id, fullName: member.fullName }, canUndo: true, replayed: true };
+      }
+      if (previous && previous.memberId === member.id && previous.status === 'CREATED') {
+        throw new ConflictException('Este lançamento já está sendo registrado — confira em "Lançados por mim" antes de registrar de novo');
+      }
+      // Chave já usada noutro fiel, ou o envio anterior falhou e foi desfeito: lançamento novo
+      if (!previous) txid = keyed;
+    }
+    const intent = await this.prisma.titheIntent
+      .create({
+        data: {
+          memberId: member.id,
+          parishId: parish.id,
+          communityId: member.communityId,
+          amount,
+          referenceMonth,
+          kind,
+          anonymous: false,
+          campaignId: campaign?.id ?? null,
+          method: 'MANUAL',
+          paymentMethod: method,
+          txid,
+          brCode: null,
+          note,
+          declaredAt: paidAt,
+        },
+      })
+      .catch((error) => {
+        // Dois envios simultâneos com a mesma chave: o segundo perde no txid único
+        if (idempotencyKey && error instanceof Prisma.PrismaClientKnownRequestError && error.code === 'P2002') {
+          throw new ConflictException('Este lançamento já está sendo registrado — confira em "Lançados por mim" antes de registrar de novo');
+        }
+        throw error;
+      });
     try {
       await this.tithe.settleIntent(
         {

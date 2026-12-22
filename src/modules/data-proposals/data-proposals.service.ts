@@ -413,6 +413,56 @@ export class DataProposalsService {
     return { proposal, message: 'Proposta rejeitada' };
   }
 
+  /**
+   * Devolve à fila uma proposta rejeitada por engano. Aprovada não reabre: a
+   * mudança já foi aplicada no cadastro e se corrige pelo próprio cadastro.
+   */
+  async reopen(id: string, actor: ProposalActor | null) {
+    const before = await this.prisma.dataProposal.findUnique({
+      where: { id },
+      select: { status: true, reviewedAt: true, reviewedById: true, reviewNote: true },
+    });
+    if (!before) throw new NotFoundException('Proposta não encontrada');
+    if (before.status !== DataProposalStatus.REJECTED) {
+      throw new ConflictException(
+        before.status === DataProposalStatus.APPROVED
+          ? 'Proposta aprovada não pode ser reaberta: a mudança já foi aplicada'
+          : 'Esta proposta já está na fila',
+      );
+    }
+
+    const res = await this.prisma.dataProposal.updateMany({
+      where: { id, status: DataProposalStatus.REJECTED },
+      data: { status: DataProposalStatus.PENDING, reviewedAt: null, reviewedById: null, reviewNote: null },
+    });
+    if (res.count === 0) throw new ConflictException('Esta proposta acabou de ser revisada por outra pessoa');
+    const proposal = await this.prisma.dataProposal.findUnique({ where: { id }, include: PROPOSAL_INCLUDE });
+
+    await this.audit.log({
+      actor: this.auditActor(actor),
+      action: 'UPDATE',
+      entity: 'DataProposal',
+      entityId: id,
+      before: {
+        status: before.status,
+        reviewedAt: before.reviewedAt,
+        reviewedById: before.reviewedById,
+        reviewNote: before.reviewNote,
+      },
+      after: { status: DataProposalStatus.PENDING },
+      metadata: {
+        reopened: true,
+        kind: proposal?.kind,
+        batch: proposal?.batch,
+        communityId: proposal?.communityId,
+        parishId: proposal?.parishId,
+        massScheduleId: proposal?.massScheduleId,
+      },
+    });
+
+    return { proposal, message: 'Proposta devolvida à fila' };
+  }
+
   /** Uma a uma, cada uma na sua transação: a falha de uma não desfaz as outras. */
   async bulk(ids: string[], action: BulkAction, note: string | undefined, actor: ProposalActor | null) {
     const unique = [...new Set(ids)].slice(0, BULK_MAX);

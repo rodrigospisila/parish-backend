@@ -25,7 +25,7 @@ import { CurrentUser } from '../auth/decorators/current-user.decorator';
 import { UserRole, EventType } from '@prisma/client';
 import { Throttle } from '@nestjs/throttler';
 import { PlanGated } from '../plans/plan-gates';
-import { parseDateWindow, parsePageRequest } from './list-window';
+import { defaultFaithfulWindow, parseDateWindow, parsePageRequest } from './list-window';
 
 /** Vínculos pastoral↔evento por minuto (POST /events/:id/pastorals). */
 export const EVENT_PASTORAL_LINK_THROTTLE_PER_MINUTE = 2000;
@@ -71,9 +71,17 @@ export class EventsController {
     @Query('to') to?: string,
     @Query('page') page?: string,
     @Query('pageSize') pageSize?: string,
+    // Fiel/voluntário e vínculo de fé: evento cancelado só vem com
+    // ?includeCancelled=1 (o app que mostra o selo "Cancelado" pede)
+    @Query('includeCancelled') includeCancelled?: string,
   ) {
-    const window = parseDateWindow(from, to);
     const pageRequest = parsePageRequest(page, pageSize);
+    const isFaithful = user?.role === UserRole.FAITHFUL || user?.role === UserRole.VOLUNTEER;
+    // Fiel sem janela nem página (app 1.2.0): não baixa a comunidade desde sempre
+    const window =
+      parseDateWindow(from, to) ??
+      (isFaithful && !pageRequest && !startDate && !endDate ? defaultFaithfulWindow() : undefined);
+    const withCancelled = includeCancelled === '1' || includeCancelled === 'true';
     if (pageRequest) {
       return this.eventsService.findAllPage(
         communityId,
@@ -85,6 +93,7 @@ export class EventsController {
         onlyMyPastorals === 'true',
         window,
         pageRequest,
+        withCancelled,
       );
     }
     return this.eventsService.findAll(
@@ -96,6 +105,7 @@ export class EventsController {
       user,
       onlyMyPastorals === 'true',
       window,
+      withCancelled,
     );
   }
 

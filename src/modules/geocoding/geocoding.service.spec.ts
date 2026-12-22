@@ -75,9 +75,9 @@ describe('GeocodingService — Nominatim com cache, fila e timeout', () => {
     await Promise.allSettled(presas);
   });
 
-  it('falha do provedor não vai para o cache; resposta vazia vai (por 1 h)', async () => {
+  it('falha do provedor: 503 (não é "nada encontrado") e não vai para o cache; resposta vazia vai (por 1 h)', async () => {
     fetchMock.mockResolvedValueOnce(resposta([], false));
-    expect(await service.search('Lugar Nenhum')).toEqual([]);
+    await expect(service.search('Lugar Nenhum')).rejects.toBeInstanceOf(ServiceUnavailableException);
     expect(await service.search('Lugar Nenhum')).toEqual([{ latitude: -25.1, longitude: -50.1, label: 'Rua A, Ponta Grossa', rank: 26 }]);
     expect(fetchMock).toHaveBeenCalledTimes(2);
 
@@ -87,9 +87,21 @@ describe('GeocodingService — Nominatim com cache, fila e timeout', () => {
     expect(fetchMock).toHaveBeenCalledTimes(3);
   });
 
-  it('timeout/erro de rede → lista vazia, sem lançar', async () => {
+  it('timeout/erro de rede → 503 com mensagem em português', async () => {
     fetchMock.mockRejectedValueOnce(Object.assign(new Error('timeout'), { name: 'TimeoutError' }));
-    expect(await service.search('Ponta Grossa')).toEqual([]);
+    await expect(service.search('Ponta Grossa')).rejects.toThrow('Busca de endereços indisponível agora');
+  });
+
+  it('rota pública só entra com a fila até a metade; o painel ainda entra', async () => {
+    let solta: () => void = () => undefined;
+    fetchMock.mockImplementation(() => new Promise((resolve) => (solta = () => resolve(resposta([])))));
+    const presas = Array.from({ length: 10 }, (_, i) => service.search(`cidade ${i}`, { public: true }));
+    await expect(service.search('mais uma', { public: true })).rejects.toBeInstanceOf(ServiceUnavailableException);
+    const doPainel = service.search('Rua do painel');
+    solta();
+    fetchMock.mockResolvedValue(resposta([]));
+    await Promise.allSettled([...presas, doPainel]);
+    expect(fetchMock.mock.calls.some(([url]) => String(url).includes('Rua%20do%20painel'))).toBe(true);
   });
 
   it('busca estruturada (rua + cidade + UF) e validação', async () => {

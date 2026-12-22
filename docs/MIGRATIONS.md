@@ -37,9 +37,12 @@ o Prisma Client antigo (que não conhece a coluna) falha em todo `INSERT` nessa 
 O `migrate deploy` marca a migration como falha e **todo deploy seguinte morre**
 nele, em silêncio — o `/health` continua mostrando o commit antigo.
 
-1. Confira o commit no `/health` contra o último push.
+1. Confira o commit no `/health` contra o último push. O job `deploy-check` do CI faz essa
+   conferência sozinho em todo push na `master` e fica vermelho se, em 20 min, o `/health`
+   de produção não mostrar o commit novo.
 2. Veja o que ficou aplicado (`_prisma_migrations` e o próprio schema).
 3. Corrija à mão o que ficou pela metade e marque:
    - `npx prisma migrate resolve --rolled-back <nome>` (desfeita: o próximo deploy reaplica), ou
    - `npx prisma migrate resolve --applied <nome>` (concluída à mão).
 4. Escrever no banco de produção é decisão do Rodrigo, nunca de script automático.
+5. **Nunca** `prisma migrate reset` (nem os scripts de reset) em produção: apaga o banco.

@@ -13,7 +13,7 @@ export class PlatformOverviewController {
   constructor(private readonly service: PlatformOverviewService) {}
 
   /**
-   * GET /platform/overview → `{ parishesManaged, claimsPending, leadsNew,
+   * GET /platform/overview → `{ parishesManaged, claimsPending, leadsNew, suggestionsPending,
    * plans: { trial, active, pastDue, suspended }, mrrCents, trialsEndingIn7d,
    * usage7d: [{ name, count, uniques }], jobs: [{ name, lastStatus, lastStartedAt,
    * lastFinishedAt, lastItems, lastError, errors24h }], enforcement30d: { total, byKind } }`
@@ -21,5 +21,11 @@ export class PlatformOverviewController {
   @Get()
   overview() {
     return this.service.overview();
+  }
+
+  /** GET /platform/overview/pending → `{ claimsPending, leadsNew, suggestionsPending }` (leve: contadores do menu) */
+  @Get('pending')
+  pending() {
+    return this.service.pending();
   }
 }

@@ -1,9 +1,15 @@
-import { IsArray, IsBoolean, IsDateString, IsNotEmpty, IsOptional } from 'class-validator';
+import { ArrayMaxSize, ArrayNotEmpty, IsArray, IsBoolean, IsDateString, IsOptional } from 'class-validator';
+
+/** Teto de datas por duplicação (cada data cria um evento, e com copyTeam também as escalas). */
+export const DUPLICATE_EVENT_MAX_DATES = 120;
 
 export class DuplicateEventDto {
   @IsArray()
+  @ArrayNotEmpty({ message: 'Escolha pelo menos uma data' })
+  @ArrayMaxSize(DUPLICATE_EVENT_MAX_DATES, {
+    message: `Escolha no máximo ${DUPLICATE_EVENT_MAX_DATES} datas por vez`,
+  })
   @IsDateString({}, { each: true })
-  @IsNotEmpty()
   dates: string[]; // Array de datas para duplicar o evento
 
   @IsOptional()

@@ -248,7 +248,13 @@ export class HierarchyService {
         parishId: user.parishId ?? undefined,
         communityId: user.communityId ?? undefined,
       };
-      if (await this.isCommunityInScope(currentUser, schedule.communityId)) {
+      // Coordenador de pastoral que coordena alguma pastoral entra só pela
+      // pastoral ligada à escala (mesma regra da lista, applyScheduleFilter):
+      // a comunidade principal não dá acesso à escala de outras pastorais
+      const ownPastoralIds =
+        user.role === UserRole.PASTORAL_COORDINATOR ? await this.getUserPastoralIds(userId, true) : null;
+      const pastoralOnly = !!ownPastoralIds?.length;
+      if (!pastoralOnly && (await this.isCommunityInScope(currentUser, schedule.communityId))) {
         return true;
       }
       // Registro do banco não traz os vínculos: coordenador com a comunidade atribuída
@@ -262,7 +268,7 @@ export class HierarchyService {
       // Multi-comunidade: coordenador de pastoral "de fora" (ex.: música da
       // matriz servindo na capela) tem acesso quando a pastoral que coordena
       // está vinculada à escala — mesma regra do hasAccessToEvent.
-      const coordinatedPastoralIds = await this.getUserPastoralIds(userId, true);
+      const coordinatedPastoralIds = ownPastoralIds ?? (await this.getUserPastoralIds(userId, true));
       if (coordinatedPastoralIds.length > 0) {
         const linkedPastoral = await this.prisma.schedulePastoral.findFirst({
           where: { scheduleId, communityPastoralId: { in: coordinatedPastoralIds } },
@@ -342,7 +348,7 @@ export class HierarchyService {
     // Verificar hierarquia para administradores
     const event = assignment.schedule?.event;
     if (!event) {
-      return false;
+      return this.hasAccessToEventlessAssignment(user, assignment);
     }
 
     if (user.role === UserRole.DIOCESAN_ADMIN) {
@@ -376,6 +382,51 @@ export class HierarchyService {
     }
 
     return false;
+  }
+
+  /**
+   * Atribuição de escala SEM evento (agenda fixa de Missa e escala avulsa):
+   * gestão pela comunidade da escala (hasAccessToSchedule). Fiel/voluntário
+   * só mexe na própria atribuição (já tratado antes). O coordenador de pastoral
+   * precisa coordenar a pastoral da atribuição; aí vale a escala da sua
+   * comunidade principal ou a ligada à pastoral dele (hasAccessToSchedule, que
+   * para ele não aceita mais só a comunidade principal).
+   */
+  private async hasAccessToEventlessAssignment(
+    user: { id: string; role: UserRole; communityId?: string | null },
+    assignment: {
+      scheduleId: string;
+      schedule?: { communityId: string | null } | null;
+      communityPastoralId: string | null;
+      member?: { pastoralMemberships?: Array<{ communityPastoralId: string | null }> } | null;
+    },
+  ): Promise<boolean> {
+    const managementRoles: UserRole[] = [
+      UserRole.DIOCESAN_ADMIN,
+      UserRole.PARISH_ADMIN,
+      UserRole.COMMUNITY_COORDINATOR,
+      UserRole.PASTORAL_COORDINATOR,
+    ];
+    if (!managementRoles.includes(user.role)) {
+      return false;
+    }
+
+    if (user.role === UserRole.PASTORAL_COORDINATOR) {
+      const coordinated = await this.getUserPastoralIds(user.id, true);
+      const assignmentPastoralIds = assignment.communityPastoralId
+        ? [assignment.communityPastoralId]
+        : (assignment.member?.pastoralMemberships ?? [])
+            .map((membership) => membership.communityPastoralId)
+            .filter((id): id is string => !!id);
+      if (!assignmentPastoralIds.some((id) => coordinated.includes(id))) {
+        return false;
+      }
+      if (user.communityId && assignment.schedule?.communityId === user.communityId) {
+        return true;
+      }
+    }
+
+    return this.hasAccessToSchedule(user.id, assignment.scheduleId);
   }
 
   /**

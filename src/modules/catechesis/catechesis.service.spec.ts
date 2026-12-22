@@ -18,6 +18,8 @@ describe('CatechesisService (3.1)', () => {
   const coord = { id: 'u1', role: UserRole.PASTORAL_COORDINATOR, communityId: 'c1' } as any;
   // Coordenador de OUTRA pastoral (Música) na mesma comunidade
   const musicCoord = { id: 'u20', role: UserRole.PASTORAL_COORDINATOR, communityId: 'c1' } as any;
+  // Adulto sem responsável: idade conhecida (sem nascimento exige confirmAdult)
+  const adultBirth = new Date('1990-01-01T00:00:00Z');
 
   /** Simula a coordenação da catequese: só u1 coordena a Catequética de c1. */
   const catechesisCoordinationFor = (userIds: string[]) => (args: any) =>
@@ -94,7 +96,7 @@ describe('CatechesisService (3.1)', () => {
         communityId: 'c1',
         stage: { sacramentType: SacramentType.CONFIRMATION, name: 'Crisma' },
       });
-      prisma.member.findFirst.mockResolvedValue({ id: 'm1', communityId: 'c1', sacraments: [] });
+      prisma.member.findFirst.mockResolvedValue({ id: 'm1', communityId: 'c1', birthDate: adultBirth, sacraments: [] });
 
       await expect(
         service.enroll({ classId: 'cl1', memberId: 'm1' }, coord),
@@ -112,6 +114,7 @@ describe('CatechesisService (3.1)', () => {
       prisma.member.findFirst.mockResolvedValue({
         id: 'm1',
         communityId: 'c1',
+        birthDate: adultBirth,
         sacraments: [{ type: SacramentType.BAPTISM }],
       });
 
@@ -128,7 +131,7 @@ describe('CatechesisService (3.1)', () => {
         capacity: null,
         stage: { sacramentType: SacramentType.BAPTISM, name: 'Batismo' },
       });
-      prisma.member.findFirst.mockResolvedValue({ id: 'm1', communityId: 'c1', sacraments: [] });
+      prisma.member.findFirst.mockResolvedValue({ id: 'm1', communityId: 'c1', birthDate: adultBirth, sacraments: [] });
 
       await service.enroll({ classId: 'cl1', memberId: 'm1' }, coord);
       expect(tx.catechesisEnrollment.create).toHaveBeenCalled();
@@ -166,7 +169,7 @@ describe('CatechesisService (3.1)', () => {
 
     it('vínculo secundário ATIVO na comunidade da turma matricula', async () => {
       prisma.catechesisClass.findFirst.mockResolvedValue(baptismClass);
-      prisma.member.findFirst.mockResolvedValue({ id: 'm2', communityId: 'c-capela', sacraments: [] });
+      prisma.member.findFirst.mockResolvedValue({ id: 'm2', communityId: 'c-capela', birthDate: adultBirth, sacraments: [] });
       prisma.memberCommunity.findFirst.mockResolvedValue({ id: 'link1' });
 
       await service.enroll({ classId: 'cl1', memberId: 'm2' }, coord);
@@ -179,7 +182,7 @@ describe('CatechesisService (3.1)', () => {
     it('secretaria paroquial matricula criança de outra comunidade da MESMA paróquia', async () => {
       const parishAdmin = { id: 'adm', role: UserRole.PARISH_ADMIN, parishId: 'p1' } as any;
       prisma.catechesisClass.findFirst.mockResolvedValue(baptismClass);
-      prisma.member.findFirst.mockResolvedValue({ id: 'm3', communityId: 'c-capela', sacraments: [] });
+      prisma.member.findFirst.mockResolvedValue({ id: 'm3', communityId: 'c-capela', birthDate: adultBirth, sacraments: [] });
       prisma.community.findUnique.mockResolvedValue({ parishId: 'p1', parish: { dioceseId: 'd1' } });
 
       await service.enroll({ classId: 'cl1', memberId: 'm3' }, parishAdmin);

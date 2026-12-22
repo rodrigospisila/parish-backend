@@ -1,7 +1,7 @@
 import { Test, TestingModule } from '@nestjs/testing';
 import { BadRequestException } from '@nestjs/common';
 import { createHash } from 'crypto';
-import { PasswordResetService } from './password-reset.service';
+import { PasswordResetService, extractResetToken, resetMessage } from './password-reset.service';
 import { PrismaService } from '../../database/prisma.service';
 import { MessagingService } from '../messaging/messaging.service';
 import { EmailService } from '../messaging/email.service';
@@ -20,7 +20,7 @@ describe('PasswordResetService (Fase 1)', () => {
 
   beforeEach(async () => {
     prisma = {
-      user: { findMany: jest.fn().mockResolvedValue([]), update: jest.fn() },
+      user: { findMany: jest.fn().mockResolvedValue([]), findUnique: jest.fn().mockResolvedValue(null), update: jest.fn() },
       passwordResetToken: {
         deleteMany: jest.fn(),
         create: jest.fn(),
@@ -175,6 +175,17 @@ describe('PasswordResetService (Fase 1)', () => {
       expect(prisma.passwordResetToken.create.mock.calls[0][0].data.userId).toBe('u-antigo');
     });
 
+    it('AACE-03: celular digitado no campo de e-mail (app 1.2.0) vale como celular', async () => {
+      prisma.user.findMany.mockResolvedValue([{ id: 'u2', email: 'x@x.com', phone: '+5542999998888' }]);
+
+      await service.forgotPassword({ email: ' (42) 99999-8888 ' });
+      await flush();
+
+      const where = prisma.user.findMany.mock.calls[0][0].where;
+      expect(where.OR).toEqual([{ phone: '+5542999998888' }]);
+      expect(prisma.passwordResetToken.create.mock.calls[0][0].data.userId).toBe('u2');
+    });
+
     it('ux-acesso-18: dígitos de duas contas → ambíguo → nenhum token', async () => {
       prisma.user.findMany.mockResolvedValue([]);
       prisma.user.findUnique = jest.fn();
@@ -188,11 +199,77 @@ describe('PasswordResetService (Fase 1)', () => {
     });
   });
 
+  describe('entrega (AACE-03 / JORN-03)', () => {
+    it('conta só com celular (e-mail técnico do convite) vai direto ao SMS', async () => {
+      email.configured = true;
+      messaging.smsConfigured = true;
+      prisma.user.findMany.mockResolvedValue([
+        { id: 'u3', email: 'tel-5542999998888@sem-email.parish.invalid', phone: '+5542999998888' },
+      ]);
+
+      await service.forgotPassword({ phone: '42999998888' });
+      await flush();
+
+      expect(email.trySend).not.toHaveBeenCalled();
+      expect(messaging.trySendSms).toHaveBeenCalledWith(expect.any(String), expect.stringContaining('Código de redefinição Parish'));
+    });
+
+    it('BAUT-02: pedido pelo celular manda o SMS primeiro, mesmo com e-mail real', async () => {
+      email.configured = true;
+      email.trySend.mockResolvedValue(true);
+      messaging.smsConfigured = true;
+      prisma.user.findMany.mockResolvedValue([{ id: 'u4', email: 'maria@x.com', phone: '+5542999998888' }]);
+
+      await service.forgotPassword({ phone: '42999998888' });
+      await flush();
+
+      expect(messaging.trySendSms).toHaveBeenCalled();
+      expect(email.trySend).not.toHaveBeenCalled();
+    });
+
+    it('BAUT-02: pedido pelo e-mail segue com o e-mail primeiro', async () => {
+      email.configured = true;
+      email.trySend.mockResolvedValue(true);
+      messaging.smsConfigured = true;
+      prisma.user.findMany.mockResolvedValue([{ id: 'u4', email: 'maria@x.com', phone: '+5542999998888' }]);
+
+      await service.forgotPassword({ email: 'maria@x.com' });
+      await flush();
+
+      expect(email.trySend).toHaveBeenCalled();
+      expect(messaging.trySendSms).not.toHaveBeenCalled();
+    });
+
+    it('a mensagem traz o código e o link do painel com o token no fragmento', async () => {
+      const token = 'a'.repeat(64);
+      const message = resetMessage(token, 'https://painel.exemplo/');
+
+      expect(message).toContain(`Código de redefinição Parish: ${token}`);
+      expect(message).toContain(`https://painel.exemplo/forgot-password#token=${token}`);
+      expect(message).not.toContain('?token=');
+    });
+  });
+
   describe('resetPassword', () => {
-    it('rejeita token inexistente', async () => {
+    it('AACE-02: aceita a mensagem inteira colada (extrai o código de 64 caracteres)', async () => {
+      const token = 'ab12'.repeat(16);
+      prisma.passwordResetToken.findUnique.mockResolvedValue(null);
+
+      await service
+        .resetPassword(`Código de redefinição Parish: ${token.toUpperCase()} (vale por 30 min).`, 'NovaSenha@123')
+        .catch(() => undefined);
+
+      expect(prisma.passwordResetToken.findUnique).toHaveBeenCalledWith({ where: { tokenHash: sha256(token) } });
+      expect(extractResetToken('  tok  ')).toBe('tok');
+    });
+
+    it('rejeita token inexistente (mensagem fala em código, sem "token")', async () => {
       prisma.passwordResetToken.findUnique.mockResolvedValue(null);
       await expect(service.resetPassword('tok', 'NovaSenha@123')).rejects.toBeInstanceOf(
         BadRequestException,
+      );
+      await expect(service.resetPassword('tok', 'NovaSenha@123')).rejects.toThrow(
+        'O código de redefinição está errado ou já venceu',
       );
     });
 

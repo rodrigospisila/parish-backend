@@ -12,7 +12,7 @@ export const IMPORT_MAX_ROWS = 2000;
 
 export type ImportKind = 'MEMBERS' | 'TITHERS';
 export type ImportAction = 'CREATE' | 'UPDATE' | 'SKIP';
-export type DuplicateReason = 'CPF' | 'PHONE' | 'NAME_BIRTH';
+export type DuplicateReason = 'CPF' | 'PHONE' | 'NAME_BIRTH' | 'EMAIL';
 
 /**
  * Colunas aceitas (chave canônica → apelidos). O painel mapeia as colunas da

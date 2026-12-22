@@ -1,6 +1,6 @@
 import { BadRequestException } from '@nestjs/common';
 import { MemberStatus, UserRole } from '@prisma/client';
-import { MembersService } from './members.service';
+import { MEMBER_LIST_LIMIT, MembersService } from './members.service';
 import { parsePaging } from '../communities/list-paging';
 
 /** GET /members?page= (C5 / ux-web-04): paginação, busca sem acento e `access` por item. */
@@ -24,6 +24,13 @@ describe('MembersService.findPage', () => {
       userInvite: {
         findMany: jest.fn().mockResolvedValue([
           { memberId: 'm2', createdAt: new Date('2026-10-01T10:00:00Z'), lastSentAt: new Date('2026-10-10T10:00:00Z') },
+        ]),
+      },
+      consent: {
+        findMany: jest.fn().mockResolvedValue([
+          { memberId: 'm1', type: 'DATA_PROCESSING', granted: false },
+          { memberId: 'm2', type: 'IMAGE_USE', granted: true },
+          { memberId: 'm3', type: 'IMAGE_USE', granted: false },
         ]),
       },
       // COUNT da busca → { total }; página da busca → ids
@@ -147,6 +154,55 @@ describe('MembersService.findPage', () => {
     expect(res.items[0].access).toEqual({ state: 'ACTIVE' });
   });
 
+  it('WROB-03: gestão com fields=basic recebe o item enxuto do seletor (sem CPF/endereço/pastorais)', async () => {
+    const res = await service.findPage(parishAdmin, parsePaging('1', '20', 'ana')!, {}, { basic: true });
+    const args = prisma.member.findMany.mock.calls[0][0];
+    expect(args).not.toHaveProperty('include');
+    expect(args.select).toMatchObject({ id: true, fullName: true, birthDate: true, userId: true });
+    for (const sensitive of ['cpf', 'rg', 'address', 'phone', 'email', 'notes', 'pastoralMemberships']) {
+      expect(args.select).not.toHaveProperty(sensitive);
+    }
+    expect(res.items[0]).not.toHaveProperty('userId');
+    expect(res.items[0].access).toEqual({ state: 'ACTIVE' });
+  });
+
+  it('WPES-13: exportação com search usa a MESMA busca da lista (escopo + filtros + termo) e não grava o termo', async () => {
+    const audit = { log: jest.fn() };
+    service = new MembersService(prisma, hierarchy, audit as any);
+    prisma.$queryRaw.mockResolvedValue([{ id: 'm1' }]);
+    await service.findForExport(parishAdmin, { communityId: 'c1', search: 'José 4299' });
+    const sql = prisma.$queryRaw.mock.calls[0][0];
+    expect(sql.sql).toContain('translate(lower(');
+    expect(sql.sql).toContain('member_communities mc');
+    expect(sql.sql).not.toContain('LIMIT');
+    expect(sql.values).toEqual(expect.arrayContaining(['p1', 'c1', '%jose 4299%', '%4299%']));
+    expect(prisma.member.findMany.mock.calls[0][0].where.AND).toEqual(
+      expect.arrayContaining([{ community: { parishId: 'p1' } }, { id: { in: ['m1'] } }]),
+    );
+    const meta = audit.log.mock.calls[0][0].metadata;
+    expect(meta.search).toBe(true);
+    expect(JSON.stringify(meta)).not.toContain('4299');
+  });
+
+  it('LGPD-09: ficha completa da gestão traz consentRevoked/imageUseDenied numa consulta só; seletor não', async () => {
+    const res = await service.findPage(parishAdmin, parsePaging('1')!);
+    const flags = Object.fromEntries(
+      res.items.map((item: any) => [item.id, [item.consentRevoked, item.imageUseDenied]]),
+    );
+    // Revogação explícita conta; sem registro de imagem = sem autorização
+    expect(flags).toEqual({ m1: [true, true], m2: [false, false], m3: [false, true], m4: [false, true] });
+    expect(prisma.consent.findMany).toHaveBeenCalledTimes(1);
+    expect(prisma.consent.findMany.mock.calls[0][0].where.memberId).toEqual({ in: ['m1', 'm2', 'm3', 'm4'] });
+
+    prisma.consent.findMany.mockClear();
+    const basic = await service.findPage(parishAdmin, parsePaging('1')!, {}, { basic: true });
+    expect(basic.items[0]).not.toHaveProperty('consentRevoked');
+    expect(prisma.consent.findMany).not.toHaveBeenCalled();
+
+    const all = await service.findAll(parishAdmin);
+    expect(all.find((row: any) => row.id === 'm1')).toMatchObject({ consentRevoked: true, imageUseDenied: true });
+  });
+
   it('status inválido → 400', async () => {
     await expect(service.findPage(parishAdmin, parsePaging('1')!, { status: 'XYZ' as any })).rejects.toBeInstanceOf(
       BadRequestException,
@@ -164,5 +220,29 @@ describe('MembersService.findPage', () => {
     );
     expect(res.find((r) => r.id === 'a')!.reasons).toContain('mesmo nome e telefone');
     expect(res.find((r) => r.id === 'b')!.reasons).toEqual(['mesmo CPF']);
+    // BCAD-08: o banco só devolve quem tem o mesmo nome (dobrado) ou o mesmo CPF, com teto
+    const sql = prisma.$queryRaw.mock.calls[0][0];
+    expect(sql.sql).toContain('regexp_replace');
+    expect(sql.sql).toContain('LIMIT 50');
+    expect(sql.values).toEqual(expect.arrayContaining(['maria souza', '52998224725', 'p1']));
+    expect(prisma.member.findMany.mock.calls[0][0].where.AND[0]).toEqual({ id: { in: ['m1', 'm2'] } });
+  });
+
+  it('BCAD-08: sem página, teto com aviso de corte; fields=basic sem dados sensíveis', async () => {
+    prisma.member.findMany.mockResolvedValue(
+      Array.from({ length: MEMBER_LIST_LIMIT + 1 }, (_, i) => ({ id: `m${i}`, status: MemberStatus.ACTIVE })),
+    );
+    const res = await service.findAllCapped(parishAdmin, undefined, undefined, { basic: true });
+    expect(res.truncated).toBe(true);
+    expect(res.rows).toHaveLength(MEMBER_LIST_LIMIT);
+    const args = prisma.member.findMany.mock.calls[0][0];
+    expect(args.take).toBe(MEMBER_LIST_LIMIT + 1);
+    expect(args.include).toBeUndefined();
+    expect(args.select).toHaveProperty('birthDate');
+    expect(args.select).not.toHaveProperty('cpf');
+    expect(args.select).not.toHaveProperty('phone');
+
+    prisma.member.findMany.mockResolvedValue([{ id: 'm1', status: MemberStatus.ACTIVE }]);
+    expect((await service.findAllCapped(parishAdmin)).truncated).toBe(false);
   });
 });

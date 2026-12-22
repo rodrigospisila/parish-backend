@@ -14,6 +14,7 @@ import { isRoleAtLeast } from './constants/role-hierarchy';
 import { newTotpSecret, otpauthUrl, verifyTotp } from './totp';
 import { LoginAttemptsService, loginAccountKey } from './login-attempts.service';
 import { lockUserRow } from './session-lock';
+import { isTechnicalEmail } from '../invites/invite-token';
 
 export interface LoginMeta {
   ip?: string | null;
@@ -31,6 +32,13 @@ export interface ChallengeClaims {
 
 /** Papéis para os quais o 2FA é recomendado (mexem com dinheiro/dados sensíveis). */
 export const TWO_FACTOR_RECOMMENDED: UserRole[] = [UserRole.SYSTEM_ADMIN, UserRole.DIOCESAN_ADMIN, UserRole.PARISH_ADMIN, UserRole.COMMUNITY_COORDINATOR];
+/**
+ * Códigos estáveis dos erros do 2FA (CAPP-12): o app 1.2.0 decide pelo TEXTO
+ * (/expirad/, /desafio/, /muitas tentativas/) — os textos ficam; clientes novos
+ * passam a decidir pelo `code`.
+ */
+export const TWO_FACTOR_CHALLENGE_EXPIRED = 'TWO_FACTOR_CHALLENGE_EXPIRED';
+export const TWO_FACTOR_LOCKED = 'TWO_FACTOR_LOCKED';
 const BACKUP_CODES = 8;
 const ISSUER = 'Parish';
 const CHALLENGE_TTL = '5m';
@@ -47,6 +55,8 @@ const RECENT_AUTH_MS = SETUP_TTL_MS;
 export const ACCOUNT_DELETION_RECENT_AUTH_MS = 5 * 60_000;
 
 const normalizeCode = (code: string) => String(code ?? '').replace(/[\s-]/g, '').toUpperCase();
+/** Códigos de recuperação novos, no formato XXXXX-XXXXX (40 bits cada). */
+const newBackupCodes = () => Array.from({ length: BACKUP_CODES }, () => randomBytes(5).toString('hex').toUpperCase().replace(/(.{5})(.{5})/, '$1-$2'));
 /** Códigos de recuperação: HMAC sob a chave do servidor — um dump do banco não permite força bruta dos 40 bits. */
 const hashCode = (code: string) => keyedHash('2fa-backup', normalizeCode(code));
 /**
@@ -58,9 +68,29 @@ const revocationInstant = () => new Date(Math.floor(Date.now() / 1000) * 1000);
 const deviceLabel = (ua: string | null | undefined, deviceName: string | null | undefined) => {
   if (deviceName) return deviceName.replace(/[\r\n\t]+/g, ' ').trim().slice(0, 80);
   const text = String(ua ?? '');
-  const os = /iPhone|iPad/.test(text) ? 'iPhone/iPad' : /Android/.test(text) ? 'Android' : /Windows/.test(text) ? 'Windows' : /Mac OS/.test(text) ? 'Mac' : /Linux/.test(text) ? 'Linux' : 'Dispositivo';
+  const os = /iPhone|iPad/.test(text) ? 'iPhone/iPad' : /Android/.test(text) ? 'Android' : /Windows/.test(text) ? 'Windows' : /Mac OS/.test(text) ? 'Mac' : /Linux/.test(text) ? 'Linux' : 'Aparelho';
   const browser = /Edg\//.test(text) ? 'Edge' : /Chrome\//.test(text) ? 'Chrome' : /Firefox\//.test(text) ? 'Firefox' : /Safari\//.test(text) ? 'Safari' : /okhttp|CFNetwork|Expo/.test(text) ? 'app Parish' : '';
-  return [os, browser].filter(Boolean).join(' · ') || 'Dispositivo desconhecido';
+  return [os, browser].filter(Boolean).join(' · ') || 'Aparelho desconhecido';
+};
+/**
+ * O aparelho em palavras simples para o aviso de novo acesso (VAFI-12). O app
+ * manda o modelo ou só a plataforma ("ios", "android", "web"); o painel manda
+ * "Chrome em Windows (web)". O rótulo técnico fica na lista de aparelhos.
+ */
+export const friendlyDevice = (ua: string | null | undefined, deviceName: string | null | undefined) => {
+  const name = String(deviceName ?? '').replace(/[\r\n\t]+/g, ' ').trim().slice(0, 80);
+  const platform = name.toLowerCase();
+  if (platform === 'ios') return 'um iPhone';
+  if (platform === 'android') return 'um celular Android';
+  if (platform === 'web') return 'um navegador';
+  if (/\(web\)$/i.test(name)) return `o navegador ${name.replace(/\s*\(web\)$/i, '')}`;
+  if (name) return `o aparelho ${name}`;
+  const text = String(ua ?? '');
+  if (/iPhone|iPad/.test(text)) return 'um iPhone ou iPad';
+  if (/Android/.test(text)) return 'um celular Android';
+  if (/okhttp|CFNetwork|Expo/.test(text)) return 'o app Parish';
+  if (/Windows|Mac OS|Linux/.test(text)) return 'um navegador no computador';
+  return 'um aparelho';
 };
 
 /**
@@ -113,11 +143,11 @@ export class SessionSecurityService {
     try {
       payload = this.jwtService.verify(token, { secret: this.challengeSecret() });
     } catch {
-      throw new UnauthorizedException('Desafio expirado — entre com e-mail e senha de novo');
+      throw new UnauthorizedException({ statusCode: 401, code: TWO_FACTOR_CHALLENGE_EXPIRED, message: 'Desafio expirado — entre com e-mail e senha de novo' });
     }
-    if (payload?.purpose !== '2fa' || !payload.sub || !payload.jti) throw new UnauthorizedException('Desafio inválido');
+    if (payload?.purpose !== '2fa' || !payload.sub || !payload.jti) throw new UnauthorizedException({ statusCode: 401, code: TWO_FACTOR_CHALLENGE_EXPIRED, message: 'Desafio inválido' });
     this.sweepChallenges();
-    if (this.consumedChallenges.has(String(payload.jti))) throw new UnauthorizedException('Desafio já utilizado — entre com e-mail e senha de novo');
+    if (this.consumedChallenges.has(String(payload.jti))) throw new UnauthorizedException({ statusCode: 401, code: TWO_FACTOR_CHALLENGE_EXPIRED, message: 'Desafio já utilizado — entre com e-mail e senha de novo' });
     return { userId: String(payload.sub), jti: String(payload.jti), exp: Number(payload.exp ?? 0) * 1000 };
   }
 
@@ -134,7 +164,7 @@ export class SessionSecurityService {
   private assertNotLocked(userId: string) {
     const failures = this.codeFailures.get(userId);
     if (failures && failures.lockedUntil > Date.now()) {
-      throw new UnauthorizedException('Muitas tentativas de código — a conferência fica bloqueada por 15 minutos');
+      throw new UnauthorizedException({ statusCode: 401, code: TWO_FACTOR_LOCKED, message: 'Muitas tentativas de código — a conferência fica bloqueada por 15 minutos' });
     }
   }
 
@@ -334,7 +364,7 @@ export class SessionSecurityService {
     }
     const step = verifyTotp(secret, code);
     if (step == null) throw new BadRequestException('Código inválido — confira o horário do celular e tente de novo');
-    const codes = Array.from({ length: BACKUP_CODES }, () => randomBytes(5).toString('hex').toUpperCase().replace(/(.{5})(.{5})/, '$1-$2'));
+    const codes = newBackupCodes();
     // Revogação sob a trava da linha do usuário (#39): um refresh em andamento não sobrevive
     await this.prisma.$transaction(async (tx) => {
       await lockUserRow(tx, userId);
@@ -372,6 +402,29 @@ export class SessionSecurityService {
     await this.auditService.log({ actor: { id: userId, email: user.email } as any, action: 'TWO_FACTOR_DISABLED', entity: 'User', entityId: userId });
     this.notifyAccount(user, 'Verificação em duas etapas desativada', 'A verificação em duas etapas foi desativada na sua conta Parish. Se não foi você, troque a senha agora e avise a secretaria.');
     return { enabled: false };
+  }
+
+  /**
+   * Troca os códigos de recuperação por 8 novos (WACE-07): os antigos, usados
+   * ou não, deixam de valer. Exige a senha (no freio de senha da conta) e um
+   * código do autenticador — ou um de recuperação ainda válido. Os novos são
+   * mostrados só desta vez.
+   */
+  async regenerateBackupCodes(userId: string, password: string, code: string, meta: { ip?: string | null } = {}) {
+    const user = await this.prisma.user.findUnique({ where: { id: userId }, select: { twoFactorEnabled: true, email: true, name: true } });
+    if (!user) throw new NotFoundException('Usuário não encontrado');
+    if (!user.twoFactorEnabled) throw new BadRequestException('A verificação em duas etapas não está ativa nesta conta');
+    await this.assertPassword(userId, password, meta);
+    if (!(await this.verifySecondFactor(userId, code))) throw new BadRequestException('Código inválido');
+    const codes = newBackupCodes();
+    await this.prisma.user.update({ where: { id: userId }, data: { twoFactorBackupCodes: codes.map(hashCode) } });
+    await this.auditService.log({ actor: { id: userId, email: user.email } as any, action: 'UPDATE', entity: 'User', entityId: userId, metadata: { backupCodesRegenerated: true } });
+    this.notifyAccount(
+      user,
+      'Novos códigos de recuperação',
+      'Foram gerados novos códigos de recuperação da verificação em duas etapas da sua conta Parish; os anteriores deixaram de valer. Se não foi você, troque a senha agora e avise a secretaria.',
+    );
+    return { backupCodes: codes, backupCodesLeft: codes.length };
   }
 
   /**
@@ -425,8 +478,9 @@ export class SessionSecurityService {
     try {
       const label = deviceLabel(meta.userAgent, meta.deviceName);
       const ip = meta.ip ? String(meta.ip).slice(0, 64) : null;
+      const friendly = friendlyDevice(meta.userAgent, meta.deviceName);
       if (!meta.deviceId) {
-        this.alertNewDevice(user, `${label} (aparelho não identificado)`, ip);
+        this.alertNewDevice(user, `${label} (aparelho não identificado)`, ip, friendly);
         return { isNew: true, alerted: true };
       }
       const fingerprint = this.fingerprint(meta);
@@ -440,7 +494,7 @@ export class SessionSecurityService {
       }
       await this.prisma.userDevice.create({ data: { userId: user.id, fingerprint, label, lastIp: ip } });
       if (count === 0) return { isNew: false, alerted: false };
-      this.alertNewDevice(user, label, ip);
+      this.alertNewDevice(user, label, ip, friendly);
       return { isNew: true, alerted: true };
     } catch (error) {
       this.logger.warn(`Registro de dispositivo falhou: ${String(error)}`);
@@ -448,20 +502,52 @@ export class SessionSecurityService {
     }
   }
 
-  /** Push + e-mail + auditoria em segundo plano — o login não espera o SMTP. */
-  private alertNewDevice(user: { id: string; email: string; name: string }, label: string, ip: string | null) {
-    const when = new Date().toLocaleString('pt-BR', { timeZone: 'America/Sao_Paulo' });
-    const body = `Novo acesso à sua conta Parish em ${label} (${when}${ip ? `, IP ${ip}` : ''}). Se não foi você, troque a senha agora e avise a secretaria.`;
+  /**
+   * Push + e-mail + auditoria em segundo plano — o login não espera o SMTP.
+   * O push fala só do aparelho em palavras simples (VAFI-12); o rótulo técnico
+   * e o IP vão no e-mail e na auditoria.
+   */
+  private alertNewDevice(user: { id: string; email: string; name: string }, label: string, ip: string | null, friendly = 'um aparelho') {
+    const when = new Date().toLocaleString('pt-BR', { timeZone: 'America/Sao_Paulo', day: '2-digit', month: '2-digit', year: 'numeric', hour: '2-digit', minute: '2-digit' });
+    const body = `Sua conta Parish foi acessada por ${friendly} (${when}). Se foi você, pode ignorar este aviso. Se não foi, troque a senha agora e avise a secretaria.`;
+    const details = `Detalhes do acesso: ${label}${ip ? `, IP ${ip}` : ''}.`;
     void Promise.allSettled([
-      this.notificationsService.notifyUsers([user.id], NotificationType.URGENT_NOTICE, 'Novo acesso à sua conta', body, { kind: 'security-new-device' }),
-      this.emailService.trySend(user.email, 'Novo acesso à sua conta Parish', `Olá, ${user.name}.\n\n${body}\n\nEquipe Parish`),
+      // Aviso de segurança: o opt-out de comunicações não corta (LGPD-08)
+      this.notificationsService.notifyUsers([user.id], NotificationType.URGENT_NOTICE, 'Novo acesso à sua conta', body, { kind: 'security-new-device' }, { essential: true }),
+      isTechnicalEmail(user.email)
+        ? Promise.resolve(false)
+        : this.emailService.trySend(user.email, 'Novo acesso à sua conta Parish', `Olá, ${user.name}.\n\n${body}\n\n${details}\n\nEquipe Parish`),
       this.auditService.log({ actor: { id: user.id, email: user.email } as any, action: 'UPDATE', entity: 'User', entityId: user.id, metadata: { newDevice: label, alerted: true } }),
     ]).catch(() => undefined);
   }
 
   /** Aviso de segurança ao titular (e-mail best-effort, sem travar a requisição). */
   private notifyAccount(user: { email: string; name?: string | null }, subject: string, body: string) {
+    if (isTechnicalEmail(user.email)) return;
     void this.emailService.trySend(user.email, subject, `Olá, ${user.name ?? ''}.\n\n${body}\n\nEquipe Parish`).catch(() => undefined);
+  }
+
+  /**
+   * Mudança sensível na conta (senha, e-mail, celular, remoção — BAUT-06): push
+   * e e-mail ao titular em segundo plano. `emailTo` leva o aviso ao endereço
+   * ANTIGO quando o e-mail foi trocado (o novo pode ser de quem tomou a conta);
+   * `push: false` quando a conta já não tem aparelho (remoção).
+   */
+  notifyAccountChange(
+    user: { id: string; email: string | null; name?: string | null },
+    subject: string,
+    body: string,
+    options: { emailTo?: string | null; push?: boolean } = {},
+  ) {
+    const address = options.emailTo ?? user.email;
+    void Promise.allSettled([
+      options.push === false
+        ? Promise.resolve()
+        : this.notificationsService.notifyUsers([user.id], NotificationType.URGENT_NOTICE, subject, body, { kind: 'security-account-change' }, { essential: true }),
+      address && !isTechnicalEmail(address)
+        ? this.emailService.trySend(address, `${subject} — Parish`, `Olá, ${user.name ?? ''}.\n\n${body}\n\nEquipe Parish`)
+        : Promise.resolve(false),
+    ]).catch(() => undefined);
   }
 
   async listDevices(userId: string, currentMeta?: LoginMeta) {
@@ -499,8 +585,47 @@ export class SessionSecurityService {
     });
   }
 
-  /** Auditoria de segurança da própria conta (últimos eventos). */
+  /**
+   * Auditoria de segurança da própria conta (últimos eventos): tudo o que foi
+   * feito NA conta — logins, senha, 2FA, aparelhos, inclusive pela gestão
+   * (senha provisória, troca de e-mail — BAUT-06) — e as mudanças de
+   * consentimento da pessoa. O trabalho dela em outros cadastros fica de fora
+   * (WACE-08): senão 30 ações de secretaria empurravam o login estranho para
+   * fora da lista. Nos registros de outro autor, IP e aparelho não saem.
+   */
   async myActivity(userId: string) {
-    return this.auditService.findAll({ actorUserId: userId, page: 1, pageSize: 30 } as any);
+    const pageSize = 30;
+    const where = { OR: [{ entity: 'User', entityId: userId }, { actorUserId: userId, action: 'CONSENT_CHANGE' }] };
+    const [total, items] = await this.prisma.$transaction([
+      this.prisma.auditLog.count({ where }),
+      this.prisma.auditLog.findMany({ where, orderBy: { createdAt: 'desc' }, take: pageSize }),
+    ]);
+    const otherActorIds = [
+      ...new Set(items.map((item) => item.actorUserId).filter((id): id is string => !!id && id !== userId)),
+    ];
+    const self = await this.prisma.user.findUnique({ where: { id: userId }, select: { email: true } });
+    const others = otherActorIds.length
+      ? await this.prisma.user.findMany({ where: { id: { in: otherActorIds }, anonymizedAt: null }, select: { id: true, email: true } })
+      : [];
+    const emailById = new Map(others.map((u) => [u.id, u.email]));
+    if (self) emailById.set(userId, self.email);
+    return {
+      total,
+      page: 1,
+      pageSize,
+      items: items.map((item) => {
+        const byOther = item.actorUserId !== userId;
+        const metadata =
+          byOther && item.metadata && typeof item.metadata === 'object' && !Array.isArray(item.metadata)
+            ? Object.fromEntries(Object.entries(item.metadata).filter(([key]) => key !== 'userAgent'))
+            : item.metadata;
+        return {
+          ...item,
+          ip: byOther ? null : item.ip,
+          metadata,
+          actorEmail: (item.actorUserId && emailById.get(item.actorUserId)) || item.actorEmail,
+        };
+      }),
+    };
   }
 }

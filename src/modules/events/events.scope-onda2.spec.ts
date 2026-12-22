@@ -21,7 +21,11 @@ describe('EventsService — onda 2 (escopo das listagens, Parish, mover evento)'
   let service: EventsService;
   let prisma: any;
   let hierarchy: any;
-  let massSchedules: { expandOccurrences: jest.Mock; maxOccurrenceWindowDays: jest.Mock };
+  let massSchedules: {
+    expandOccurrences: jest.Mock;
+    maxOccurrenceWindowDays: jest.Mock;
+    exceedsBroadScheduleLimit: jest.Mock;
+  };
 
   const realHierarchy = new HierarchyService({} as any);
   const faithful = { id: 'u-fiel', role: UserRole.FAITHFUL, communityId: 'c1' } as any;
@@ -52,6 +56,7 @@ describe('EventsService — onda 2 (escopo das listagens, Parish, mover evento)'
     massSchedules = {
       expandOccurrences: jest.fn().mockResolvedValue([]),
       maxOccurrenceWindowDays: jest.fn().mockReturnValue(460),
+      exceedsBroadScheduleLimit: jest.fn().mockResolvedValue(false),
     };
 
     const module: TestingModule = await Test.createTestingModule({
@@ -283,6 +288,97 @@ describe('EventsService — onda 2 (escopo das listagens, Parish, mover evento)'
       const ics = await service.exportIcs(faithful, 'c1');
 
       expect(ics).not.toContain('X-WR-CALDESC');
+    });
+
+    it('escopo amplo acima do teto (plataforma): agenda fixa fora do arquivo, com aviso', async () => {
+      massSchedules.maxOccurrenceWindowDays.mockReturnValue(62);
+      massSchedules.exceedsBroadScheduleLimit.mockResolvedValue(true);
+
+      const ics = await service.exportIcs({ id: 'u-sys', role: UserRole.SYSTEM_ADMIN } as any);
+
+      expect(massSchedules.expandOccurrences).not.toHaveBeenCalled();
+      expect(ics).toMatch(/X-WR-CALDESC:Horários fixos .* não incluídos\. Para incluí-los/);
+    });
+  });
+
+  // ===== Evento cancelado na lista do fiel (AAGE-01/CAPP-01/WAGE-02) =====
+  describe('GET /events — cancelado fora da lista de quem não gere a comunidade', () => {
+    const notCancelled = { not: 'CANCELLED' };
+
+    it('fiel na própria comunidade: sem CANCELLED; com includeCancelled volta', async () => {
+      await service.findAll('c1', undefined, undefined, undefined, undefined, faithful);
+      await service.findAll('c1', undefined, undefined, undefined, undefined, faithful, false, undefined, true);
+
+      const [padrao, comCancelados] = prisma.event.findMany.mock.calls.map((c: any[]) => c[0].where);
+      expect(padrao).toMatchObject({ communityId: 'c1', status: notCancelled, deletedAt: null });
+      expect(comCancelados.status).toBeUndefined();
+    });
+
+    it('fiel sem communityId (escopo próprio) e vínculo de fé: sem CANCELLED', async () => {
+      prisma.member.findFirst.mockResolvedValue({ id: 'm-fiel' });
+
+      await service.findAll(undefined, undefined, undefined, undefined, undefined, faithful);
+      await service.findAll('c2', undefined, undefined, undefined, undefined, faithful);
+
+      const [proprio, vinculo] = prisma.event.findMany.mock.calls.map((c: any[]) => c[0].where);
+      expect(proprio).toMatchObject({ communityId: 'c1', status: notCancelled });
+      expect(vinculo).toMatchObject({ communityId: 'c2', status: notCancelled, OR: [{ isPublic: true }] });
+    });
+
+    it('gestão com escopo continua vendo cancelados (painel)', async () => {
+      hierarchy.isCommunityInScope.mockResolvedValue(true);
+
+      await service.findAll('c3', undefined, undefined, undefined, undefined, parishAdmin);
+
+      expect(lastWhere().status).toBeUndefined();
+    });
+
+    it('favoritos (lembrete do app) não trazem evento cancelado', async () => {
+      prisma.eventFavorite = { findMany: jest.fn().mockResolvedValue([]) };
+
+      await service.getFavorites(faithful);
+
+      expect(prisma.eventFavorite.findMany.mock.calls[0][0].where.event).toEqual({
+        deletedAt: null,
+        status: notCancelled,
+      });
+    });
+  });
+
+  // ===== Evento de comunidade com vínculo de fé (BAGE-05) =====
+  describe('detalhe e favorito pelo vínculo de fé', () => {
+    beforeEach(() => {
+      hierarchy.hasAccessToEvent.mockResolvedValue(false);
+      prisma.eventFavorite = { upsert: jest.fn().mockResolvedValue({}), deleteMany: jest.fn() };
+    });
+
+    it('evento público da comunidade vinculada: abre (sem contatos) e favorita', async () => {
+      prisma.event.findFirst.mockResolvedValue({ id: 'e2', communityId: 'c2' });
+      prisma.member.findFirst.mockResolvedValue({ id: 'm-fiel' });
+      const pastoralCoord = { id: 'u-pc', role: UserRole.PASTORAL_COORDINATOR, communityId: 'c1' } as any;
+
+      await service.findOne('e2', pastoralCoord);
+      await service.addFavorite('e2', faithful);
+
+      const acesso = prisma.event.findFirst.mock.calls[0][0];
+      expect(acesso.where).toMatchObject({ id: 'e2', deletedAt: null, OR: [{ isPublic: true }] });
+      const detalhe = prisma.event.findFirst.mock.calls[1][0];
+      expect(detalhe.include.participants.include.member.select).toEqual({ id: true, fullName: true });
+      expect(prisma.eventFavorite.upsert).toHaveBeenCalled();
+    });
+
+    it('sem vínculo com a comunidade do evento: 403', async () => {
+      prisma.event.findFirst.mockResolvedValue({ id: 'e2', communityId: 'c-outra' });
+
+      await expect(service.findOne('e2', faithful)).rejects.toBeInstanceOf(ForbiddenException);
+      await expect(service.addFavorite('e2', faithful)).rejects.toBeInstanceOf(ForbiddenException);
+      expect(prisma.eventFavorite.upsert).not.toHaveBeenCalled();
+    });
+
+    it('evento não público (nem da pastoral do usuário): 403', async () => {
+      prisma.event.findFirst.mockResolvedValue(null);
+
+      await expect(service.findOne('e2', faithful)).rejects.toBeInstanceOf(ForbiddenException);
     });
   });
 });

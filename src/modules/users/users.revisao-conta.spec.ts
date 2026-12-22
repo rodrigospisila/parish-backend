@@ -53,7 +53,7 @@ describe('UsersService — revisão #25/#28/#43 (exclusão da conta)', () => {
       cancelTitheAtProviderAfterCommit: jest.fn().mockResolvedValue(undefined),
     };
     audit = { log: jest.fn(), pseudonymizeSubject: jest.fn().mockResolvedValue(0) };
-    security = { assertPassword: jest.fn().mockResolvedValue(undefined) };
+    security = { assertPassword: jest.fn().mockResolvedValue(undefined), notifyAccountChange: jest.fn() };
     service = new UsersService(prisma, members, audit, security);
   });
 
@@ -162,6 +162,28 @@ describe('UsersService — revisão #25/#28/#43 (exclusão da conta)', () => {
       expect(tx.user.update).toHaveBeenCalled();
       // revogação sob a trava da linha (#39)
       expect(tx.$queryRaw.mock.calls[0][0].join('?')).toContain('FOR UPDATE');
+      // BAUT-06: o titular é avisado no e-mail que tinha (sem push: a conta perdeu os aparelhos)
+      expect(security.notifyAccountChange).toHaveBeenCalledWith(
+        expect.objectContaining({ id: 'adm', email: 'a@x' }),
+        'Sua conta foi removida',
+        expect.any(String),
+        { push: false },
+      );
+    });
+
+    it('BAUT-11: com dízimo automático aberto, não remove a conta (409) e nada é anonimizado', async () => {
+      members.assertNoOpenTitheSchedule = jest.fn().mockRejectedValue(new ConflictException('dízimo automático ativo'));
+      prisma.user.findUnique.mockResolvedValue({
+        id: 'f1',
+        email: 'f@x',
+        role: UserRole.FAITHFUL,
+        parishId: 'p1',
+        anonymizedAt: null,
+        member: { id: 'm-f1' },
+      });
+      await expect(service.remove('f1', sys)).rejects.toBeInstanceOf(ConflictException);
+      expect(members.assertNoOpenTitheSchedule).toHaveBeenCalledWith('m-f1', expect.stringContaining('dízimo automático'));
+      expect(prisma.$transaction).not.toHaveBeenCalled();
     });
   });
 });

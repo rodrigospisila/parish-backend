@@ -4,6 +4,8 @@ import * as bcrypt from 'bcrypt';
 // Trava de produção (achado B55): contra o banco do Railway só com CONFIRM_PROD=sim
 const { assertNotProduction } = require('../prisma/lib/prod-guard.cjs');
 assertNotProduction('seed-database');
+// Senha de SEED_ADMIN_PASSWORD ou aleatória (INFR-02): nunca fixa no código
+const { seedPassword, describeSeedPassword } = require('../prisma/lib/seed-password.cjs');
 
 const prisma = new PrismaClient();
 
@@ -25,7 +27,8 @@ async function seedDatabase() {
 
     // Criar SYSTEM_ADMIN
     console.log('🔐 Criando SYSTEM_ADMIN...\n');
-    const systemAdminPassword = await bcrypt.hash('System@Admin123', 10);
+    const initial = seedPassword();
+    const systemAdminPassword = await bcrypt.hash(initial.password, 10);
     const systemAdmin = await prisma.user.create({
       data: {
         email: 'system@parish.app',
@@ -33,7 +36,7 @@ async function seedDatabase() {
         name: 'Administrador do Sistema',
         role: UserRole.SYSTEM_ADMIN,
         isActive: true,
-        forcePasswordChange: false,
+        forcePasswordChange: true,
       },
     });
 
@@ -42,10 +45,10 @@ async function seedDatabase() {
     console.log('🔐 CREDENCIAIS DO ADMINISTRADOR DO SISTEMA');
     console.log('═══════════════════════════════════════════════════════');
     console.log(`📧 Email: ${systemAdmin.email}`);
-    console.log(`🔑 Senha: System@Admin123`);
+    console.log(`🔑 Senha: ${describeSeedPassword(initial)}`);
     console.log('═══════════════════════════════════════════════════════\n');
     console.log('📝 Próximos passos:');
-    console.log('   1. Acesse o sistema web com as credenciais acima');
+    console.log('   1. Acesse o sistema web com as credenciais acima (a troca de senha é pedida no primeiro login)');
     console.log('   2. Crie sua primeira Diocese');
     console.log('   3. Crie um usuário DIOCESAN_ADMIN e vincule à Diocese');
     console.log('   4. O DIOCESAN_ADMIN poderá criar Paróquias e Comunidades\n');

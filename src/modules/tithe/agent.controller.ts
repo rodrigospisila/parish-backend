@@ -6,7 +6,7 @@ import { RolesGuard } from '../auth/guards/roles.guard';
 import { Roles } from '../auth/decorators/roles.decorator';
 import { TitheThrottlerGuard } from './tithe-throttler.guard';
 import { PlanFeatureGuard } from '../plans/plan-feature.guard';
-import { PlanResource, RequiresFeature } from '../plans/plan.decorators';
+import { PlanResource, RequiresFeature, SkipPlanCheck } from '../plans/plan.decorators';
 import { TitheAgentService } from './agent.service';
 
 /** Modo agente (D4.2): contribuição presencial registrada na hora pela tesouraria. Recurso pago (`tithe`, nível paróquia). */
@@ -35,7 +35,9 @@ export class TitheAgentController {
     return this.service.recent(req.user);
   }
 
+  // Aberta: desfazer um lançamento errado não pode esperar a paróquia contratar o plano
   @Post('contributions/:id/undo')
+  @SkipPlanCheck()
   @PlanResource('titheIntent')
   @Throttle({ default: { limit: 20, ttl: 60_000 } })
   undo(@Param('id') id: string, @Request() req: any) {

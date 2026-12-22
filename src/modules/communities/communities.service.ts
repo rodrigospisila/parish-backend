@@ -1,4 +1,10 @@
-import { Injectable, NotFoundException, ForbiddenException, BadRequestException } from '@nestjs/common';
+import {
+  Injectable,
+  NotFoundException,
+  ForbiddenException,
+  BadRequestException,
+  ConflictException,
+} from '@nestjs/common';
 import { Prisma, UserRole } from '@prisma/client';
 import { PrismaService } from '../../database/prisma.service';
 import { CreateCommunityDto } from './dto/create-community.dto';
@@ -92,29 +98,48 @@ export class CommunitiesService {
 
     const isSystem = currentUser.role === UserRole.SYSTEM_ADMIN;
     const data: any = { ...createCommunityDto };
-    if (data.latitude != null || data.longitude != null) {
+    const comPino = data.latitude != null || data.longitude != null;
+    if (comPino) {
       assertCoordinates(data.latitude, data.longitude, isSystem);
     }
     // Precisão do pino é declarada só pela plataforma (mapa do território)
     if (!isSystem) delete data.geoPrecision;
+    // SMS sai pelo Twilio da plataforma (custo dela): só ela liga
+    if (!isSystem) delete data.smsEnabled;
+    // Pino posto à mão no cadastro: mesma derivação do applyPinChange (MANUAL,
+    // conferido por quem criou). Sem isso a comunidade nascia "Aproximada".
+    if (comPino && !isSystem) {
+      Object.assign(data, {
+        geoPrecision: 'MANUAL',
+        geoSource: data.geoSource ?? 'manual',
+        geoVerifiedAt: new Date(),
+        geoVerifiedBy: `usuario:${currentUser.id}`,
+      });
+    } else if (!comPino) {
+      delete data.geoSource;
+    }
 
-    return this.prisma.community.create({
-      data,
-      include: {
-        parish: {
-          select: {
-            id: true,
-            name: true,
-            diocese: {
-              select: {
-                id: true,
-                name: true,
-              },
-            },
-          },
+    const criada = await this.prisma.community.create({ data, include: UPDATED_INCLUDE });
+
+    if (comPino && !isSystem) {
+      await this.auditService.log({
+        actor: { id: currentUser.id, email: currentUser.email, role: currentUser.role },
+        action: 'CREATE',
+        entity: 'Community',
+        entityId: criada.id,
+        after: {
+          parishId: criada.parishId,
+          latitude: criada.latitude,
+          longitude: criada.longitude,
+          geoPrecision: criada.geoPrecision,
+          geoSource: criada.geoSource,
+          geoVerifiedBy: criada.geoVerifiedBy,
         },
-      },
-    });
+        metadata: { pin: 'posto no cadastro' },
+      });
+    }
+
+    return criada;
   }
 
   /**
@@ -234,9 +259,8 @@ export class CommunitiesService {
   }
 
   /**
-   * Detalhe da comunidade para QUALQUER usuário logado (inclusive fiel): só dados públicos. O findOne abaixo (paróquia com todas
-   * as colunas, membros com CPF/RG/endereço, eventos em rascunho) é de uso interno — a rota GET /communities/:id o expunha a
-   * qualquer fiel, junto com os segredos do provedor de pagamento da paróquia.
+   * Detalhe da comunidade para QUALQUER usuário logado (inclusive fiel): só dados públicos (select explícito). A rota
+   * GET /communities/:id já expôs a paróquia com todas as colunas, os membros com CPF/RG/endereço e os eventos em rascunho.
    */
   async findOneSafe(id: string) {
     const community = await this.prisma.community.findFirst({
@@ -261,43 +285,6 @@ export class CommunitiesService {
     return community;
   }
 
-  async findOne(id: string) {
-    const community = await this.prisma.community.findFirst({
-      where: { id, deletedAt: null },
-      include: {
-        parish: {
-          include: {
-            diocese: true,
-          },
-        },
-        members: {
-          include: {
-            user: {
-              select: {
-                id: true,
-                name: true,
-                email: true,
-              },
-            },
-          },
-        },
-        events: true,
-        _count: {
-          select: {
-            members: true,
-            events: true,
-          },
-        },
-      },
-    });
-
-    if (!community) {
-      throw new NotFoundException(`Comunidade com ID ${id} não encontrada`);
-    }
-
-    return community;
-  }
-
   async update(id: string, updateCommunityDto: UpdateCommunityDto, currentUser: CurrentUser) {
     // Negar por padrão: sem usuário não há edição (a rota sempre o injeta)
     if (!currentUser?.id) {
@@ -314,6 +301,8 @@ export class CommunitiesService {
         latitude: true,
         longitude: true,
         laySacramentRecords: true,
+        smsEnabled: true,
+        state: true,
       },
     });
     if (!community) {
@@ -369,8 +358,31 @@ export class CommunitiesService {
       throw new ForbiddenException('Só a administração da paróquia define se a comunidade registra sacramentos');
     }
 
-    // Pino: regra compartilhada com o PATCH de localização (applyPinChange)
-    const mexeuNoPino = this.applyPinChange(data, community, currentUser, { isSystem });
+    // Aviso por SMS sai pelo Twilio da plataforma (custo dela, fora do plano):
+    // só a plataforma liga ou desliga. Reenvio do mesmo valor não é mudança.
+    if (data.smsEnabled !== undefined && data.smsEnabled === community.smsEnabled) delete data.smsEnabled;
+    const mudouSms = data.smsEnabled !== undefined;
+    if (mudouSms && !isSystem) {
+      throw new ForbiddenException('O aviso por SMS é ligado pela equipe do Parish');
+    }
+
+    // A UF define o fuso dos horários (mesma regra do PATCH de localização)
+    if (data.state !== undefined && data.state === community.state) delete data.state;
+    const mudouUf = data.state !== undefined;
+    if (mudouUf && !isRoleAtLeast(currentUser.role, UserRole.PARISH_ADMIN)) {
+      throw new ForbiddenException(
+        'O estado (UF) define o fuso dos horários e só a administração da paróquia pode alterá-lo',
+      );
+    }
+
+    // Pino: regra compartilhada com o PATCH de localização (applyPinChange).
+    // A plataforma declarando MANUAL (mapa do território, "Salvar pino" sem
+    // arrastar) conferiu o pino no lugar: vale como o `confirmPin` da rota
+    // de localização (conferência registrada, fila de revisão encerrada).
+    const mexeuNoPino = this.applyPinChange(data, community, currentUser, {
+      isSystem,
+      confirm: isSystem && data.geoPrecision === 'MANUAL',
+    });
 
     const atualizada = await this.prisma.community.update({
       where: { id },
@@ -381,7 +393,7 @@ export class CommunitiesService {
     if (mexeuNoPino) await this.supersedePendingCandidates(id, currentUser.id);
 
     // Mudanças que mexem no mapa público ou no "dono" da comunidade ficam na trilha
-    if (mudouParoquia || data.status !== undefined || mexeuNoPino || mudouRegistroLeigo) {
+    if (mudouParoquia || data.status !== undefined || mexeuNoPino || mudouRegistroLeigo || mudouSms || mudouUf) {
       await this.auditService.log({
         actor: { id: currentUser.id, email: currentUser.email, role: currentUser.role },
         action: 'UPDATE',
@@ -393,6 +405,8 @@ export class CommunitiesService {
           latitude: community.latitude,
           longitude: community.longitude,
           laySacramentRecords: community.laySacramentRecords,
+          smsEnabled: community.smsEnabled,
+          state: community.state,
         },
         after: {
           parishId: atualizada.parishId,
@@ -400,6 +414,8 @@ export class CommunitiesService {
           latitude: atualizada.latitude,
           longitude: atualizada.longitude,
           laySacramentRecords: atualizada.laySacramentRecords,
+          smsEnabled: atualizada.smsEnabled,
+          state: atualizada.state,
         },
       });
     }
@@ -633,7 +649,18 @@ export class CommunitiesService {
   }
 
   async remove(id: string, currentUser: CurrentUser) {
-    await this.findOne(id);
+    const community = await this.prisma.community.findFirst({
+      where: { id, deletedAt: null },
+      select: {
+        id: true,
+        communityPlan: {
+          select: { status: true, billingAccountId: true, billingAccount: { select: { status: true } } },
+        },
+      },
+    });
+    if (!community) {
+      throw new NotFoundException(`Comunidade com ID ${id} não encontrada`);
+    }
 
     // Validar permissão para excluir esta comunidade (negar por padrão: sem usuário não arquiva)
     const canManage = currentUser?.id
@@ -641,6 +668,18 @@ export class CommunitiesService {
       : false;
     if (!canManage) {
       throw new ForbiddenException('Você não tem permissão para excluir esta comunidade');
+    }
+
+    // Comunidade arquivada some de "Meu plano" e não entra numa nova contratação:
+    // se ainda está na assinatura, a cobrança seguiria sem a paróquia conseguir
+    // tirá-la. Primeiro sai da contratação, depois arquiva.
+    const plan = community.communityPlan;
+    const accountAlive = ['PENDING', 'ACTIVE', 'PAST_DUE'].includes(plan?.billingAccount?.status ?? '');
+    const planPaying = ['TRIAL', 'ACTIVE', 'PAST_DUE'].includes(plan?.status ?? '');
+    if (plan?.billingAccountId && (accountAlive || planPaying)) {
+      throw new ConflictException(
+        'Esta comunidade está na assinatura do Parish. Tire-a da contratação em Meu plano antes de arquivar.',
+      );
     }
 
     // Soft delete (arquivamento): NUNCA excluir fisicamente — o cascade

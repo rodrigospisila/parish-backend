@@ -32,6 +32,13 @@ describe('ClergyMessagesService (Palavra do Pastor)', () => {
       memberCommunity: { findMany: jest.fn().mockResolvedValue([]) },
       pastoralMember: { findMany: jest.fn().mockResolvedValue([]) },
       user: { findMany: jest.fn().mockResolvedValue([]), findUnique: jest.fn().mockResolvedValue({ clergyTitle: null }) },
+      auditLog: {
+        count: jest.fn().mockResolvedValue(0),
+        create: jest.fn().mockResolvedValue({ id: 'audit-1' }),
+        update: jest.fn().mockResolvedValue({}),
+      },
+      $queryRaw: jest.fn().mockResolvedValue([]),
+      $transaction: jest.fn(async (cb: any) => cb(prisma)),
     };
     hierarchy = { isCommunityInScope: jest.fn().mockResolvedValue(true) };
     notifications = { notifyUsers: jest.fn().mockResolvedValue(undefined) };
@@ -134,7 +141,31 @@ describe('ClergyMessagesService (Palavra do Pastor)', () => {
       expect.any(String),
       'Reunião',
       expect.objectContaining({ clergyMessageId: 'msg1' }),
+      { bulk: true },
     );
+  });
+
+  it('BESC-08: aviso à pastoral entra no teto diário de avisos (trilha reservada antes do envio)', async () => {
+    prisma.communityPastoral.findFirst.mockResolvedValue({ id: 'cp1', communityId: 'c1' });
+    prisma.auditLog.count.mockResolvedValueOnce(5).mockResolvedValueOnce(0);
+
+    await expect(
+      service.create(
+        { title: 'Reunião', body: 'x', audience: ClergyMessageAudience.PASTORAL, communityPastoralId: 'cp1' },
+        priest,
+      ),
+    ).rejects.toBeInstanceOf(BadRequestException);
+    expect(prisma.clergyMessage.create).not.toHaveBeenCalled();
+  });
+
+  it('BESC-12: link de vídeo só https', async () => {
+    await expect(
+      service.create(
+        { title: 'Vídeo', videoUrl: 'javascript:alert(1)', audience: ClergyMessageAudience.PARISH, parishId: 'p1' },
+        priest,
+      ),
+    ).rejects.toBeInstanceOf(BadRequestException);
+    expect(prisma.clergyMessage.create).not.toHaveBeenCalled();
   });
 
   it('feed alcança comunidade/paróquia/diocese e mensagens direcionadas ao membro', async () => {
@@ -221,6 +252,26 @@ describe('ClergyMessagesService (Palavra do Pastor)', () => {
       await service.remove('msg1', { id: 'u-sys', role: UserRole.SYSTEM_ADMIN } as any);
 
       expect(prisma.clergyMessage.update).toHaveBeenCalled();
+    });
+  });
+
+  describe('update (WPAS-14)', () => {
+    it('só o autor edita; ninguém é avisado de novo', async () => {
+      prisma.clergyMessage.findFirst.mockResolvedValue({ id: 'msg1', senderUserId: 'u-padre', body: 'texto', videoUrl: null });
+      await expect(service.update('msg1', { title: 'Novo' }, bishop)).rejects.toBeInstanceOf(ForbiddenException);
+      expect(prisma.clergyMessage.update).not.toHaveBeenCalled();
+
+      prisma.clergyMessage.update.mockResolvedValue({ id: 'msg1', senderClergyTitle: null });
+      await service.update('msg1', { title: ' Novo título ' }, priest);
+      expect(prisma.clergyMessage.update.mock.calls[0][0].data).toEqual({ title: 'Novo título' });
+      expect(notifications.notifyUsers).not.toHaveBeenCalled();
+    });
+
+    it('tirar o texto de mensagem sem vídeo → 400; vídeo só https', async () => {
+      prisma.clergyMessage.findFirst.mockResolvedValue({ id: 'msg1', senderUserId: 'u-padre', body: 'texto', videoUrl: null });
+      await expect(service.update('msg1', { body: '' }, priest)).rejects.toBeInstanceOf(BadRequestException);
+      await expect(service.update('msg1', { videoUrl: 'http://x.example/v' }, priest)).rejects.toBeInstanceOf(BadRequestException);
+      expect(prisma.clergyMessage.update).not.toHaveBeenCalled();
     });
   });
 });

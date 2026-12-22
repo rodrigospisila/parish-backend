@@ -2,8 +2,7 @@ import { Module } from '@nestjs/common';
 import { ConfigModule } from '@nestjs/config';
 import { ScheduleModule } from '@nestjs/schedule';
 import { ThrottlerModule } from '@nestjs/throttler';
-import { APP_FILTER, APP_GUARD, APP_PIPE } from '@nestjs/core';
-import { ValidationPipe } from '@nestjs/common';
+import { APP_FILTER, APP_GUARD } from '@nestjs/core';
 import { AppController } from './app.controller';
 import { AppService } from './app.service';
 import { PrismaModule } from './database/prisma.module';
@@ -127,10 +126,8 @@ import { AllExceptionsFilter } from './common/filters/all-exceptions.filter';
   controllers: [AppController],
   providers: [
     AppService,
-    {
-      provide: APP_PIPE,
-      useClass: ValidationPipe,
-    },
+    // Validação dos corpos: só o ValidationPipe do main.ts (whitelist +
+    // transform). O APP_PIPE sem opções que havia aqui validava tudo de novo.
     // Antes era opt-in por rota: login, cadastro, SMS e recuperação de senha ficavam sem limite (A12)
     {
       provide: APP_GUARD,

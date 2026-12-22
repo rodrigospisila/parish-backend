@@ -160,8 +160,9 @@ export class TitheController {
     @Query('status') status?: string,
     @Query('communityId') communityId?: string,
     @Query('referenceMonth') referenceMonth?: string,
+    @Query('q') q?: string,
   ) {
-    return this.service.listIntents(req.user, { status, communityId, referenceMonth });
+    return this.service.listIntents(req.user, { status, communityId, referenceMonth, q });
   }
 
   @Post('intents/:id/confirm')

@@ -1,5 +1,5 @@
 import { Injectable } from '@nestjs/common';
-import { BillingCycle, CommunityPlanStatus, LeadStatus, ParishClaimStatus } from '@prisma/client';
+import { BillingCycle, CommunityPlanStatus, LeadStatus, ParishClaimStatus, SuggestionStatus } from '@prisma/client';
 import { PrismaService } from '../../database/prisma.service';
 import { isPeriodOverdue, monthlyEquivalentCents } from '../plans/plan-rules';
 import { tierPrice } from '../plans/plan-transitions';
@@ -9,11 +9,29 @@ const DAY_MS = 86_400_000;
 /** Jobs sem execução nesta janela não aparecem (evita varrer o histórico inteiro de job_runs). */
 export const JOBS_LOOKBACK_DAYS = 30;
 
-export interface PlatformOverview {
-  parishesManaged: number;
+export interface PlatformPending {
   claimsPending: number;
   leadsNew: number;
-  plans: { trial: number; active: number; pastDue: number; suspended: number };
+  /** Sugestões de fiéis (horário, endereço, pino) ainda não vistas */
+  suggestionsPending: number;
+}
+
+export interface PlatformOverview extends PlatformPending {
+  parishesManaged: number;
+  plans: {
+    trial: number;
+    /** Todo ACTIVE (pagantes + piloto/cortesia) */
+    active: number;
+    /** Só PAST_DUE (a rotina das 4h30 ainda não marcou os ACTIVE vencidos) */
+    pastDue: number;
+    suspended: number;
+    /** ACTIVE com preço efetivo > 0 — as comunidades que de fato pagam (mesma regra do resumo de planos) */
+    activePaying: number;
+    /** ACTIVE com preço 0: piloto e cortesia */
+    activeCourtesy: number;
+    /** Em atraso de verdade: PAST_DUE + ACTIVE com o período vencido (= periodOverdue do resumo de planos) */
+    periodOverdue: number;
+  };
   mrrCents: number;
   trialsEndingIn7d: number;
   usage7d: { name: string; count: number; uniques: number }[];
@@ -26,7 +44,16 @@ export interface PlatformOverview {
     lastError: string | null;
     errors24h: number;
   }[];
-  enforcement30d: { total: number; byKind: { kind: string; mode: string; count: number }[] };
+  enforcement30d: {
+    total: number;
+    byKind: { kind: string; mode: string; count: number }[];
+    /**
+     * Só os bloqueios de plano (PLAN_FEATURE + PLAN_MEMBER_LIMIT), por modo:
+     * `on` = barrados de fato; `log` = só registrados. Aceite dos termos e troca
+     * de senha ficam fora (estão em byKind).
+     */
+    plan: { on: number; log: number };
+  };
 }
 
 /**
@@ -46,16 +73,12 @@ export class PlatformOverviewService {
 
   async overview(): Promise<PlatformOverview> {
     const now = this.now();
-    const [parishesManaged, claimsPending, leadsNew, plans, mrrCents, trialsEndingIn7d, usage7d, jobs, enforcement30d] =
+    const [parishesManaged, pending, counts, money, trialsEndingIn7d, usage7d, jobs, enforcement30d] =
       await Promise.all([
         this.prisma.parish.count({ where: { managedAt: { not: null } } }),
-        // PENDING e VERIFIED aguardam a aprovação do SYSTEM_ADMIN
-        this.prisma.parishClaim.count({
-          where: { status: { in: [ParishClaimStatus.PENDING, ParishClaimStatus.VERIFIED] } },
-        }),
-        this.prisma.lead.count({ where: { status: LeadStatus.NEW } }),
+        this.pending(),
         this.planCounts(),
-        this.mrr(now),
+        this.planMoney(now),
         this.prisma.communityPlan.count({
           where: { status: CommunityPlanStatus.TRIAL, trialEndsAt: { gt: now, lte: new Date(now.getTime() + 7 * DAY_MS) } },
         }),
@@ -63,7 +86,26 @@ export class PlatformOverviewService {
         this.jobs(now),
         this.enforcement(now),
       ]);
-    return { parishesManaged, claimsPending, leadsNew, plans, mrrCents, trialsEndingIn7d, usage7d, jobs, enforcement30d };
+    const { mrrCents, ...split } = money;
+    const plans = { ...counts, ...split };
+    return { parishesManaged, ...pending, plans, mrrCents, trialsEndingIn7d, usage7d, jobs, enforcement30d };
+  }
+
+  /**
+   * O que aguarda o SYSTEM_ADMIN (BENT-02): contadores leves para o menu do
+   * painel mostrar ao lado de Reivindicações, Leads e Sugestões — sem SMTP e
+   * sem o app, é por aqui que o dono vê que chegou pedido.
+   */
+  async pending(): Promise<PlatformPending> {
+    const [claimsPending, leadsNew, suggestionsPending] = await Promise.all([
+      // PENDING e VERIFIED aguardam a aprovação do SYSTEM_ADMIN
+      this.prisma.parishClaim.count({
+        where: { status: { in: [ParishClaimStatus.PENDING, ParishClaimStatus.VERIFIED] } },
+      }),
+      this.prisma.lead.count({ where: { status: LeadStatus.NEW } }),
+      this.prisma.communitySuggestion.count({ where: { status: SuggestionStatus.PENDING } }),
+    ]);
+    return { claimsPending, leadsNew, suggestionsPending };
   }
 
   private async planCounts() {
@@ -78,13 +120,15 @@ export class PlatformOverviewService {
   }
 
   /**
-   * MRR = soma do equivalente mensal dos planos ACTIVE com o período em dia
-   * (mesma regra do resumo de planos): `priceCents` combinado ou, sem ele, o
-   * preço da faixa no ciclo; anual ÷ 12; piloto com priceCents 0 entra como 0.
+   * Mesmas regras do resumo de planos (PlatformPlansService.summary):
+   * - MRR = soma do equivalente mensal dos ACTIVE com o período em dia:
+   *   `priceCents` combinado ou, sem ele, o preço da faixa no ciclo; anual ÷ 12;
+   * - ACTIVE com preço > 0 é pagante; com preço 0 é piloto/cortesia (WPLA-08);
+   * - em atraso = PAST_DUE + ACTIVE com o período vencido (WPLA-12).
    */
-  private async mrr(now: Date): Promise<number> {
-    const active = await this.prisma.communityPlan.findMany({
-      where: { status: CommunityPlanStatus.ACTIVE },
+  private async planMoney(now: Date) {
+    const plans = await this.prisma.communityPlan.findMany({
+      where: { status: { in: [CommunityPlanStatus.ACTIVE, CommunityPlanStatus.PAST_DUE] } },
       select: {
         status: true,
         priceCents: true,
@@ -93,14 +137,24 @@ export class PlatformOverviewService {
         tier: { select: { monthlyPriceCents: true, yearlyPriceCents: true } },
       },
     });
-    let total = 0;
-    for (const plan of active) {
-      if (isPeriodOverdue(plan, now)) continue;
+    let mrrCents = 0;
+    let activePaying = 0;
+    let activeCourtesy = 0;
+    let periodOverdue = 0;
+    for (const plan of plans) {
       const cycle = plan.billingCycle ?? BillingCycle.MONTHLY;
       const price = plan.priceCents ?? (plan.tier ? tierPrice(plan.tier, cycle) : 0);
-      total += monthlyEquivalentCents(price, cycle);
+      if (plan.status === CommunityPlanStatus.ACTIVE) {
+        if (price > 0) activePaying += 1;
+        else activeCourtesy += 1;
+      }
+      if (plan.status === CommunityPlanStatus.ACTIVE && !isPeriodOverdue(plan, now)) {
+        mrrCents += monthlyEquivalentCents(price, cycle);
+      } else {
+        periodOverdue += 1;
+      }
     }
-    return total;
+    return { mrrCents, activePaying, activeCourtesy, periodOverdue };
   }
 
   /** Última execução de cada job (JobRun gravado pelo runExclusiveJob) + erros nas últimas 24 h. */
@@ -170,6 +224,12 @@ export class PlatformOverviewService {
     const byKind = grouped
       .map((g) => ({ kind: g.kind, mode: g.mode, count: g._sum.count ?? 0 }))
       .sort((a, b) => b.count - a.count || a.kind.localeCompare(b.kind));
-    return { total: byKind.reduce((sum, row) => sum + row.count, 0), byKind };
+    const plan = { on: 0, log: 0 };
+    for (const row of byKind) {
+      if (!row.kind.startsWith('PLAN_')) continue;
+      if (row.mode === 'on') plan.on += row.count;
+      else plan.log += row.count;
+    }
+    return { total: byKind.reduce((sum, row) => sum + row.count, 0), byKind, plan };
   }
 }

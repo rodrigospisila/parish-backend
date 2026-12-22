@@ -287,7 +287,7 @@ describe('Fase 2 — Sacramentos, Relatórios e Cadastro (e2e)', () => {
       expect(res.body[0].reasons.join(' ')).toContain('telefone');
     });
 
-    it('importa membros em massa, pulando duplicados por e-mail', async () => {
+    it('importa membros em massa, pulando quem já existe (mesmo e-mail e mesmo nome)', async () => {
       await prisma.member.create({
         data: { fullName: 'Existente', email: 'existe@test.com', communityId: communityAId, status: 'ACTIVE' },
       });
@@ -299,13 +299,15 @@ describe('Fase 2 — Sacramentos, Relatórios e Cadastro (e2e)', () => {
           communityId: communityAId,
           rows: [
             { fullName: 'Novo Um', email: 'novo1@test.com' },
-            { fullName: 'Já Existe', email: 'existe@test.com' },
+            { fullName: 'Existente', email: 'existe@test.com' },
+            // família que divide o e-mail: nome diferente não é duplicado
+            { fullName: 'Filho do Existente', email: 'existe@test.com' },
             { nome: '' },
           ],
         })
         .expect(201);
 
-      expect(res.body.imported).toBe(1);
+      expect(res.body.imported).toBe(2);
       expect(res.body.skipped).toBe(1);
       expect(res.body.errors.length).toBe(1);
     });

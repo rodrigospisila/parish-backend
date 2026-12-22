@@ -1,4 +1,4 @@
-import { Injectable, Logger, ServiceUnavailableException } from '@nestjs/common';
+import { BadRequestException, Injectable, Logger, ServiceUnavailableException } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { createHmac, timingSafeEqual } from 'crypto';
 import { isProductionEnv, maskPhone, normalizeBrazilianPhone } from './log-mask';
@@ -6,6 +6,14 @@ import { isProductionEnv, maskPhone, normalizeBrazilianPhone } from './log-mask'
 const twilio = require('twilio') as (sid: string, token: string) => {
   messages: { create(opts: { body?: string; from: string; to: string; contentSid?: string; contentVariables?: string }): Promise<unknown> };
 };
+
+/**
+ * Códigos do Twilio para número que não recebe SMS (inválido, fixo, região não
+ * liberada, descadastrado): erro do usuário (400), não indisponibilidade.
+ */
+const TWILIO_BAD_NUMBER_CODES = new Set([21211, 21214, 21217, 21408, 21610, 21612, 21614]);
+const SMS_WINDOW_MS = 24 * 60 * 60 * 1000;
+const DEFAULT_SMS_DAILY_LIMIT = 500;
 
 /**
  * Servico compartilhado de mensageria (SMS via Twilio).
@@ -22,8 +30,13 @@ export class MessagingService {
   /** Templates aprovados (Content SID) para mensagens iniciadas pela paróquia fora da janela de 24h */
   private readonly whatsappContentSid: string | undefined;
   private readonly whatsappContentSids: Record<string, string | undefined> = {};
+  private readonly smsDailyLimit: number;
+  private smsWindowStartedAt = 0;
+  private smsSentInWindow = 0;
 
   constructor(private readonly configService: ConfigService) {
+    const dailyLimit = Number(this.configService.get<string>('SMS_DAILY_LIMIT'));
+    this.smsDailyLimit = Number.isFinite(dailyLimit) && dailyLimit > 0 ? Math.floor(dailyLimit) : DEFAULT_SMS_DAILY_LIMIT;
     const accountSid = this.configService.get<string>('TWILIO_ACCOUNT_SID');
     const authToken = this.configService.get<string>('TWILIO_AUTH_TOKEN');
     this.authToken = authToken;
@@ -116,11 +129,42 @@ export class MessagingService {
       return;
     }
 
-    await this.twilioClient!.messages.create({
-      body,
-      from: this.fromNumber!,
-      to,
-    });
+    this.reserveDailySms();
+    try {
+      await this.twilioClient!.messages.create({
+        body,
+        from: this.fromNumber!,
+        to,
+      });
+    } catch (error) {
+      const code = Number((error as { code?: unknown })?.code);
+      this.logger.warn(`Twilio recusou o SMS para ${maskPhone(to)} (código ${Number.isFinite(code) ? code : '-'})`);
+      if (TWILIO_BAD_NUMBER_CODES.has(code)) {
+        throw new BadRequestException('Não foi possível enviar o SMS para este número. Confira o DDD e o número.');
+      }
+      throw new ServiceUnavailableException('Envio de SMS indisponível no momento. Tente mais tarde.');
+    }
+  }
+
+  /**
+   * Teto diário dos SMS de código (OTP do cadastro e reivindicação): cada
+   * número novo gera um SMS pago, e o limite por IP não segura robô com vários
+   * IPs. Janela de 24 h em memória (uma instância); aviso no log a 80%.
+   */
+  private reserveDailySms(): void {
+    const now = Date.now();
+    if (now - this.smsWindowStartedAt >= SMS_WINDOW_MS) {
+      this.smsWindowStartedAt = now;
+      this.smsSentInWindow = 0;
+    }
+    if (this.smsSentInWindow >= this.smsDailyLimit) {
+      this.logger.error(`Teto diário de SMS atingido (${this.smsDailyLimit}, SMS_DAILY_LIMIT) — envio recusado`);
+      throw new ServiceUnavailableException('Envio de SMS indisponível no momento. Tente mais tarde.');
+    }
+    this.smsSentInWindow += 1;
+    if (this.smsSentInWindow === Math.ceil(this.smsDailyLimit * 0.8)) {
+      this.logger.warn(`SMS de código: ${this.smsSentInWindow} de ${this.smsDailyLimit} nas últimas 24 h (SMS_DAILY_LIMIT)`);
+    }
   }
 
   /**

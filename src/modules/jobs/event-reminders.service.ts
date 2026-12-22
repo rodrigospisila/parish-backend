@@ -97,6 +97,8 @@ export class EventRemindersService {
         'Lembrete de evento',
         `Amanhã: "${event.title}" em ${dateLabel}${event.location ? ` — ${event.location}` : ''}.`,
         { eventId: event.id },
+        // Lembrete a todos os inscritos: sem SMS pago (B8)
+        { bulk: true },
       );
       sent += userIds.length;
     }

@@ -6,7 +6,7 @@ import {
 } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import axios from 'axios';
-import { parseYmd, todayYmd } from '../../common/schedule-time';
+import { addDaysYmd, parseYmd, todayYmd } from '../../common/schedule-time';
 
 export interface LiturgyReading {
   title: string;
@@ -31,6 +31,13 @@ const REQUEST_TIMEOUT_MS = 10_000;
  * cada abertura do app esperava os 10 s do timeout de novo (R3#50).
  */
 const FAILURE_TTL_MS = 5 * 60 * 1000;
+/**
+ * A rota é pública: só datas perto de hoje vão à API de terceiros (um robô
+ * percorrendo séculos martelava a API e enchia a memória). O cache tem teto
+ * (LRU) e guarda a entrada vencida para servir quando a API cair.
+ */
+const MAX_DAYS_FROM_TODAY = 400;
+const MAX_CACHE_ENTRIES = 800;
 
 /**
  * Liturgia diária (API pública liturgia.up.railway.app).
@@ -45,6 +52,8 @@ export class LiturgyService {
   private readonly apiUrl: string;
   private readonly cache = new Map<string, { data: LiturgyData; expiresAt: number }>();
   private readonly failures = new Map<string, { message: string; expiresAt: number }>();
+  /** Uma busca por data de cada vez: na virada do dia, os acessos simultâneos esperam a mesma. */
+  private readonly inFlight = new Map<string, Promise<LiturgyData>>();
 
   constructor(private readonly configService: ConfigService) {
     this.apiUrl = (
@@ -63,18 +72,47 @@ export class LiturgyService {
 
   async getLiturgyByDate(date: string): Promise<LiturgyData> {
     const day = LiturgyService.assertValidDate(date);
+    const today = todayYmd();
+    if (day < addDaysYmd(today, -MAX_DAYS_FROM_TODAY) || day > addDaysYmd(today, MAX_DAYS_FROM_TODAY)) {
+      throw new BadRequestException('Liturgia disponível só para datas até um ano antes ou depois de hoje');
+    }
 
     const cached = this.cache.get(day);
     if (cached && cached.expiresAt > Date.now()) {
-      this.logger.log(`Liturgia do dia ${day} retornada do cache`);
+      this.touch(day, cached);
       return cached.data;
     }
 
     const failed = this.failures.get(day);
     if (failed && failed.expiresAt > Date.now()) {
+      if (cached) return cached.data;
       throw new ServiceUnavailableException(failed.message);
     }
 
+    const running = this.inFlight.get(day);
+    if (running) return running;
+
+    const request = this.fetchLiturgy(day)
+      .catch((error) => {
+        // API fora: a última liturgia boa daquela data vale mais que um 503
+        if (cached) {
+          this.logger.warn(`Liturgia do dia ${day} servida do cache vencido (API indisponível)`);
+          return cached.data;
+        }
+        throw error;
+      })
+      .finally(() => this.inFlight.delete(day));
+    this.inFlight.set(day, request);
+    return request;
+  }
+
+  /** Marca a data como usada agora (fim da fila do LRU). */
+  private touch(day: string, entry: { data: LiturgyData; expiresAt: number }) {
+    this.cache.delete(day);
+    this.cache.set(day, entry);
+  }
+
+  private async fetchLiturgy(day: string): Promise<LiturgyData> {
     const [year, month, dayOfMonth] = day.split('-');
     try {
       const response = await axios.get(`${this.apiUrl}/`, {
@@ -92,7 +130,11 @@ export class LiturgyService {
         this.logger.warn(`API de liturgia respondeu sem tempo litúrgico/cor para ${day}`);
         throw new ServiceUnavailableException('Liturgia indisponível para esta data no momento');
       }
-      this.cache.set(day, { data: liturgyData, expiresAt: Date.now() + CACHE_TTL_MS });
+      this.touch(day, { data: liturgyData, expiresAt: Date.now() + CACHE_TTL_MS });
+      if (this.cache.size > MAX_CACHE_ENTRIES) {
+        const oldest = this.cache.keys().next().value;
+        if (oldest !== undefined) this.cache.delete(oldest);
+      }
       this.failures.delete(day);
       this.logger.log(`Liturgia do dia ${day} obtida da API`);
       return liturgyData;
@@ -181,21 +223,5 @@ export class LiturgyService {
           }
         : undefined,
     };
-  }
-
-  // Limpar cache antigo (pode ser chamado periodicamente)
-  clearExpiredCache() {
-    const now = Date.now();
-    for (const [key, value] of this.cache.entries()) {
-      if (value.expiresAt < now) {
-        this.cache.delete(key);
-      }
-    }
-    for (const [key, value] of this.failures.entries()) {
-      if (value.expiresAt < now) {
-        this.failures.delete(key);
-      }
-    }
-    this.logger.log('Cache de liturgias expirado foi limpo');
   }
 }

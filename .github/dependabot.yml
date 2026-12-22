@@ -1,0 +1,10 @@
+# Só atualizações de SEGURANÇA (INFR-03): open-pull-requests-limit 0 desliga os
+# PRs de versão comum; os de segurança continuam saindo quando "Dependabot
+# security updates" estiver ligado em Settings → Code security do repositório.
+version: 2
+updates:
+  - package-ecosystem: npm
+    directory: /
+    schedule:
+      interval: weekly
+    open-pull-requests-limit: 0

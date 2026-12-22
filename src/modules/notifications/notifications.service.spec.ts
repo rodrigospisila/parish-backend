@@ -79,8 +79,19 @@ describe('NotificationsService', () => {
 
       expect(prisma.user.update).toHaveBeenCalledWith({
         where: { id: 'user-1' },
-        data: { pushToken: 'expo-token-abc', pushTokenUpdatedAt: expect.any(Date) },
+        data: { pushToken: 'expo-token-abc', pushTokenUpdatedAt: expect.any(Date), pushPlatform: null },
       });
+    });
+
+    it('guarda o sistema do aparelho quando o app informa (só ios/android)', async () => {
+      await service.registerPushToken('user-1', 'expo-token-abc', 'iOS');
+      expect(prisma.user.update).toHaveBeenLastCalledWith(
+        expect.objectContaining({ data: expect.objectContaining({ pushPlatform: 'ios' }) }),
+      );
+      await service.registerPushToken('user-1', 'expo-token-abc', 'windows');
+      expect(prisma.user.update).toHaveBeenLastCalledWith(
+        expect.objectContaining({ data: expect.objectContaining({ pushPlatform: null }) }),
+      );
     });
 
     it('aceita null para limpar o token (logout)', async () => {
@@ -88,7 +99,7 @@ describe('NotificationsService', () => {
 
       expect(prisma.user.update).toHaveBeenCalledWith({
         where: { id: 'user-1' },
-        data: { pushToken: null, pushTokenUpdatedAt: expect.any(Date) },
+        data: { pushToken: null, pushTokenUpdatedAt: expect.any(Date), pushPlatform: null },
       });
     });
   });
@@ -213,6 +224,24 @@ describe('NotificationsService', () => {
       expect(messagingService.trySendSms).toHaveBeenCalledWith('+5541988887777', 'Lembrete: Corpo');
     });
 
+    it('aviso da plataforma ao SYSTEM_ADMIN sem app chega por SMS mesmo sem comunidade (JORN-10)', async () => {
+      messagingService.smsConfigured = true;
+      prisma.user.findUnique.mockResolvedValue({ pushToken: null, role: 'SYSTEM_ADMIN', phone: '41977776666', member: null });
+
+      await service.notifyUser('admin-1', 'TEAM_BROADCAST', 'Nova reivindicação', 'Corpo', undefined, { bulk: false });
+
+      expect(messagingService.trySendSms).toHaveBeenCalledWith('+5541977776666', 'Nova reivindicação: Corpo');
+    });
+
+    it('SYSTEM_ADMIN em aviso em massa (bulk) continua sem SMS', async () => {
+      messagingService.smsConfigured = true;
+      prisma.user.findUnique.mockResolvedValue({ pushToken: null, role: 'SYSTEM_ADMIN', phone: '41977776666', member: null });
+
+      await service.notifyUser('admin-1', 'TEAM_BROADCAST', 'Aviso', 'Corpo', undefined, { bulk: true });
+
+      expect(messagingService.trySendSms).not.toHaveBeenCalled();
+    });
+
     it('prefere o push quando o usuario tem pushToken (sem SMS)', async () => {
       messagingService.smsConfigured = true;
       prisma.user.findUnique.mockResolvedValue({ ...userWithSmsCommunity, pushToken: 'expo-token' });
@@ -234,7 +263,7 @@ describe('NotificationsService', () => {
       });
       expect(prisma.user.update).toHaveBeenCalledWith({
         where: { id: 'user-b' },
-        data: { pushToken: 'ExponentPushToken[abc]', pushTokenUpdatedAt: expect.any(Date) },
+        data: { pushToken: 'ExponentPushToken[abc]', pushTokenUpdatedAt: expect.any(Date), pushPlatform: null },
       });
     });
 
@@ -244,7 +273,36 @@ describe('NotificationsService', () => {
       expect(prisma.user.updateMany).not.toHaveBeenCalled();
       expect(prisma.user.update).toHaveBeenCalledWith({
         where: { id: 'user-b' },
-        data: { pushToken: null, pushTokenUpdatedAt: expect.any(Date) },
+        data: { pushToken: null, pushTokenUpdatedAt: expect.any(Date), pushPlatform: null },
+      });
+    });
+
+    it('aviso essencial passa pelo opt-out de comunicações (LGPD-08); o comum não', async () => {
+      consentsService.allowsNonEssentialComms.mockResolvedValue(false);
+      prisma.user.findUnique.mockResolvedValue({ pushToken: null });
+      prisma.notification.create.mockResolvedValue({ id: 'notif-1' });
+
+      await expect(service.notifyUser('user-1', NotificationType.NEWS, 'T', 'B')).resolves.toBeNull();
+      expect(prisma.notification.create).not.toHaveBeenCalled();
+
+      await service.notifyUser('user-1', NotificationType.URGENT_NOTICE, 'Novo acesso', 'B', undefined, { essential: true });
+      expect(prisma.notification.create).toHaveBeenCalledTimes(1);
+    });
+
+    it('dízimo não vai por push a iPhone (TITHE_HIDDEN no app); grava a turma em coluna própria', async () => {
+      prisma.user.findUnique.mockResolvedValue({ pushToken: 'ExponentPushToken[x]', pushPlatform: 'ios', email: null });
+      prisma.notification.create.mockResolvedValue({ id: 'notif-1' });
+
+      await service.notifyUser('user-1', NotificationType.TITHE, 'Pix confirmado', 'Corpo');
+      expect(prisma.notificationOutbox.create).not.toHaveBeenCalled();
+
+      prisma.user.findUnique.mockResolvedValue({ pushToken: 'ExponentPushToken[x]', pushPlatform: 'android', email: null });
+      await service.notifyUser('user-1', NotificationType.TITHE, 'Pix confirmado', 'Corpo');
+      expect(prisma.notificationOutbox.create).toHaveBeenCalledTimes(1);
+
+      await service.notifyUser('user-1', NotificationType.CATECHESIS, 'Aviso', 'Corpo', { classId: 'turma-1', kind: 'message' });
+      expect(prisma.notification.create).toHaveBeenLastCalledWith({
+        data: expect.objectContaining({ classId: 'turma-1' }),
       });
     });
 
@@ -326,8 +384,8 @@ describe('NotificationsService', () => {
     it('notifyUsers repassa o skipFallback a cada destinatário', async () => {
       const spy = jest.spyOn(service, 'notifyUser').mockResolvedValue(null);
       await service.notifyUsers(['a', 'b'], NotificationType.URGENT_NOTICE, 'T', 'B', undefined, { skipFallback: true });
-      expect(spy).toHaveBeenCalledWith('a', NotificationType.URGENT_NOTICE, 'T', 'B', undefined, { skipFallback: true });
-      expect(spy).toHaveBeenCalledWith('b', NotificationType.URGENT_NOTICE, 'T', 'B', undefined, { skipFallback: true });
+      expect(spy).toHaveBeenCalledWith('a', NotificationType.URGENT_NOTICE, 'T', 'B', undefined, { skipFallback: true, bulk: false });
+      expect(spy).toHaveBeenCalledWith('b', NotificationType.URGENT_NOTICE, 'T', 'B', undefined, { skipFallback: true, bulk: false });
     });
   });
 
@@ -375,8 +433,8 @@ describe('NotificationsService', () => {
       await service.notifyUsers(['user-1', 'user-2', 'user-1'], 'SCHEDULE_CANCELLED', 'Titulo', 'Corpo');
 
       expect(spy).toHaveBeenCalledTimes(2);
-      expect(spy).toHaveBeenCalledWith('user-1', 'SCHEDULE_CANCELLED', 'Titulo', 'Corpo', undefined, {});
-      expect(spy).toHaveBeenCalledWith('user-2', 'SCHEDULE_CANCELLED', 'Titulo', 'Corpo', undefined, {});
+      expect(spy).toHaveBeenCalledWith('user-1', 'SCHEDULE_CANCELLED', 'Titulo', 'Corpo', undefined, { bulk: false });
+      expect(spy).toHaveBeenCalledWith('user-2', 'SCHEDULE_CANCELLED', 'Titulo', 'Corpo', undefined, { bulk: false });
     });
 
     it('concorrência limitada: no máximo 10 destinatários ao mesmo tempo (eng-qualidade-02)', async () => {
@@ -403,6 +461,30 @@ describe('NotificationsService', () => {
       await service.notifyUsers(['user-1'], 'TEAM_BROADCAST', 'Aviso', 'Corpo', { x: 1 }, { bulk: true });
 
       expect(spy).toHaveBeenCalledWith('user-1', 'TEAM_BROADCAST', 'Aviso', 'Corpo', { x: 1 }, { bulk: true });
+    });
+
+    it('difusão sem opção (mais de 5 destinatários) vira bulk: sem SMS pago para cada fiel (B8)', async () => {
+      const spy = jest.spyOn(service, 'notifyUser').mockResolvedValue(null);
+      const ids = Array.from({ length: 6 }, (_, i) => `user-${i}`);
+
+      await service.notifyUsers(ids, 'NEWS', 'T', 'B');
+      expect(spy).toHaveBeenCalledWith('user-0', 'NEWS', 'T', 'B', undefined, { bulk: true });
+
+      spy.mockClear();
+      await service.notifyUsers(ids, 'NEWS', 'T', 'B', undefined, { bulk: false });
+      expect(spy).toHaveBeenCalledWith('user-0', 'NEWS', 'T', 'B', undefined, { bulk: false });
+    });
+
+    it('aviso operacional para muitos destinatários continua com SMS (escala cancelada, catequese)', async () => {
+      const spy = jest.spyOn(service, 'notifyUser').mockResolvedValue(null);
+      const ids = Array.from({ length: 12 }, (_, i) => `user-${i}`);
+
+      await service.notifyUsers(ids, 'SCHEDULE_CANCELLED', 'T', 'B');
+      expect(spy).toHaveBeenCalledWith('user-0', 'SCHEDULE_CANCELLED', 'T', 'B', undefined, { bulk: false });
+
+      spy.mockClear();
+      await service.notifyUsers(ids, 'CATECHESIS' as any, 'T', 'B');
+      expect(spy).toHaveBeenCalledWith('user-0', 'CATECHESIS', 'T', 'B', undefined, { bulk: false });
     });
   });
 });

@@ -1,5 +1,5 @@
 import { BadRequestException, ForbiddenException, Inject, Injectable, NotFoundException, Optional, forwardRef } from '@nestjs/common';
-import { NotificationType, TransactionType, UserRole } from '@prisma/client';
+import { NotificationType, Prisma, TransactionType, UserRole } from '@prisma/client';
 import * as QRCode from 'qrcode';
 import * as bcrypt from 'bcrypt';
 import { PrismaService } from '../../database/prisma.service';
@@ -18,6 +18,7 @@ import { TitheGuestService } from './guest.service';
 import { PlanAccessService } from '../plans/plan-access.service';
 import { titheBlockedByPlan } from './tithe-plan';
 import { PROVIDER_FEE_CATEGORY, PROVIDER_FEE_COST_CENTER, round2 } from '../finance/money';
+import { assertLedgerDate, assertMonthOpen, closedStatementMonth } from '../finance/closed-month';
 
 const FINANCE_ROLES: UserRole[] = [
   UserRole.SYSTEM_ADMIN,
@@ -104,7 +105,16 @@ export const netPaid = (i: { amount: number; amountPaid?: number | null; refunde
  * valor, ou cobrança morta no provedor (expirada/apagada — o QR não aceita mais
  * pagamento, então só um pagamento por fora, visto no extrato, a liquida).
  */
-const MANUAL_PROVIDER_STATUSES = new Set(['mismatch', 'cancelled']);
+const MANUAL_PROVIDER_STATUSES = new Set(['mismatch', 'cancelled', 'provider_changed']);
+
+/**
+ * Cobrança feita no provedor ANTERIOR da paróquia (trocou de provedor/ambiente
+ * ou de chave de API): não pode mais ser consultada e o webhook antigo é
+ * descartado — para a conciliação ela vale como cobrança morta. Se o provedor
+ * atual ainda a enxergar, a primeira consulta grava o status real por cima.
+ */
+const PROVIDER_CHANGED_STATUS = 'provider_changed';
+const deadAtProviderStatus = (status: string | null | undefined) => status === 'cancelled' || status === PROVIDER_CHANGED_STATUS;
 
 /**
  * Cobrança morta no provedor só vai para a conferência manual depois que a
@@ -115,7 +125,7 @@ const MANUAL_PROVIDER_STATUSES = new Set(['mismatch', 'cancelled']);
 const providerManualAllowed = (i: { providerStatus?: string | null; reopenedAt?: Date | null; contestedAt?: Date | null }) => {
   const status = String(i.providerStatus ?? '');
   if (status === 'mismatch') return true;
-  return status === 'cancelled' && (!!i.reopenedAt || !!i.contestedAt);
+  return deadAtProviderStatus(status) && (!!i.reopenedAt || !!i.contestedAt);
 };
 
 /** Cobrança aberta do provedor, morta lá, ainda sem a liberação da tesouraria. */
@@ -123,7 +133,7 @@ const needsManualRelease = (i: { status: string; method?: string | null; provide
   (i.status === 'CREATED' || i.status === 'DECLARED') &&
   i.method === 'GATEWAY' &&
   !!i.providerRef &&
-  i.providerStatus === 'cancelled' &&
+  deadAtProviderStatus(i.providerStatus) &&
   !providerManualAllowed(i);
 
 /**
@@ -431,6 +441,18 @@ export class TitheService {
       : current.paymentProvider;
     const providerEnv = dto.providerEnv !== undefined ? (dto.providerEnv === 'production' ? 'production' : 'sandbox') : current.providerEnv;
     const apiKeyGiven = typeof dto.providerApiKey === 'string' && dto.providerApiKey.trim().length > 0;
+    // Chave do Asaas traz o ambiente no prefixo ($aact_prod_ / $aact_hmlg_): ambiente trocado deixa o dízimo sem confirmação automática
+    if (apiKeyGiven && paymentProvider === 'ASAAS') {
+      const key = dto.providerApiKey!.trim();
+      const keyEnv = key.startsWith('$aact_prod_') ? 'production' : key.startsWith('$aact_hmlg_') ? 'sandbox' : null;
+      if (keyEnv && keyEnv !== (providerEnv ?? 'sandbox')) {
+        throw new BadRequestException(
+          keyEnv === 'production'
+            ? 'Esta chave do Asaas é de produção (conta real), mas o ambiente escolhido é o de testes. Escolha "Produção" e salve de novo.'
+            : 'Esta chave do Asaas é de testes (sandbox), mas o ambiente escolhido é o de produção. Use a chave da conta real ou escolha "Testes".',
+        );
+      }
+    }
     let providerApiKeyEnc = paymentProvider ? current.providerApiKeyEnc : null;
     if (apiKeyGiven && paymentProvider) providerApiKeyEnc = this.paymentsService.encryptApiKey(dto.providerApiKey!);
     const envChanged =
@@ -541,6 +563,22 @@ export class TitheService {
         },
       });
       let cancelled = 0;
+      // Cobranças do provedor anterior (ou de outra conta, com a chave nova)
+      // deixam de ser consultáveis: marcadas, seguem para a conferência manual
+      // ("Conferir à mão") em vez de ficarem presas (dinheiro em trânsito)
+      if (current.paymentProvider && (providerSwitch || apiKeyGiven)) {
+        await tx.titheIntent.updateMany({
+          where: {
+            parishId: target,
+            method: 'GATEWAY',
+            providerRef: { not: null },
+            status: { in: ['CREATED', 'DECLARED'] },
+            // Divergência de valor já vai à conferência manual: fica como está
+            OR: [{ providerStatus: null }, { providerStatus: { not: 'mismatch' } }],
+          },
+          data: { providerStatus: PROVIDER_CHANGED_STATUS },
+        });
+      }
       // Só a chave muda o destino do dinheiro; nome/cidade no BR Code são
       // cosméticos. Pix do provedor não usa a chave: só cai ao desativar o
       // dízimo ou trocar de provedor.
@@ -1269,7 +1307,7 @@ export class TitheService {
     return { communityIds: await this.hierarchyService.getCommunityScopeIds(user) };
   }
 
-  async listIntents(user: CurrentUser, filters: { status?: string; communityId?: string; referenceMonth?: string }) {
+  async listIntents(user: CurrentUser, filters: { status?: string; communityId?: string; referenceMonth?: string; q?: string }) {
     if (!this.canManage(user.role)) throw new ForbiddenException('Sem permissão financeira');
     const scope = await this.financeScope(user);
     const where: any = {};
@@ -1286,6 +1324,14 @@ export class TitheService {
       where.status = ['CREATED', 'DECLARED', 'CONFIRMED', 'CANCELLED'].includes(status) ? status : 'DECLARED';
     }
     if (filters.referenceMonth) where.referenceMonth = filters.referenceMonth;
+    // Busca por nome do fiel ou id do Pix; o nome de quem ofertou como anônimo não é buscável
+    const q = typeof filters.q === 'string' ? filters.q.trim().slice(0, 80) : '';
+    if (q.length >= 2) {
+      where.OR = [
+        { txid: { contains: q, mode: 'insensitive' } },
+        { anonymous: false, member: { fullName: { contains: q, mode: 'insensitive' } } },
+      ];
+    }
     const intents = await this.prisma.titheIntent.findMany({
       where: { ...where, member: { deletedAt: null } },
       include: this.financeListInclude,
@@ -1411,7 +1457,9 @@ export class TitheService {
       // só depois de a tesouraria liberar a conferência (ou o fiel contestar)
       if (!providerManualAllowed(synced)) {
         throw new BadRequestException(
-          'O provedor informa que não recebeu este pagamento — use “Conferir à mão” e confirme só se o valor caiu na conta por fora do provedor',
+          synced.providerStatus === PROVIDER_CHANGED_STATUS
+            ? 'Esta cobrança é do provedor de pagamento anterior e não pode mais ser consultada — use “Conferir à mão” e confirme só se o valor caiu na conta'
+            : 'O provedor informa que não recebeu este pagamento — use “Conferir à mão” e confirme só se o valor caiu na conta por fora do provedor',
         );
       }
       // Nunca pelo valor gerado (nem em lote): a tesouraria digita o que caiu
@@ -1435,8 +1483,16 @@ export class TitheService {
       paidAt = new Date(`${raw}T12:00:00.000Z`);
       if (Number.isNaN(paidAt.getTime())) throw new BadRequestException('Data inválida');
       if (paidAt.getTime() > Date.now() + 24 * 60 * 60 * 1000) throw new BadRequestException('Data no futuro');
+      assertLedgerDate(paidAt);
+      await assertMonthOpen(this.prisma, { parishId: intent.parishId, communityId: intent.communityId, date: paidAt });
     } else {
       paidAt = toCivilDay(intent.declaredAt ?? new Date());
+      // Dia do aviso em mês com balancete já aprovado: entra hoje (o mês
+      // prestado não muda e o Pix não fica preso)
+      if (await closedStatementMonth(this.prisma, { parishId: intent.parishId, communityId: intent.communityId, date: paidAt })) {
+        paidAt = toCivilDay(new Date());
+        await assertMonthOpen(this.prisma, { parishId: intent.parishId, communityId: intent.communityId, date: paidAt });
+      }
     }
     const isOffering = intent.kind === 'OFFERING';
     const category = isOffering ? 'Ofertas' : 'Dízimo';
@@ -2773,7 +2829,7 @@ export class TitheService {
     }
     // Cobrança morta no provedor: a reabertura é a liberação da conferência
     // manual (R4#14). Viva lá, segue confirmando pelo provedor
-    const deadAtProvider = intent.method === 'GATEWAY' && !!intent.providerRef && current.providerStatus === 'cancelled';
+    const deadAtProvider = intent.method === 'GATEWAY' && !!intent.providerRef && deadAtProviderStatus(current.providerStatus);
     const now = new Date();
     const moved = await this.prisma.titheIntent.updateMany({
       where: { id, status: 'CANCELLED' },
@@ -2787,7 +2843,7 @@ export class TitheService {
       entityId: id,
       before: { status: 'CANCELLED', note: intent.note },
       after: { status: 'DECLARED', ...(deadAtProvider ? { reopenedAt: now } : {}) },
-      ...(deadAtProvider ? { metadata: { manualCheckReleased: true, providerStatus: 'cancelled' } } : {}),
+      ...(deadAtProvider ? { metadata: { manualCheckReleased: true, providerStatus: current.providerStatus } } : {}),
     });
     return this.presentIntent(await this.prisma.titheIntent.findUniqueOrThrow({ where: { id } }));
   }
@@ -2807,7 +2863,7 @@ export class TitheService {
     }
     const now = new Date();
     const moved = await this.prisma.titheIntent.updateMany({
-      where: { id: intent.id, status: { in: ['CREATED', 'DECLARED'] }, providerStatus: 'cancelled', reopenedAt: null },
+      where: { id: intent.id, status: { in: ['CREATED', 'DECLARED'] }, providerStatus: { in: ['cancelled', PROVIDER_CHANGED_STATUS] }, reopenedAt: null },
       data: { reopenedAt: now },
     });
     if (moved.count !== 1) throw new BadRequestException('Este Pix já foi confirmado ou encerrado');
@@ -2816,9 +2872,9 @@ export class TitheService {
       action: 'UPDATE',
       entity: 'TitheIntent',
       entityId: intent.id,
-      before: { status: synced.status, providerStatus: 'cancelled', reopenedAt: null },
+      before: { status: synced.status, providerStatus: synced.providerStatus, reopenedAt: null },
       after: { reopenedAt: now },
-      metadata: { manualCheckReleased: true, providerStatus: 'cancelled' },
+      metadata: { manualCheckReleased: true, providerStatus: synced.providerStatus },
     });
     return this.presentIntent(await this.prisma.titheIntent.findUniqueOrThrow({ where: { id: intent.id } }));
   }
@@ -2883,7 +2939,8 @@ export class TitheService {
         const parish = await this.parishFor(member.community.parishId);
         if (!parish?.whatsappEnabled || !this.whatsapp.serverConfigured()) throw new BadRequestException('Sua paróquia ainda não ativou o WhatsApp do dízimo');
         if (!member.phone || !this.whatsapp.phoneUsable(member.phone)) {
-          throw new BadRequestException('Cadastre um celular com DDD no seu perfil para receber o Pix pelo WhatsApp');
+          // O fiel não edita o celular pelo app: quem cadastra é a secretaria
+          throw new BadRequestException('Peça à secretaria para cadastrar seu celular com DDD e receba o Pix pelo WhatsApp');
         }
         // Sem dia de lembrete o Pix do mês não tem quando ser enviado
         if (!reminderDay) {
@@ -2894,6 +2951,13 @@ export class TitheService {
       whatsappOptIn = wanted;
       data.whatsappOptIn = wanted;
       data.whatsappOptInAt = wanted ? new Date() : null;
+    }
+    // O Pix do mês pelo WhatsApp sai no dia do lembrete: desligar o lembrete
+    // desliga o WhatsApp junto (senão ficava "ligado" e nunca mais era enviado)
+    if (!reminderDay && whatsappOptIn) {
+      whatsappOptIn = false;
+      data.whatsappOptIn = false;
+      data.whatsappOptInAt = null;
     }
     if (Object.keys(data).length) await this.prisma.member.update({ where: { id: member.id }, data });
     await this.auditService.log({
@@ -3050,11 +3114,23 @@ export class TitheService {
         where: { status: 'CONFIRMED', referenceMonth, communityId: { in: communityIds } },
         select: { communityId: true, kind: true, amount: true, amountPaid: true, refundedAmount: true, paymentMethod: true, method: true },
       }),
-      // Contribuições lançadas à mão (envelope/dinheiro/Pix no balcão) — sem intent
-      this.prisma.titheContribution.findMany({
-        where: { referenceMonth, intent: null, tither: { member: { communityId: { in: communityIds }, deletedAt: null } } },
-        select: { amount: true, method: true, tither: { select: { member: { select: { communityId: true } } } } },
-      }),
+      // Contribuições lançadas à mão (envelope/dinheiro/Pix no balcão) — sem intent.
+      // A comunidade é a do lançamento financeiro ligado (gravada na hora), não a
+      // atual do membro: quem troca de comunidade/paróquia não leva o histórico
+      // (nem muda mês já fechado). Contribuição antiga sem lançamento segue o membro.
+      this.prisma.$queryRaw<{ amount: number; method: string; communityId: string | null }[]>(Prisma.sql`
+        SELECT tc.amount, tc.method, COALESCE(ft."communityId", m."communityId") AS "communityId"
+        FROM tithe_contributions tc
+        JOIN tithers t ON t.id = tc."titherId"
+        JOIN members m ON m.id = t."memberId"
+        LEFT JOIN financial_transactions ft ON ft.id = tc."financialTransactionId"
+        WHERE tc."referenceMonth" = ${referenceMonth}
+          AND NOT EXISTS (SELECT 1 FROM tithe_intents i WHERE i."contributionId" = tc.id)
+          AND (
+            (ft.id IS NOT NULL AND ft."communityId" = ANY(${communityIds}::text[]))
+            OR (ft.id IS NULL AND m."deletedAt" IS NULL AND m."communityId" = ANY(${communityIds}::text[]))
+          )
+      `),
     ]);
     const agg = new Map<string, { communityId: string; community: string; kind: string; method: string; count: number; total: number }>();
     const add = (communityId: string, kind: string, method: string, amount: number) => {
@@ -3067,7 +3143,7 @@ export class TitheService {
     for (const i of intents) {
       add(i.communityId ?? '', i.kind === 'OFFERING' ? 'Ofertas' : 'Dízimo', `${appMethodLabel(i.paymentMethod)} ${i.method === 'MANUAL' ? 'presencial' : 'pelo app'}`, netPaid(i));
     }
-    for (const c of manual) add(c.tither.member.communityId ?? '', 'Dízimo', c.method || 'manual', c.amount);
+    for (const c of manual) add(c.communityId ?? '', 'Dízimo', c.method || 'manual', Number(c.amount));
     const rows = [...agg.values()].sort((a, b) => a.community.localeCompare(b.community) || a.kind.localeCompare(b.kind));
     const totals = rows.reduce((acc, r) => ({ count: acc.count + r.count, total: Math.round((acc.total + r.total) * 100) / 100 }), { count: 0, total: 0 });
     return { referenceMonth, rows, totals };

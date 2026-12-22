@@ -1,4 +1,4 @@
-import { BadRequestException, ForbiddenException } from '@nestjs/common';
+import { BadRequestException, ConflictException, ForbiddenException } from '@nestjs/common';
 import { UserRole } from '@prisma/client';
 import { CommunitiesService } from './communities.service';
 
@@ -28,6 +28,8 @@ describe('CommunitiesService.update (escopo — A4)', () => {
     status: 'ACTIVE',
     latitude: -25.09,
     longitude: -50.16,
+    smsEnabled: false,
+    state: 'PR',
   };
 
   beforeEach(() => {
@@ -158,6 +160,23 @@ describe('CommunitiesService.update (escopo — A4)', () => {
       );
     });
 
+    it('WTER-04: SYSTEM_ADMIN salva o pino no mesmo lugar declarando MANUAL → conferência registrada', async () => {
+      await service.update('com-1', { latitude: -25.09, longitude: -50.16, geoPrecision: 'MANUAL' } as any, system);
+      const data = prisma.community.update.mock.calls[0][0].data;
+      expect(data).toMatchObject({ geoPrecision: 'MANUAL', geoSource: 'manual', geoVerifiedBy: 'usuario:sys' });
+      expect(data.geoVerifiedAt).toBeInstanceOf(Date);
+      expect(prisma.communityGeoCandidate.updateMany).toHaveBeenCalled();
+      expect(audit.log).toHaveBeenCalled();
+    });
+
+    it('WTER-04: gestor local reenviando a mesma coordenada (com ou sem precisão) segue sem conferência', async () => {
+      await service.update('com-1', { latitude: -25.09, longitude: -50.16, geoPrecision: 'MANUAL' } as any, parishAdmin);
+      const data = prisma.community.update.mock.calls[0][0].data;
+      expect(data).not.toHaveProperty('geoVerifiedAt');
+      expect(data).not.toHaveProperty('geoPrecision');
+      expect(prisma.communityGeoCandidate.updateMany).not.toHaveBeenCalled();
+    });
+
     it('SYSTEM_ADMIN (mapa do território) apaga o pino', async () => {
       await service.update('com-1', { latitude: null, longitude: null, geoPrecision: null } as any, system);
       const data = prisma.community.update.mock.calls[0][0].data;
@@ -184,7 +203,94 @@ describe('CommunitiesService.update (escopo — A4)', () => {
       await service.create({ ...dto, latitude: -25.1, longitude: -50.2, geoPrecision: 'STREET' }, parishAdmin);
       const data = prisma.community.create.mock.calls[0][0].data;
       expect(data.parishId).toBe('par-santarita');
-      expect(data.geoPrecision).toBeUndefined();
+      expect(data.geoPrecision).toBe('MANUAL');
+    });
+
+    it('WINI-11: pino posto no cadastro nasce conferido (MANUAL, por quem criou) e vai para a auditoria', async () => {
+      await service.create({ ...dto, latitude: -25.1, longitude: -50.2, geoSource: 'gps' }, parishAdmin);
+      const data = prisma.community.create.mock.calls[0][0].data;
+      expect(data).toMatchObject({ geoPrecision: 'MANUAL', geoSource: 'gps', geoVerifiedBy: 'usuario:par-user' });
+      expect(data.geoVerifiedAt).toBeInstanceOf(Date);
+      expect(audit.log).toHaveBeenCalledWith(
+        expect.objectContaining({ action: 'CREATE', entity: 'Community', entityId: 'nova' }),
+      );
+    });
+
+    it('WINI-11: sem pino, nada de precisão/conferência nem auditoria do pino', async () => {
+      await service.create({ ...dto, geoSource: 'manual' }, parishAdmin);
+      const data = prisma.community.create.mock.calls[0][0].data;
+      expect(data).not.toHaveProperty('geoPrecision');
+      expect(data).not.toHaveProperty('geoSource');
+      expect(data).not.toHaveProperty('geoVerifiedAt');
+      expect(audit.log).not.toHaveBeenCalled();
+    });
+
+    it('WINI-11: a plataforma segue declarando a precisão livremente', async () => {
+      await service.create({ ...dto, latitude: -25.1, longitude: -50.2, geoPrecision: 'STREET' }, system);
+      const data = prisma.community.create.mock.calls[0][0].data;
+      expect(data.geoPrecision).toBe('STREET');
+      expect(data).not.toHaveProperty('geoVerifiedAt');
+    });
+  });
+
+  describe('BCAD-06 — SMS (custo da plataforma) e UF (fuso dos horários)', () => {
+    it('coordenador não liga o SMS nem troca a UF; reenvio do mesmo valor passa', async () => {
+      await expect(service.update('com-1', { smsEnabled: true } as any, coordinator)).rejects.toBeInstanceOf(
+        ForbiddenException,
+      );
+      await expect(service.update('com-1', { state: 'SC' } as any, coordinator)).rejects.toBeInstanceOf(
+        ForbiddenException,
+      );
+      expect(prisma.community.update).not.toHaveBeenCalled();
+
+      await service.update('com-1', { name: 'Capela', state: 'PR', smsEnabled: false } as any, coordinator);
+      const data = prisma.community.update.mock.calls[0][0].data;
+      expect(data).not.toHaveProperty('state');
+      expect(data).not.toHaveProperty('smsEnabled');
+    });
+
+    it('SMS só pela plataforma (PARISH_ADMIN também não liga); a paróquia troca a UF com auditoria', async () => {
+      await expect(service.update('com-1', { smsEnabled: true } as any, parishAdmin)).rejects.toBeInstanceOf(
+        ForbiddenException,
+      );
+      await service.update('com-1', { state: 'SC' } as any, parishAdmin);
+      await service.update('com-1', { smsEnabled: true } as any, system);
+      expect(prisma.community.update.mock.calls[1][0].data.smsEnabled).toBe(true);
+      expect(audit.log).toHaveBeenCalledTimes(2);
+    });
+
+    it('create: smsEnabled do corpo é descartado fora da plataforma', async () => {
+      const dto = { name: 'N', address: 'A', city: 'C', state: 'PR', zipCode: '0', parishId: 'par-santarita' } as any;
+      await service.create({ ...dto, smsEnabled: true }, parishAdmin);
+      expect(prisma.community.create.mock.calls[0][0].data).not.toHaveProperty('smsEnabled');
+    });
+  });
+
+  describe('BCAD-10 — arquivar comunidade que está na assinatura', () => {
+    const plan = (status: string, accountStatus: string | null) => ({
+      id: 'com-1',
+      communityPlan: accountStatus
+        ? { status, billingAccountId: 'acc1', billingAccount: { status: accountStatus } }
+        : { status, billingAccountId: null, billingAccount: null },
+    });
+
+    it('na assinatura viva → 409 e nada é arquivado', async () => {
+      prisma.community.findFirst.mockResolvedValue(plan('ACTIVE', 'ACTIVE'));
+      await expect(service.remove('com-1', parishAdmin)).rejects.toBeInstanceOf(ConflictException);
+      prisma.community.findFirst.mockResolvedValue(plan('FREE', 'PENDING'));
+      await expect(service.remove('com-1', parishAdmin)).rejects.toBeInstanceOf(ConflictException);
+      expect(prisma.community.update).not.toHaveBeenCalled();
+    });
+
+    it('grátis, teste sem conta ou assinatura cancelada → arquiva (soft delete)', async () => {
+      for (const row of [{ id: 'com-1', communityPlan: null }, plan('TRIAL', null), plan('CANCELED', 'CANCELED')]) {
+        prisma.community.findFirst.mockResolvedValue(row);
+        await service.remove('com-1', parishAdmin);
+      }
+      expect(prisma.community.update).toHaveBeenCalledTimes(3);
+      expect(prisma.community.update.mock.calls[0][0].data).toEqual({ deletedAt: expect.any(Date) });
+      // Só o necessário: sem carregar membros e eventos para conferir a existência
+      expect(prisma.community.findFirst.mock.calls[0][0].select).not.toHaveProperty('members');
     });
   });
 });

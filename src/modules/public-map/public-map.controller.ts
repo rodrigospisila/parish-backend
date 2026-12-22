@@ -6,12 +6,20 @@ import { clampMapLimit, parseFlag, parseLiveFlag, parseMassFocus, parseOptionalN
 import { PublicMapService } from './public-map.service';
 
 /**
+ * Limite por IP (por minuto) do mapa e da página pública da comunidade. Igual
+ * ao teto geral da API: com CGNAT de operadora e o Wi-Fi da igreja, dezenas de
+ * aparelhos saem pelo mesmo IP, e cada arrasto do mapa é uma consulta (60/min
+ * barrava o mapa no dia da divulgação). O geocoder segue com 20/min.
+ */
+export const PUBLIC_MAP_THROTTLE_PER_MINUTE = 300;
+
+/**
  * Mapa de igrejas e missas — rotas públicas (sem login), limitadas por IP.
  * Só dados públicos das comunidades; o contrato é consumido pelo app mobile.
  */
 @Controller('public/map')
 @UseGuards(ThrottlerGuard)
-@Throttle({ default: { limit: 60, ttl: 60_000 } })
+@Throttle({ default: { limit: PUBLIC_MAP_THROTTLE_PER_MINUTE, ttl: 60_000 } })
 export class PublicMapController {
   constructor(
     private readonly massesService: MassesService,
@@ -29,7 +37,8 @@ export class PublicMapController {
   geocode(@Query('q') q?: string) {
     const texto = String(q ?? '').trim().slice(0, 120);
     if (texto.length < 3) return [];
-    return this.geocodingService.search(texto);
+    // Sem login: entra só com a fila até a metade (o resto fica para o painel)
+    return this.geocodingService.search(texto, { public: true });
   }
 
   /** GET /public/map/config — provedor de tiles (env MAP_TILE_*). */
@@ -111,7 +120,7 @@ export class PublicMapController {
 /** Página pública da comunidade (sem login). */
 @Controller('public/communities')
 @UseGuards(ThrottlerGuard)
-@Throttle({ default: { limit: 60, ttl: 60_000 } })
+@Throttle({ default: { limit: PUBLIC_MAP_THROTTLE_PER_MINUTE, ttl: 60_000 } })
 export class PublicCommunitiesController {
   constructor(private readonly publicMapService: PublicMapService) {}
 

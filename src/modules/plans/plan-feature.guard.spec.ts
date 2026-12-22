@@ -99,6 +99,12 @@ class SchedulesController {
   generateRotation() {}
 }
 
+@RequiresFeature('pastorals')
+class PastoralsDummy {
+  @PlanResource('communityPastoral:body.communityPastoralId', 'pastoralGroup:body.pastoralGroupId')
+  addMember() {}
+}
+
 describe('PlanFeatureGuard', () => {
   let mode: string | undefined;
   let plans: Record<string, any>;
@@ -152,6 +158,12 @@ describe('PlanFeatureGuard', () => {
         findUnique: jest.fn(async ({ where }) => plans[where.communityId] ?? null),
         // Escopo: paróquia P-PAID tem uma comunidade paga; diocese D-FREE não
         findMany: jest.fn(async ({ where }) => {
+          // Lote do restrictToPaid: planos de uma lista de comunidades
+          if (where.communityId?.in) {
+            return where.communityId.in
+              .filter((id: string) => plans[id])
+              .map((id: string) => ({ communityId: id, ...plans[id] }));
+          }
           const parishId = where.community?.parishId;
           const dioceseId = where.community?.parish?.dioceseId;
           if (parishId === 'P-PAID' || dioceseId === 'D-PAID') return [plans['paid-com']];
@@ -169,6 +181,11 @@ describe('PlanFeatureGuard', () => {
         ),
       },
       event: { findUnique: jest.fn(async ({ where }) => (where.id === 'ev-free' ? { communityId: 'free-com' } : null)) },
+      communityPastoral: byId({ 'cp-paid': { communityId: 'paid-com' } }),
+      pastoralGroup: byId({
+        'pg-free-group': { communityPastoral: { communityId: 'free-com' } },
+        'pg-paid-group': { communityPastoral: { communityId: 'paid-com' } },
+      }),
       member: { findFirst: jest.fn(async ({ where }) => (memberOf[where.userId] ? { id: memberOf[where.userId] } : null)) },
       // Vínculos do CADASTRO de membro (MemberCommunity)
       memberCommunity: {
@@ -186,6 +203,8 @@ describe('PlanFeatureGuard', () => {
           // paidCommunityIdsIn: comunidades do escopo que são do piloto OU herdam o teste pedido
           if (where.AND) {
             const scope = where.AND[0];
+            // Lote do restrictToPaid: só teste herdado das comunidades pedidas
+            if (scope.id?.in) return scope.id.in.filter((id: string) => trialHeirs.has(id)).map((id: string) => ({ id }));
             return Object.values(communities)
               .filter(
                 (c: any) =>
@@ -194,6 +213,12 @@ describe('PlanFeatureGuard', () => {
                   (!scope.parish?.dioceseId || c.parish?.dioceseId === scope.parish.dioceseId),
               )
               .map((c: any) => ({ id: c.id }));
+          }
+          // Lote do restrictToPaid: comunidades de paróquia do piloto
+          if (where.id?.in && where.parish) {
+            return where.id.in
+              .filter((id: string) => pilotParishes.has(communities[id]?.parishId))
+              .map((id: string) => ({ id }));
           }
           // servedCommunityIds: pastoral do membro servindo em evento da comunidade
           if (where.events) {
@@ -385,17 +410,41 @@ describe('PlanFeatureGuard', () => {
       await expect(guard.canActivate(ctx(CatechesisDummy, 'byClass', req))).resolves.toBe(true);
     });
 
-    it('communityId explícito (no escopo): params > query > body', async () => {
+    it('communityId explícito (no escopo): params, query e body contam TODOS — um sem acesso nega', async () => {
       const linked = (communityId: string) =>
         faithful({ communities: ['paid-com', 'trial-com', 'expired-com'].map((id) => ({ communityId: id, isActive: true })), communityId });
       await expect(
-        guard.canActivate(ctx(CatechesisDummy, 'plain', { params: { communityId: 'paid-com' }, query: { communityId: 'free-com' }, user: linked('free-com') })),
+        guard.canActivate(ctx(CatechesisDummy, 'plain', { query: { communityId: 'trial-com' }, body: { communityId: 'paid-com' }, user: linked('free-com') })),
       ).resolves.toBe(true);
+      // ?communityId= pago não libera o body com a comunidade sem plano (o service usa o body)
+      await expect(
+        guard.canActivate(ctx(CatechesisDummy, 'plain', { params: { communityId: 'paid-com' }, query: { communityId: 'free-com' }, user: linked('free-com') })),
+      ).rejects.toBeInstanceOf(ForbiddenException);
       await expect(
         guard.canActivate(ctx(CatechesisDummy, 'plain', { query: { communityId: 'trial-com' }, body: { communityId: 'free-com' }, user: linked('free-com') })),
-      ).resolves.toBe(true);
+      ).rejects.toBeInstanceOf(ForbiddenException);
       await expect(
         guard.canActivate(ctx(CatechesisDummy, 'plain', { body: { communityId: 'expired-com' }, user: linked('paid-com') })),
+      ).rejects.toBeInstanceOf(ForbiddenException);
+    });
+
+    it('vários @PlanResource: TODOS os preenchidos contam (pastoral paga + grupo de capela sem plano → 403)', async () => {
+      const user = faithful({ role: 'COMMUNITY_COORDINATOR', communityId: 'paid-com' });
+      await expect(
+        guard.canActivate(
+          ctx(PastoralsDummy, 'addMember', { body: { communityPastoralId: 'cp-paid', pastoralGroupId: 'pg-free-group' }, user }),
+        ),
+      ).rejects.toBeInstanceOf(ForbiddenException);
+      await expect(
+        guard.canActivate(
+          ctx(PastoralsDummy, 'addMember', { body: { communityPastoralId: 'cp-paid', pastoralGroupId: 'pg-paid-group' }, user }),
+        ),
+      ).resolves.toBe(true);
+      // 1º não encontrado não encerra a decisão: o 2º ainda é avaliado
+      await expect(
+        guard.canActivate(
+          ctx(PastoralsDummy, 'addMember', { body: { communityPastoralId: 'nao-existe', pastoralGroupId: 'pg-free-group' }, user }),
+        ),
       ).rejects.toBeInstanceOf(ForbiddenException);
     });
 
@@ -900,6 +949,29 @@ describe('PlanFeatureGuard', () => {
       expect(kept.map((i) => i.id)).toEqual(['a', 'c']);
       const marked = await access.markByPlan(admin, items, (i) => i.communityId);
       expect(marked.map((i) => i.planLocked)).toEqual([false, true, false]);
+    });
+
+    it('lista grande (avisos do país): acesso em lote — 3 consultas, nenhuma por comunidade; mesmas regras', async () => {
+      pilotParishes.add('P-PILOTO');
+      communities['piloto-com'] = { id: 'piloto-com', parishId: 'P-PILOTO', parish: { dioceseId: 'D-PILOTO' } };
+      communities['herda-com'] = { id: 'herda-com', parishId: 'P-PAID', parish: { dioceseId: 'D-PAID' } };
+      trialHeirs.add('herda-com');
+      trialHeirs.add('expired-com'); // tem linha de plano (teste vencido): não herda
+      const extra = Array.from({ length: 8 }, (_, i) => `livre-${i}`);
+      const ids = ['paid-com', 'trial-com', 'expired-com', 'free-com', 'piloto-com', 'herda-com', ...extra];
+      const many = ids.map((communityId, i) => ({ id: `n${i}`, communityId }));
+
+      const kept = await access.filterByPlan(admin, many, (i) => i.communityId);
+      expect(kept.map((i) => i.communityId).sort()).toEqual(['herda-com', 'paid-com', 'piloto-com', 'trial-com']);
+      expect(prisma.communityPlan.findUnique).not.toHaveBeenCalled();
+      expect(prisma.community.count).not.toHaveBeenCalled();
+      expect(prisma.communityPlan.findMany).toHaveBeenCalledTimes(1);
+      expect(prisma.community.findMany).toHaveBeenCalledTimes(2);
+
+      // Segunda vez: tudo do cache (60 s)
+      await access.filterByPlan(admin, many, (i) => i.communityId);
+      expect(prisma.communityPlan.findMany).toHaveBeenCalledTimes(1);
+      expect(prisma.community.findMany).toHaveBeenCalledTimes(2);
     });
 
     it('log/off ou SYSTEM_ADMIN: não mexe na lista', async () => {

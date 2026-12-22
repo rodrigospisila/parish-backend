@@ -103,7 +103,7 @@ describe('Fase 3 — Módulos pastorais (e2e)', () => {
       await request(app.getHttpServer())
         .post('/catechesis/enrollments')
         .set(auth())
-        .send({ classId, memberId: catechizandId })
+        .send({ classId, memberId: catechizandId, confirmAdult: true })
         .expect(400);
     });
 
@@ -118,7 +118,7 @@ describe('Fase 3 — Módulos pastorais (e2e)', () => {
       const enrollment = await request(app.getHttpServer())
         .post('/catechesis/enrollments')
         .set(auth())
-        .send({ classId, memberId: catechizandId })
+        .send({ classId, memberId: catechizandId, confirmAdult: true })
         .expect(201);
       enrollmentId = enrollment.body.id;
 

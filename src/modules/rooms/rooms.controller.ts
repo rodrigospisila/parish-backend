@@ -1,5 +1,6 @@
-import { Controller, Get, Post, Patch, Body, Param, Query, UseGuards, Request } from '@nestjs/common';
+import { Controller, Get, Post, Patch, Delete, Body, Param, Query, UseGuards, Request } from '@nestjs/common';
 import { RoomsService } from './rooms.service';
+import { UpdateRoomDto } from './dto/update-room.dto';
 import { JwtAuthGuard } from '../auth/guards/jwt-auth.guard';
 import { PlanFeatureGuard } from '../plans/plan-feature.guard';
 import { PlanResource, RequiresFeature } from '../plans/plan.decorators';
@@ -55,5 +56,21 @@ export class RoomsController {
   @Roles(UserRole.PASTORAL_COORDINATOR)
   agenda(@Param('id') id: string, @Query('from') from: string, @Request() req: any) {
     return this.service.weeklyAgenda(id, from, req.user);
+  }
+
+  // Editar nome/capacidade/recursos do espaço (coordenação da comunidade+, no escopo)
+  @Patch(':id')
+  @PlanResource('room')
+  @Roles(UserRole.COMMUNITY_COORDINATOR)
+  updateRoom(@Param('id') id: string, @Body() dto: UpdateRoomDto, @Request() req: any) {
+    return this.service.updateRoom(id, dto, req.user);
+  }
+
+  // Desativar o espaço (exclusão lógica); recusa se houver reserva futura ativa
+  @Delete(':id')
+  @PlanResource('room')
+  @Roles(UserRole.COMMUNITY_COORDINATOR)
+  removeRoom(@Param('id') id: string, @Request() req: any) {
+    return this.service.removeRoom(id, req.user);
   }
 }

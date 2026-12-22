@@ -8,6 +8,7 @@ import { civilDateAt, parseCivilDate, todayCivil } from '../catechesis/civil-dat
 import {
   assertMayKeepSacramentRecords,
   buildPersonSnapshot,
+  catechesisInformedToPromote,
   INFORMED_NO_CERTIFICATE_MESSAGE,
   isCatechesisCompletionRecord,
   isOtherDenominationRecord,
@@ -15,6 +16,7 @@ import {
   lockMemberSacraments,
   OTHER_DENOMINATION_NOT_RECORD_MESSAGE,
   parseFinalidade,
+  promotesCatechesisInformed,
   RECTIFICATION_REASON_MIN,
   SACRAMENT_LABELS,
 } from '../sacraments/sacrament-record';
@@ -243,6 +245,54 @@ export class SacramentProcessesService {
     return this.prisma.sacramentProcess.findFirst({ where: { id } });
   }
 
+  /**
+   * Remarca a data prevista e/ou troca o celebrante do processo ainda não
+   * celebrado (depois da celebração, data e ministro ficam no assento, que se
+   * corrige por retificação em Sacramentos). Só os campos enviados mudam;
+   * `null` (ou vazio) limpa.
+   */
+  async updateDetails(
+    id: string,
+    dto: { scheduledDate?: string | null; celebrant?: string | null },
+    user: CurrentUser,
+  ) {
+    if (!this.canManage(user.role)) throw new ForbiddenException('Sem permissão');
+    const process = await this.loadInScope(id, user);
+    if (process.status === SacramentProcessStatus.CELEBRATED) {
+      throw new BadRequestException(
+        'Processo já celebrado — data e celebrante ficam no registro do sacramento (corrija em Sacramentos, com o motivo da retificação)',
+      );
+    }
+    const data: { scheduledDate?: Date | null; celebrant?: string | null } = {};
+    if (dto?.scheduledDate !== undefined) {
+      data.scheduledDate =
+        dto.scheduledDate === null || dto.scheduledDate === ''
+          ? null
+          : parseCivilDate(dto.scheduledDate, 'Data agendada', { allowFuture: true });
+    }
+    if (dto?.celebrant !== undefined) data.celebrant = optionalText(dto.celebrant, 'Celebrante');
+    if (Object.keys(data).length === 0) throw new BadRequestException('Informe a data prevista e/ou o celebrante');
+
+    // Compare-and-set: uma celebração simultânea não é sobrescrita
+    const changed = await this.prisma.sacramentProcess.updateMany({
+      where: { id, deletedAt: null, status: { not: SacramentProcessStatus.CELEBRATED } },
+      data,
+    });
+    if (changed.count === 0) throw new BadRequestException('Processo já celebrado — atualize a tela');
+    await this.auditService.log({
+      actor: this.auditActor(user),
+      action: 'UPDATE',
+      entity: 'SacramentProcess',
+      entityId: id,
+      before: {
+        scheduledDate: process.scheduledDate ? process.scheduledDate.toISOString() : null,
+        celebrant: process.celebrant ?? null,
+      },
+      metadata: { fields: Object.keys(data) },
+    });
+    return this.prisma.sacramentProcess.findFirst({ where: { id } });
+  }
+
   async updateChecklist(id: string, documentsChecklist: unknown, user: CurrentUser) {
     if (!this.canManage(user.role)) throw new ForbiddenException('Sem permissão');
     await this.loadInScope(id, user);
@@ -337,6 +387,16 @@ export class SacramentProcessesService {
           );
         }
         plan = this.planOverInformed(process.type, existing, resolution);
+      } else if (promotesCatechesisInformed(process.type)) {
+        // Primeira Eucaristia: lavra sobre o "Concluído na catequese" em vez
+        // de duplicar no histórico (com assento já lavrado, cria como antes)
+        const existing = await prisma.sacrament.findMany({
+          where: { memberId: process.memberId, type: process.type },
+          select: EXISTING_SACRAMENT_SELECT,
+          orderBy: { createdAt: 'asc' },
+        });
+        const informed = catechesisInformedToPromote(existing);
+        if (informed) plan = { promote: informed, conditional: false };
       }
 
       const recordData = {

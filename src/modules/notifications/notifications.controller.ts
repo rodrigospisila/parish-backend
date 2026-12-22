@@ -17,7 +17,9 @@ export class NotificationsController {
     }
     return this.prisma.notification.findMany({
       where,
-      select: { id: true, type: true, title: true, body: true, createdAt: true },
+      // `data` = a carga do push (ids da escala, matrícula, notícia...): o app
+      // abre o destino do aviso pela lista, como no toque do push (AAGE-05)
+      select: { id: true, type: true, title: true, body: true, data: true, createdAt: true },
       orderBy: { createdAt: 'desc' },
       take: 100,
     });

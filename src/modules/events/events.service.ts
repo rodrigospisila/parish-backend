@@ -6,7 +6,7 @@ import { DuplicateEventDto } from './dto/duplicate-event.dto';
 import { AddPastoralToEventDto } from './dto/add-pastoral-to-event.dto';
 import { CreateAssignmentDto } from './dto/create-assignment.dto';
 import { CheckinAssignmentDto } from './dto/checkin-assignment.dto';
-import { EventType, UserRole } from '@prisma/client';
+import { EventStatus, EventType, Prisma, UserRole } from '@prisma/client';
 import {
   HierarchyService,
   CurrentUser,
@@ -16,7 +16,7 @@ import {
 import { MassSchedulesService } from '../mass-schedules/mass-schedules.service';
 import { isRoleAtLeast } from '../auth/constants/role-hierarchy';
 import { parseClientDateTime } from '../../common/schedule-time';
-import { DateWindow, PageRequest, Paginated, dateWindowFilter, pageArgs } from './list-window';
+import { DateWindow, LEGACY_LIST_MAX, PageRequest, Paginated, dateWindowFilter, pageArgs } from './list-window';
 import { PlanAccessService } from '../plans/plan-access.service';
 import { planFilter } from '../../common/plan-list';
 
@@ -31,6 +31,17 @@ function canSeeEventContacts(user?: CurrentUser): boolean {
 
 const MEMBER_CONTACT_SELECT = { id: true, fullName: true, email: true, phone: true } as const;
 const MEMBER_NAME_SELECT = { id: true, fullName: true } as const;
+
+/** Campos do evento que o PATCH não aceita apagar (`null`), com o nome da tela. */
+const REQUIRED_EVENT_FIELDS: ReadonlyArray<readonly [keyof UpdateEventDto, string]> = [
+  ['title', 'o título'],
+  ['type', 'o tipo'],
+  ['startDate', 'o início'],
+  ['communityId', 'a comunidade'],
+  ['status', 'a situação'],
+  ['isPublic', 'a visibilidade'],
+  ['isRecurring', 'a recorrência'],
+];
 
 /** Teto de GET /events/upcoming (antes o `limit` da query era livre). */
 export const UPCOMING_EVENTS_MAX_LIMIT = 100;
@@ -103,6 +114,16 @@ export class EventsService {
   }
 
   /**
+   * Término antes do início some do calendário e gera .ics inválido
+   * (DTEND antes de DTSTART). Igual ao início é aceito, como no painel.
+   */
+  private assertEndNotBeforeStart(start?: Date | null, end?: Date | null) {
+    if (start && end && end.getTime() < start.getTime()) {
+      throw new BadRequestException('O término não pode ser antes do início');
+    }
+  }
+
+  /**
    * Pastorais que o usuário COORDENA (coordinatedPastoralIds da sessão).
    * `pastoralIds` é participação e não concede gestão. Sessão sem o campo
    * (formato antigo): lista vazia — negar por padrão.
@@ -153,47 +174,43 @@ export class EventsService {
    *   de que o usuário participa;
    * - qualquer outra: escopo AND comunidade. O communityId nunca substitui o
    *   escopo (antes, ?communityId=X abria a agenda de qualquer paróquia).
+   *
+   * `hideCancelled` (GET /events): para quem não gere a comunidade (fiel e
+   * voluntário, e o vínculo de fé), o evento CANCELADO sai da lista — o app
+   * 1.2.0 não mostra o status e o fiel iria à igreja à toa.
    */
   private async resolveEventScopeWhere(
     currentUser: CurrentUser | undefined,
     communityId?: string,
+    opts: { hideCancelled?: boolean } = {},
   ): Promise<any> {
     if (!currentUser?.id || !currentUser.role) {
       return noAccessWhere();
     }
 
+    const isBaseRole =
+      currentUser.role === UserRole.FAITHFUL || currentUser.role === UserRole.VOLUNTEER;
+    const notCancelled = opts.hideCancelled ? { status: { not: EventStatus.CANCELLED } } : {};
+
     const scope = this.hierarchyService.applyEventFilter(currentUser);
     if (!communityId) {
-      return scope;
+      return isBaseRole && !isNoAccessWhere(scope) ? { ...scope, ...notCancelled } : scope;
     }
 
     if (currentUser.role === UserRole.SYSTEM_ADMIN) {
       return { communityId };
     }
 
-    const isBaseRole =
-      currentUser.role === UserRole.FAITHFUL || currentUser.role === UserRole.VOLUNTEER;
     const fullAccess = isBaseRole
       ? !!currentUser.communityId && currentUser.communityId === communityId
       : !isNoAccessWhere(scope) &&
         (await this.hierarchyService.isCommunityInScope(currentUser, communityId));
     if (fullAccess) {
-      return { communityId };
+      return isBaseRole ? { communityId, ...notCancelled } : { communityId };
     }
 
     if (await this.hasCommunityLink(currentUser, communityId)) {
-      const participation = (currentUser.pastoralIds ?? []).filter(
-        (id): id is string => typeof id === 'string' && !!id,
-      );
-      return {
-        communityId,
-        OR: [
-          { isPublic: true },
-          ...(participation.length
-            ? [{ eventPastorals: { some: { communityPastoralId: { in: participation } } } }]
-            : []),
-        ],
-      };
+      return { communityId, OR: this.communityLinkVisibility(currentUser), ...notCancelled };
     }
 
     if (isNoAccessWhere(scope)) {
@@ -203,6 +220,47 @@ export class EventsService {
     // Ex.: coordenador de pastoral vê, em outra comunidade, só os eventos em
     // que a sua pastoral está envolvida
     return { AND: [scope, { communityId }] };
+  }
+
+  /**
+   * O que o vínculo de fé mostra de uma comunidade: os eventos públicos e os
+   * das pastorais de que o usuário participa (mesma regra na lista e no
+   * detalhe).
+   */
+  private communityLinkVisibility(currentUser: CurrentUser): any[] {
+    const participation = (currentUser.pastoralIds ?? []).filter(
+      (id): id is string => typeof id === 'string' && !!id,
+    );
+    return [
+      { isPublic: true },
+      ...(participation.length
+        ? [{ eventPastorals: { some: { communityPastoralId: { in: participation } } } }]
+        : []),
+    ];
+  }
+
+  /**
+   * Leitura de um evento (detalhe, pastorais, favoritar): o escopo hierárquico
+   * ou, sem ele, o vínculo de fé com a comunidade do evento — o mesmo que a
+   * lista (GET /events) já mostra. O vínculo só dá leitura, sem contatos
+   * ('link'). Sem nenhum dos dois: null.
+   */
+  private async resolveEventReadAccess(
+    eventId: string,
+    currentUser: CurrentUser,
+  ): Promise<'scope' | 'link' | null> {
+    if (await this.hierarchyService.hasAccessToEvent(currentUser.id, eventId)) {
+      return 'scope';
+    }
+
+    const event = await this.prisma.event.findFirst({
+      where: { id: eventId, deletedAt: null, OR: this.communityLinkVisibility(currentUser) },
+      select: { communityId: true },
+    });
+    if (event?.communityId && (await this.hasCommunityLink(currentUser, event.communityId))) {
+      return 'link';
+    }
+    return null;
   }
 
   private getEventPastoralWhere(scopedPastoralIds: string[]) {
@@ -333,6 +391,7 @@ export class EventsService {
 
     const formattedStartDate = this.formatToISO(startDate);
     const formattedEndDate = endDate ? this.formatToISO(endDate) : undefined;
+    this.assertEndNotBeforeStart(formattedStartDate, formattedEndDate);
 
     const community = await this.prisma.community.findUnique({
       where: { id: communityId },
@@ -385,8 +444,19 @@ export class EventsService {
     currentUser?: CurrentUser,
     onlyMyPastorals?: boolean,
     window?: DateWindow,
+    includeCancelled = false,
   ) {
-    const query = await this.buildFindAllQuery(communityId, type, q, startDate, endDate, currentUser, onlyMyPastorals, window);
+    const query = await this.buildFindAllQuery(
+      communityId,
+      type,
+      q,
+      startDate,
+      endDate,
+      currentUser,
+      onlyMyPastorals,
+      window,
+      includeCancelled,
+    );
     return this.prisma.event.findMany(query);
   }
 
@@ -404,8 +474,19 @@ export class EventsService {
     onlyMyPastorals: boolean,
     window: DateWindow | undefined,
     page: PageRequest,
+    includeCancelled = false,
   ) {
-    const query = await this.buildFindAllQuery(communityId, type, q, startDate, endDate, currentUser, onlyMyPastorals, window);
+    const query = await this.buildFindAllQuery(
+      communityId,
+      type,
+      q,
+      startDate,
+      endDate,
+      currentUser,
+      onlyMyPastorals,
+      window,
+      includeCancelled,
+    );
     const [total, items] = await Promise.all([
       this.prisma.event.count({ where: query.where }),
       // id desempata eventos no mesmo horário (página estável)
@@ -424,10 +505,14 @@ export class EventsService {
     currentUser?: CurrentUser,
     onlyMyPastorals?: boolean,
     window?: DateWindow,
+    includeCancelled = false,
   ) {
     // Escopo do usuário combinado (AND) com a comunidade pedida — nunca
-    // substituído por ela (sem escopo próprio, só um vínculo ativo abre algo)
-    const scopeWhere = await this.resolveEventScopeWhere(currentUser, communityId);
+    // substituído por ela (sem escopo próprio, só um vínculo ativo abre algo).
+    // Cancelado só volta para o fiel com ?includeCancelled=1 (app que o risca).
+    const scopeWhere = await this.resolveEventScopeWhere(currentUser, communityId, {
+      hideCancelled: !includeCancelled,
+    });
     const scopedPastoralIds =
       currentUser?.role === UserRole.PASTORAL_COORDINATOR
         ? await this.getScopedPastoralIds(currentUser)
@@ -560,6 +645,12 @@ export class EventsService {
       fixedTo = new Date(fixedFrom.getTime() + (maxFixedDays - 1) * 24 * 60 * 60 * 1000);
     }
 
+    // Escopo amplo demais (ex.: a plataforma inteira): a agenda fixa fica fora
+    // do arquivo, com aviso, em vez de travar a API ou falhar o export
+    const fixedOmitted =
+      fixedTruncated &&
+      (await this.massSchedulesService.exceedsBroadScheduleLimit(currentUser, communityId));
+
     const lines: string[] = [
       'BEGIN:VCALENDAR',
       'VERSION:2.0',
@@ -568,7 +659,14 @@ export class EventsService {
       'METHOD:PUBLISH',
       'X-WR-CALNAME:Agenda Paroquial',
     ];
-    if (fixedTruncated) {
+    if (fixedOmitted) {
+      lines.push(
+        `X-WR-CALDESC:${esc(
+          'Horários fixos (Missas, Confissões, Adoração, Terço) não incluídos. ' +
+            'Para incluí-los, exporte escolhendo uma comunidade.',
+        )}`,
+      );
+    } else if (fixedTruncated) {
       const until = fixedTo.toLocaleDateString('pt-BR', { timeZone: 'America/Sao_Paulo' });
       lines.push(
         `X-WR-CALDESC:${esc(
@@ -602,12 +700,14 @@ export class EventsService {
 
     // Inclui a agenda fixa como ocorrências (janela calculada acima).
     // Horário flutuante (sem Z): '2026-07-05T08:00:00' → '20260705T080000'.
-    const fixed = await this.massSchedulesService.expandOccurrences(
-      fixedFrom.toISOString(),
-      fixedTo.toISOString(),
-      currentUser,
-      communityId,
-    );
+    const fixed = fixedOmitted
+      ? []
+      : await this.massSchedulesService.expandOccurrences(
+          fixedFrom.toISOString(),
+          fixedTo.toISOString(),
+          currentUser,
+          communityId,
+        );
     const fmtFloating = (isoLocal: string) => isoLocal.replace(/[-:]/g, '');
     for (const occ of fixed) {
       lines.push(
@@ -691,8 +791,13 @@ export class EventsService {
         ? await this.getScopedPastoralIds(currentUser)
         : [];
 
+    // Cancelado sai dos favoritos: o app agenda o lembrete "em 1 hora" a
+    // partir desta lista
     const favorites = await this.prisma.eventFavorite.findMany({
-      where: { userId: currentUser.id, event: { deletedAt: null } },
+      where: {
+        userId: currentUser.id,
+        event: { deletedAt: null, status: { not: EventStatus.CANCELLED } },
+      },
       include: {
         event: {
           include: {
@@ -742,9 +847,7 @@ export class EventsService {
       throw new NotFoundException(`Evento com ID ${eventId} nao encontrado`);
     }
 
-    const hasAccess = await this.hierarchyService.hasAccessToEvent(currentUser.id, eventId);
-
-    if (!hasAccess) {
+    if (!(await this.resolveEventReadAccess(eventId, currentUser))) {
       throw new ForbiddenException('Você não tem permissão para favoritar este evento');
     }
 
@@ -774,9 +877,7 @@ export class EventsService {
       throw new NotFoundException(`Evento com ID ${eventId} nao encontrado`);
     }
 
-    const hasAccess = await this.hierarchyService.hasAccessToEvent(currentUser.id, eventId);
-
-    if (!hasAccess) {
+    if (!(await this.resolveEventReadAccess(eventId, currentUser))) {
       throw new ForbiddenException('Você não tem permissão para desfavoritar este evento');
     }
 
@@ -807,13 +908,15 @@ export class EventsService {
       orderBy: {
         startDate: 'asc',
       },
+      take: LEGACY_LIST_MAX,
     });
   }
 
   async findOne(id: string, currentUser?: CurrentUser) {
+    let access: 'scope' | 'link' | null = null;
     if (currentUser) {
-      const hasAccess = await this.hierarchyService.hasAccessToEvent(currentUser.id, id);
-      if (!hasAccess) {
+      access = await this.resolveEventReadAccess(id, currentUser);
+      if (!access) {
         throw new ForbiddenException('Você não tem permissão para acessar este evento');
       }
     }
@@ -822,8 +925,9 @@ export class EventsService {
       currentUser?.role === UserRole.PASTORAL_COORDINATOR
         ? await this.getScopedPastoralIds(currentUser)
         : [];
-    // Fiel/voluntário: participantes e escalados só com o nome (sem contato)
-    const withContacts = canSeeEventContacts(currentUser);
+    // Fiel/voluntário e acesso só por vínculo de fé: participantes e escalados
+    // só com o nome (sem contato)
+    const withContacts = access !== 'link' && canSeeEventContacts(currentUser);
 
     const event = await this.prisma.event.findFirst({
       where: { id, deletedAt: null },
@@ -888,12 +992,34 @@ export class EventsService {
       }
     }
 
+    // `null` apaga o campo opcional (descrição, local, término, limite...);
+    // nos obrigatórios não há o que apagar
+    const required = REQUIRED_EVENT_FIELDS.filter(([field]) => (updateEventDto as any)[field] === null);
+    if (required.length) {
+      throw new BadRequestException(`Preencha ${required.map(([, label]) => label).join(', ')}`);
+    }
     const dataToUpdate: any = { ...updateEventDto };
     if (updateEventDto.startDate) {
       dataToUpdate.startDate = this.formatToISO(updateEventDto.startDate as string);
     }
     if (updateEventDto.endDate) {
       dataToUpdate.endDate = this.formatToISO(updateEventDto.endDate as string);
+    }
+    if (dataToUpdate.startDate || dataToUpdate.endDate) {
+      // Veio só um dos dois: compara com o que já está gravado (término
+      // apagado com null não volta a valer o antigo)
+      const endSent = updateEventDto.endDate !== undefined;
+      const stored =
+        dataToUpdate.startDate && endSent
+          ? null
+          : await this.prisma.event.findUnique({
+              where: { id },
+              select: { startDate: true, endDate: true },
+            });
+      this.assertEndNotBeforeStart(
+        dataToUpdate.startDate ?? stored?.startDate,
+        endSent ? dataToUpdate.endDate : stored?.endDate,
+      );
     }
 
     return this.prisma.event.update({
@@ -946,6 +1072,7 @@ export class EventsService {
       orderBy: {
         startDate: 'asc',
       },
+      take: LEGACY_LIST_MAX,
     });
   }
 
@@ -980,6 +1107,7 @@ export class EventsService {
       orderBy: {
         startDate: 'asc',
       },
+      take: LEGACY_LIST_MAX,
     });
   }
 
@@ -1100,14 +1228,22 @@ export class EventsService {
       throw new NotFoundException('Inscrição não encontrada');
     }
 
-    return this.prisma.eventParticipant.delete({
-      where: {
-        eventId_memberId: {
-          eventId,
-          memberId,
+    return this.prisma.eventParticipant
+      .delete({
+        where: {
+          eventId_memberId: {
+            eventId,
+            memberId,
+          },
         },
-      },
-    });
+      })
+      .catch((error) => {
+        // Duplo toque em "cancelar inscrição": o segundo delete não acha a linha (P2025)
+        if (error instanceof Prisma.PrismaClientKnownRequestError && error.code === 'P2025') {
+          throw new NotFoundException('Inscrição não encontrada');
+        }
+        throw error;
+      });
   }
 
   async getParticipants(eventId: string, currentUser?: CurrentUser) {
@@ -1158,80 +1294,105 @@ export class EventsService {
       : 0;
 
     const pastoralsToDuplicate = originalEvent.eventPastorals || [];
+    // Só escalas vivas: a apagada ou cancelada pela coordenação não volta nas cópias
     const schedulesToCopy = duplicateEventDto.copyTeam
       ? await this.prisma.schedule.findMany({
-          where: { eventId: id },
+          where: { eventId: id, deletedAt: null, status: { not: 'CANCELLED' } },
           include: { pastorals: true, assignments: true },
         })
       : [];
+    // Datas inválidas barram antes de criar qualquer evento (antes, metade ficava criada)
+    const startDates = duplicateEventDto.dates.map((dateStr) => ({
+      dateStr,
+      start: this.formatToISO(dateStr),
+    }));
     const createdEvents: any[] = [];
+    const failedDates: string[] = [];
+    let lastError: unknown = null;
 
-    for (const dateStr of duplicateEventDto.dates) {
-      const newStartDate = this.formatToISO(dateStr);
+    for (const { dateStr, start: newStartDate } of startDates) {
       const newEndDate = duration > 0 ? new Date(newStartDate.getTime() + duration) : undefined;
 
-      const newEvent = await this.prisma.event.create({
-        data: {
-          title: originalEvent.title,
-          description: originalEvent.description,
-          type: originalEvent.type,
-          startDate: newStartDate,
-          endDate: newEndDate,
-          location: originalEvent.location,
-          isRecurring: false,
-          maxParticipants: originalEvent.maxParticipants,
-          isPublic: originalEvent.isPublic,
-          status: originalEvent.status,
-          communityId: originalEvent.communityId,
-          eventPastorals: pastoralsToDuplicate.length
-            ? {
-                create: pastoralsToDuplicate.map((eventPastoral: any) => ({
-                  communityPastoralId: eventPastoral.communityPastoralId,
-                  role: eventPastoral.role,
-                  isLeader: eventPastoral.isLeader,
-                  requiredPeople: eventPastoral.requiredPeople ?? 0,
-                  notes: eventPastoral.notes,
-                })),
-              }
-            : undefined,
-        },
-        include: {
-          community: {
-            select: {
-              id: true,
-              name: true,
-              parish: {
+      // Evento + escalas de cada data juntos: ou entra tudo, ou nada daquela data
+      const newEvent = await this.prisma
+        .$transaction(async (tx) => {
+          const created = await tx.event.create({
+            data: {
+              title: originalEvent.title,
+              description: originalEvent.description,
+              type: originalEvent.type,
+              startDate: newStartDate,
+              endDate: newEndDate,
+              location: originalEvent.location,
+              isRecurring: false,
+              maxParticipants: originalEvent.maxParticipants,
+              isPublic: originalEvent.isPublic,
+              status: originalEvent.status,
+              communityId: originalEvent.communityId,
+              eventPastorals: pastoralsToDuplicate.length
+                ? {
+                    create: pastoralsToDuplicate.map((eventPastoral: any) => ({
+                      communityPastoralId: eventPastoral.communityPastoralId,
+                      role: eventPastoral.role,
+                      isLeader: eventPastoral.isLeader,
+                      requiredPeople: eventPastoral.requiredPeople ?? 0,
+                      notes: eventPastoral.notes,
+                    })),
+                  }
+                : undefined,
+            },
+            include: {
+              community: {
                 select: {
                   id: true,
                   name: true,
+                  parish: {
+                    select: {
+                      id: true,
+                      name: true,
+                    },
+                  },
+                },
+              },
+              eventPastorals: this.buildEventPastoralsInclude(),
+              _count: {
+                select: {
+                  participants: true,
                 },
               },
             },
-          },
-          eventPastorals: this.buildEventPastoralsInclude(),
-          _count: {
-            select: {
-              participants: true,
-            },
-          },
-        },
-      });
+          });
 
-      if (schedulesToCopy.length > 0) {
-        await this.cloneSchedulesForEvent(
-          schedulesToCopy,
-          originalEvent.startDate,
-          newEvent.id,
-          newStartDate,
-        );
-      }
+          if (schedulesToCopy.length > 0) {
+            await this.cloneSchedulesForEvent(
+              tx,
+              schedulesToCopy,
+              originalEvent.startDate,
+              created.id,
+              newStartDate,
+            );
+          }
 
-      createdEvents.push(newEvent);
+          return created;
+        })
+        .catch((error) => {
+          lastError = error;
+          failedDates.push(dateStr);
+          return null;
+        });
+
+      if (newEvent) createdEvents.push(newEvent);
     }
 
+    // Nenhuma data entrou: o erro vale para a requisição inteira
+    if (createdEvents.length === 0 && lastError) throw lastError;
+
     return {
-      message: `${createdEvents.length} eventos criados com sucesso`,
+      message: failedDates.length
+        ? `${createdEvents.length} eventos criados com sucesso; ${failedDates.length} data(s) não puderam ser criadas`
+        : `${createdEvents.length} eventos criados com sucesso`,
       events: createdEvents,
+      failedDates,
     };
   }
 
@@ -1241,6 +1402,7 @@ export class EventsService {
    * Atribuicoes clonadas voltam para status PENDING (a pessoa precisa reconfirmar).
    */
   private async cloneSchedulesForEvent(
+    tx: Prisma.TransactionClient,
     schedulesToCopy: Array<{
       title: string;
       description: string | null;
@@ -1265,7 +1427,7 @@ export class EventsService {
       const offsetMs = originalSchedule.date.getTime() - originalEventStartDate.getTime();
       const newScheduleDate = new Date(newEventStartDate.getTime() + offsetMs);
 
-      await this.prisma.schedule.create({
+      await tx.schedule.create({
         data: {
           title: originalSchedule.title,
           description: originalSchedule.description,
@@ -1378,12 +1540,15 @@ export class EventsService {
   }
 
   async getEventPastorals(eventId: string, currentUser?: CurrentUser) {
+    let access: 'scope' | 'link' | null = null;
     if (currentUser) {
-      const hasAccess = await this.hierarchyService.hasAccessToEvent(currentUser.id, eventId);
-      if (!hasAccess) {
+      access = await this.resolveEventReadAccess(eventId, currentUser);
+      if (!access) {
         throw new ForbiddenException('Você não tem permissão para acessar este evento');
       }
     }
+    // Acesso só por vínculo de fé: escalados sem contato, como para o fiel
+    const withContacts = access !== 'link' && canSeeEventContacts(currentUser);
 
     const scopedPastoralIds =
       currentUser?.role === UserRole.PASTORAL_COORDINATOR
@@ -1412,7 +1577,7 @@ export class EventsService {
           include: {
             member: {
               // Fiel/voluntário: só o nome dos escalados
-              select: canSeeEventContacts(currentUser) ? MEMBER_CONTACT_SELECT : MEMBER_NAME_SELECT,
+              select: withContacts ? MEMBER_CONTACT_SELECT : MEMBER_NAME_SELECT,
             },
           },
           orderBy: {

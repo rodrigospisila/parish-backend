@@ -107,7 +107,8 @@ export class TitheReminderService {
             [member.userId],
             NotificationType.TITHE,
             'Lembrete do dízimo 💛',
-            'Seu dízimo deste mês ainda não foi registrado. Quando puder, contribua pelo app — leva menos de um minuto.',
+            // Sem "pelo app": no iPhone a área do dízimo fica escondida (regra da loja)
+            'Seu dízimo deste mês ainda não foi registrado. Quando puder, contribua com a sua paróquia.',
             { kind: 'tithe-reminder', referenceMonth: month },
           );
           delivered = true;

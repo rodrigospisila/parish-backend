@@ -417,6 +417,31 @@ describe('DataProposalsService — aprovação e rejeição', () => {
     expect(audit.log).toHaveBeenCalledWith(expect.objectContaining({ action: 'DATA_PROPOSAL_REJECTED', entityId: 'dp-1' }));
   });
 
+  it('reopen devolve a rejeitada à fila, limpa a revisão e audita', async () => {
+    db.state.proposals.push(proposal({ status: 'REJECTED', reviewNote: 'engano', reviewedById: 'u-admin', reviewedAt: new Date() }));
+    const r = await service.reopen('dp-1', admin);
+    expect(r.message).toBe('Proposta devolvida à fila');
+    expect(stored('dp-1')).toMatchObject({ status: 'PENDING', reviewNote: null, reviewedById: null, reviewedAt: null });
+    expect(audit.log).toHaveBeenCalledWith(
+      expect.objectContaining({
+        action: 'UPDATE',
+        entity: 'DataProposal',
+        entityId: 'dp-1',
+        before: expect.objectContaining({ status: 'REJECTED', reviewNote: 'engano' }),
+        metadata: expect.objectContaining({ reopened: true }),
+      }),
+    );
+  });
+
+  it('reopen: aprovada ou pendente → 409; inexistente → 404', async () => {
+    db.state.proposals.push(proposal({ status: 'APPROVED', payload: {} }));
+    db.state.proposals.push(proposal({ id: 'dp-2', payload: {} }));
+    await expect(service.reopen('dp-1', admin)).rejects.toThrow('Proposta aprovada não pode ser reaberta');
+    await expect(service.reopen('dp-2', admin)).rejects.toThrow('Esta proposta já está na fila');
+    await expect(service.reopen('dp-x', admin)).rejects.toThrow(NotFoundException);
+    expect(stored('dp-1').status).toBe('APPROVED');
+  });
+
   it('bulk aprova uma a uma e pula as que exigem edição', async () => {
     db.state.schedules.push(schedule());
     db.state.proposals.push(proposal({ id: 'dp-ok', payload: { type: 'MASS', dayOfWeek: 0, time: '10:00' } }));
@@ -477,7 +502,7 @@ describe('DataProposalsController — acesso', () => {
     }) as unknown as ExecutionContext;
 
   const guard = new RolesGuard(new Reflector());
-  const handlers = ['list', 'summary', 'map', 'approve', 'reject', 'bulk'].map((h) => (DataProposalsController.prototype as any)[h]);
+  const handlers = ['list', 'summary', 'map', 'approve', 'reject', 'reopen', 'bulk'].map((h) => (DataProposalsController.prototype as any)[h]);
 
   it('usa JwtAuthGuard + RolesGuard na classe', () => {
     expect(Reflect.getMetadata(GUARDS_METADATA, DataProposalsController)).toEqual([JwtAuthGuard, RolesGuard]);

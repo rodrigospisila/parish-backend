@@ -1,9 +1,9 @@
 import { Module } from '@nestjs/common';
 import { ConsentsService } from './consents.service';
-import { ConsentsController } from './consents.controller';
+import { ConsentsController, LegalController } from './consents.controller';
 
 @Module({
-  controllers: [ConsentsController],
+  controllers: [ConsentsController, LegalController],
   providers: [ConsentsService],
   exports: [ConsentsService],
 })

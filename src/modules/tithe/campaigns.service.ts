@@ -1,4 +1,4 @@
-import { BadRequestException, ForbiddenException, Injectable, NotFoundException } from '@nestjs/common';
+import { BadRequestException, ForbiddenException, Injectable, Logger, NotFoundException } from '@nestjs/common';
 import { NotificationType, TransactionType } from '@prisma/client';
 import * as QRCode from 'qrcode';
 import { PrismaService } from '../../database/prisma.service';
@@ -8,6 +8,7 @@ import { NotificationsService } from '../notifications/notifications.service';
 import { PdfService } from '../pdf/pdf.service';
 import { buildPixBrCode, normalizeAscii } from './pix-brcode';
 import { TitheService, netPaid, safeName } from './tithe.service';
+import { assertMonthOpen } from '../finance/closed-month';
 
 const MAX_GOAL = 10_000_000;
 const MAX_PLEDGE = 100_000;
@@ -56,6 +57,8 @@ const csvCell = (v: unknown) => {
  */
 @Injectable()
 export class TitheCampaignsService {
+  private readonly logger = new Logger(TitheCampaignsService.name);
+
   constructor(
     private readonly prisma: PrismaService,
     private readonly tithe: TitheService,
@@ -482,34 +485,45 @@ export class TitheCampaignsService {
       select: this.select,
     });
     await this.auditService.log({ actor: this.tithe.auditActor(user), action: 'UPDATE', entity: 'TitheCampaign', entityId: id, before: { status: current.status }, after: { status: 'ACTIVE' } });
-    try {
-      const members = await this.prisma.member.findMany({
-        where: {
-          deletedAt: null,
-          userId: { not: null },
-          ...(updated.communityId ? { communityId: updated.communityId } : { community: { parishId: updated.parishId } }),
-        },
-        select: { userId: true },
-        take: NOTIFY_LIMIT,
-      });
-      const ids = members.map((m) => m.userId!).filter(Boolean);
-      if (ids.length) {
-        const goal = updated.goalAmount ? ` Meta: ${money(updated.goalAmount)}.` : '';
-        const until = updated.endsAt ? ` Até ${day(updated.endsAt)}.` : '';
-        const from = updated.startsAt && updated.startsAt.getTime() > now.getTime() ? ` A partir de ${day(updated.startsAt)}.` : '';
-        await this.notificationsService.notifyUsers(
-          ids,
-          NotificationType.NEWS,
-          `${updated.kind === 'FUND' ? 'Novo fundo' : 'Nova campanha'}: ${updated.name}`,
-          `${(updated.description ?? '').slice(0, 140)}${goal}${until}${from} ${from ? 'Contribua' : 'Contribua já'} pelo app, na área do dízimo.`.trim(),
-          { kind: 'tithe-campaign', campaignId: id },
-        );
-      }
-    } catch {
-      // aviso é conveniência
-    }
+    // Aviso fora da requisição: até 5.000 destinatários não seguram o "Ativar"
+    void this.notifyActivation(updated, now).catch((error) =>
+      this.logger.warn(`Aviso da campanha ${id} não enviado: ${String((error as Error)?.message ?? error).slice(0, 200)}`),
+    );
     const totals = await this.totals([id]);
     return this.present(updated, totals.get(id));
+  }
+
+  /**
+   * Aviso da ativação aos membros com conta. Difusão (`bulk`): quem não tem o
+   * app não recebe SMS pago por campanha. O texto não manda "contribuir pelo
+   * app": no iPhone a área do dízimo fica escondida (regra da loja).
+   */
+  private async notifyActivation(
+    campaign: { id: string; kind: string; name: string; description: string | null; goalAmount: number | null; startsAt: Date | null; endsAt: Date | null; communityId: string | null; parishId: string },
+    now: Date,
+  ) {
+    const members = await this.prisma.member.findMany({
+      where: {
+        deletedAt: null,
+        userId: { not: null },
+        ...(campaign.communityId ? { communityId: campaign.communityId } : { community: { parishId: campaign.parishId } }),
+      },
+      select: { userId: true },
+      take: NOTIFY_LIMIT,
+    });
+    const ids = members.map((m) => m.userId!).filter(Boolean);
+    if (!ids.length) return;
+    const goal = campaign.goalAmount ? ` Meta: ${money(campaign.goalAmount)}.` : '';
+    const until = campaign.endsAt ? ` Até ${day(campaign.endsAt)}.` : '';
+    const from = campaign.startsAt && campaign.startsAt.getTime() > now.getTime() ? ` A partir de ${day(campaign.startsAt)}.` : '';
+    await this.notificationsService.notifyUsers(
+      ids,
+      NotificationType.NEWS,
+      `${campaign.kind === 'FUND' ? 'Novo fundo' : 'Nova campanha'}: ${campaign.name}`,
+      `${(campaign.description ?? '').slice(0, 140)}${goal}${until}${from} Saiba como participar com a sua comunidade.`.trim(),
+      { kind: 'tithe-campaign', campaignId: campaign.id },
+      { bulk: true },
+    );
   }
 
   async close(user: CurrentUser, id: string) {
@@ -531,7 +545,8 @@ export class TitheCampaignsService {
     if (campaign.status === 'CLOSED') throw new BadRequestException('Campanha encerrada — não recebe mais lançamentos');
     const amount = Math.round(Number(dto.amount) * 100) / 100;
     if (!Number.isFinite(amount) || amount <= 0 || amount > MAX_ENTRY) throw new BadRequestException('Valor inválido');
-    let date = new Date();
+    // Dia civil de Brasília às 12:00Z (a hora real à noite cairia no dia/mês seguinte)
+    let date = new Date(`${civilDay(new Date())}T12:00:00.000Z`);
     if (dto.date) {
       const raw = String(dto.date).slice(0, 10);
       const match = /^(\d{4})-(\d{2})-(\d{2})$/.exec(raw);
@@ -553,6 +568,7 @@ export class TitheCampaignsService {
     } else if (scope.communityIds) {
       communityId = scope.communityIds[0] ?? null;
     }
+    await assertMonthOpen(this.prisma, { parishId: campaign.parishId, communityId, date });
     const parish = await this.prisma.parish.findUnique({ where: { id: campaign.parishId }, select: { dioceseId: true } });
     const entry = await this.prisma.financialTransaction.create({
       data: {

@@ -196,3 +196,87 @@ describe('HierarchyService (filtros de escopo)', () => {
     });
   });
 });
+
+/**
+ * BESC-01: escala SEM evento (agenda fixa de Missa e escala avulsa) — a gestão
+ * fazia check-in/remoção/substituição e recebia 403.
+ */
+describe('HierarchyService.hasAccessToAssignment (escala sem evento)', () => {
+  const users: Record<string, any> = {
+    paroco: { id: 'paroco', role: UserRole.PARISH_ADMIN, parishId: 'p1', member: null },
+    outroParoco: { id: 'outroParoco', role: UserRole.PARISH_ADMIN, parishId: 'p2', member: null },
+    coord: { id: 'coord', role: UserRole.COMMUNITY_COORDINATOR, parishId: 'p1', communityId: 'c1', member: null },
+    musica: {
+      id: 'musica',
+      role: UserRole.PASTORAL_COORDINATOR,
+      parishId: 'p1',
+      communityId: 'c1',
+      member: { id: 'm-musica', pastoralMemberships: [{ communityPastoralId: 'cp-musica' }] },
+    },
+    fiel: { id: 'fiel', role: UserRole.FAITHFUL, parishId: 'p1', communityId: 'c1', member: { id: 'm-fiel' } },
+  };
+  const assignment = (communityPastoralId: string | null) => ({
+    id: 'a1',
+    memberId: 'm-escalado',
+    scheduleId: 's1',
+    communityPastoralId,
+    member: { pastoralMemberships: [] },
+    schedule: { eventId: null, communityId: 'c1', event: null },
+  });
+
+  const build = (communityPastoralId: string | null) => {
+    const prisma: any = {
+      user: { findUnique: jest.fn(({ where }) => Promise.resolve(users[where.id] ?? null)) },
+      scheduleAssignment: { findUnique: jest.fn(() => Promise.resolve(assignment(communityPastoralId))) },
+      schedule: { findUnique: jest.fn(() => Promise.resolve({ eventId: null, communityId: 'c1' })) },
+      community: { findUnique: jest.fn(() => Promise.resolve({ id: 'c1', parishId: 'p1', parish: { dioceseId: 'd1' } })) },
+      userCommunity: { findFirst: jest.fn(() => Promise.resolve(null)) },
+      schedulePastoral: { findFirst: jest.fn(() => Promise.resolve(null)) },
+    };
+    return new HierarchyService(prisma);
+  };
+
+  it('pároco e coordenador da comunidade da escala têm acesso', async () => {
+    await expect(build(null).hasAccessToAssignment('paroco', 'a1')).resolves.toBe(true);
+    await expect(build(null).hasAccessToAssignment('coord', 'a1')).resolves.toBe(true);
+  });
+
+  it('pároco de outra paróquia e fiel (que não é o escalado) não têm', async () => {
+    await expect(build(null).hasAccessToAssignment('outroParoco', 'a1')).resolves.toBe(false);
+    await expect(build(null).hasAccessToAssignment('fiel', 'a1')).resolves.toBe(false);
+  });
+
+  it('coordenador de pastoral só na atribuição da pastoral que coordena', async () => {
+    await expect(build('cp-musica').hasAccessToAssignment('musica', 'a1')).resolves.toBe(true);
+    await expect(build('cp-liturgia').hasAccessToAssignment('musica', 'a1')).resolves.toBe(false);
+  });
+});
+
+/**
+ * BESC-05: na escala sem evento, o coordenador de pastoral entrava pela
+ * comunidade principal e podia excluir/cancelar/avisar a escala de outras
+ * pastorais. Agora entra só pela pastoral que coordena ligada à escala.
+ */
+describe('HierarchyService.hasAccessToSchedule (coordenador de pastoral)', () => {
+  const musica = {
+    id: 'musica',
+    role: UserRole.PASTORAL_COORDINATOR,
+    parishId: 'p1',
+    communityId: 'c1',
+    member: { id: 'm-musica', pastoralMemberships: [{ communityPastoralId: 'cp-musica' }] },
+  };
+  const build = (linked: boolean) =>
+    new HierarchyService({
+      user: { findUnique: jest.fn(() => Promise.resolve(musica)) },
+      schedule: { findUnique: jest.fn(() => Promise.resolve({ eventId: null, communityId: 'c1' })) },
+      schedulePastoral: { findFirst: jest.fn(() => Promise.resolve(linked ? { id: 'sp1' } : null)) },
+    } as any);
+
+  it('escala da própria comunidade sem a pastoral dele: negado', async () => {
+    await expect(build(false).hasAccessToSchedule('musica', 's1')).resolves.toBe(false);
+  });
+
+  it('escala ligada à pastoral que coordena: liberado', async () => {
+    await expect(build(true).hasAccessToSchedule('musica', 's1')).resolves.toBe(true);
+  });
+});

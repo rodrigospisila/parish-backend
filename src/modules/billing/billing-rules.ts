@@ -258,12 +258,14 @@ export function snapshotsFromCheckoutEvents(events: Array<{ communityId: string;
 
 /**
  * Retrato que a cobrança paga cobre:
- * 1. o retrato do externalReference da cobrança, se o valor bate;
- * 2. senão, o retrato mais recente DEPOIS dele com o mesmo valor (cobrança em
- *    aberto reajustada pelo updatePendingPayments numa alteração posterior);
- * 3. senão, o próprio retrato da cobrança (foi gerada com ele), desde que o
+ * 1. o retrato mais recente DEPOIS do externalReference da cobrança com o
+ *    mesmo valor — a cobrança em aberto segue a alteração posterior
+ *    (updatePendingPayments) e mantém o externalReference antigo; vem antes
+ *    do próprio retrato para a troca de uma comunidade por outra de MESMO
+ *    preço ativar a escolhida, não a que saiu;
+ * 2. senão, o próprio retrato da cobrança (foi gerada com ele), desde que o
  *    valor pago não seja menor que o dele (nunca ativa mais do que foi pago);
- * 4. sem retrato no externalReference: o mais recente com o mesmo valor.
+ * 3. sem retrato no externalReference: o mais recente com o mesmo valor.
  * null = nenhuma contratação corresponde (não ativa nada; o SYSTEM_ADMIN confere).
  */
 export function pickChargeCoverage(
@@ -278,7 +280,6 @@ export function pickChargeCoverage(
     const index = snapshots.findIndex((snapshot) => snapshot.checkoutRef === charge.checkoutRef);
     if (index >= 0) {
       const own = snapshots[index];
-      if (own.valueCents === charge.valueCents) return own;
       return latestMatching(snapshots.slice(index + 1)) ?? (charge.valueCents >= own.valueCents ? own : null);
     }
   }

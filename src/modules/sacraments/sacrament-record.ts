@@ -68,6 +68,26 @@ export function isCatechesisCompletionRecord(row: { notes?: string | null }): bo
   return (row.notes ?? '').trimStart().startsWith('Concluído na catequese');
 }
 
+/**
+ * Primeira Eucaristia não imprime caráter, mas é recebida uma vez por pessoa:
+ * o assento é lavrado SOBRE o informado que a conclusão da catequese gravou,
+ * em vez de deixar duas "Primeira Eucaristia" no histórico.
+ */
+export function promotesCatechesisInformed(type: SacramentType | string | null | undefined): boolean {
+  return type === SacramentType.FIRST_COMMUNION;
+}
+
+/**
+ * Registro informado da catequese que o assento novo deve promover: só quando
+ * o membro ainda não tem assento (RECORD) do tipo. `rows` = registros do tipo.
+ */
+export function catechesisInformedToPromote<T extends { recordKind: string; notes?: string | null }>(
+  rows: T[],
+): T | null {
+  if (rows.some((row) => row.recordKind !== 'INFORMED')) return null;
+  return rows.find((row) => isCatechesisCompletionRecord(row)) ?? null;
+}
+
 /** Linha de anotação de retificação gravada no `notes` do assento. */
 const RECTIFICATION_LINE = /^Retificação em \d{2}\/\d{2}\/\d{4}: /;
 

@@ -40,10 +40,13 @@ describe('financeiro — plano por rota', () => {
     expect(gatesOf(FinanceController)).toEqual({
       createTransaction: 'finance@community',
       listTransactions: 'finance@community',
+      // Estornos: correção de dinheiro já lançado segue aberta sem plano
+      reverseTransaction: 'aberta',
       summary: 'finance@community',
       registerTither: 'tithe@parish member:body.memberId',
       listTithers: 'tithe@parish',
       addContribution: 'tithe@parish',
+      reverseContribution: 'aberta',
       contributionsByMonth: 'tithe@parish',
     });
   });
@@ -84,17 +87,22 @@ describe('financeiro — listas agregadas filtradas pelo plano (só no modo on)'
     }) as any;
 
   it('lançamentos: on tira os das comunidades sem plano (os da paróquia ficam); log/off/sem serviço não mudam nada', async () => {
-    const prisma: any = { financialTransaction: { findMany: jest.fn().mockResolvedValue(rows) } };
+    const prisma: any = {
+      financialTransaction: { findMany: jest.fn(async ({ where }: any) => (where.reversalOfId ? [] : rows)) },
+      titheContribution: { findMany: jest.fn().mockResolvedValue([]) },
+      catechesisFeePayment: { findMany: jest.fn().mockResolvedValue([]) },
+    };
+    const listed = (items: typeof rows) => items.map((row) => ({ ...row, origin: 'MANUAL', reversible: true }));
     const on = new FinanceService(prisma, {} as any, {} as any, planAccess('on'));
-    await expect(on.listTransactions(parishAdmin, {})).resolves.toEqual([rows[0], rows[2]]);
+    await expect(on.listTransactions(parishAdmin, {})).resolves.toEqual(listed([rows[0], rows[2]]));
 
     for (const mode of ['log', 'off'] as const) {
       const access = planAccess(mode);
       const service = new FinanceService(prisma, {} as any, {} as any, access);
-      await expect(service.listTransactions(parishAdmin, {})).resolves.toEqual(rows);
+      await expect(service.listTransactions(parishAdmin, {})).resolves.toEqual(listed(rows));
       expect(access.filterByPlan).not.toHaveBeenCalled();
     }
-    await expect(new FinanceService(prisma, {} as any, {} as any).listTransactions(parishAdmin, {})).resolves.toEqual(rows);
+    await expect(new FinanceService(prisma, {} as any, {} as any).listTransactions(parishAdmin, {})).resolves.toEqual(listed(rows));
   });
 
   it('balancetes: on tira os das comunidades sem plano; log não muda', async () => {
@@ -105,7 +113,10 @@ describe('financeiro — listas agregadas filtradas pelo plano (só no modo on)'
       status: 'DRAFT',
       community: row.communityId ? { id: row.communityId, name: row.communityId } : null,
     }));
-    const prisma: any = { financialStatement: { findMany: jest.fn().mockResolvedValue(statements) } };
+    const prisma: any = {
+      financialStatement: { findMany: jest.fn().mockResolvedValue(statements) },
+      financialTransaction: { groupBy: jest.fn().mockResolvedValue([]) },
+    };
     const build = (mode: 'log' | 'on') => {
       const service = new StatementsService(prisma, {} as any, {} as any, {} as any, {} as any, planAccess(mode));
       // Escopo e apresentação não são o assunto aqui

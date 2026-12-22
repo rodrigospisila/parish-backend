@@ -23,7 +23,11 @@ describe('MassSchedulesService — agenda fixa', () => {
 
   beforeEach(async () => {
     prisma = {
-      massSchedule: { findMany: jest.fn().mockResolvedValue([]), findUnique: jest.fn() },
+      massSchedule: {
+        findMany: jest.fn().mockResolvedValue([]),
+        findUnique: jest.fn(),
+        count: jest.fn().mockResolvedValue(0),
+      },
       massScheduleCancellation: {
         findMany: jest.fn().mockResolvedValue([]),
         findUnique: jest.fn().mockResolvedValue(null),
@@ -332,6 +336,43 @@ describe('MassSchedulesService — agenda fixa', () => {
       // serviço montado sem PlanAccessService (injeção opcional)
       await service.update('conf', { pastoralSettings: pastorais } as any, parishAdmin);
       expect(prisma.massSchedule.update.mock.calls[1][0].data.pastorals.create).toHaveLength(1);
+    });
+
+    it('BPLA-05: gerar escala de horário de comunidade sem plano → 403 PLAN_REQUIRED (plataforma passa)', async () => {
+      await expect(comPlano.generateSchedule('conf', { date: '2026-11-11' } as any, parishAdmin)).rejects.toMatchObject({
+        response: { code: 'PLAN_REQUIRED', feature: 'schedules', communityId: 'c1' },
+      });
+      expect(plan.communityHasAccess).toHaveBeenCalledWith('c1');
+      // SYSTEM_ADMIN passa do plano e segue para a validação seguinte (sem pastoral vinculada)
+      await expect(
+        comPlano.generateSchedule('conf', { date: '2026-11-11' } as any, { id: 'sys', role: UserRole.SYSTEM_ADMIN } as any),
+      ).rejects.toThrow('Vincule ao menos uma pastoral');
+    });
+
+    it('BPLA-05: pendências tiram as ocorrências de comunidade sem plano', async () => {
+      const filterByPlan = jest.fn(async (_u: unknown, items: any[], of: (i: any) => string) =>
+        items.filter((i) => of(i) === 'c1'),
+      );
+      const comFiltro = new MassSchedulesService(prisma, hierarchy as any, audit as any, notifications as any, {
+        ...plan,
+        filterByPlan,
+      } as any);
+      const occ = (massScheduleId: string, communityId: string) => ({
+        massScheduleId,
+        start: '2026-11-11T15:00:00',
+        community: { id: communityId, name: communityId },
+        cancelled: false,
+      });
+      jest.spyOn(comFiltro, 'expandOccurrences').mockResolvedValue([occ('m1', 'c1'), occ('m2', 'capela')] as any);
+      prisma.massSchedule.findMany.mockResolvedValue([
+        { id: 'm1', pastorals: [{ communityPastoralId: 'cp1', requiredPeople: 1, communityPastoral: null }] },
+      ]);
+
+      const res = await comFiltro.pendingOccurrences('2026-11-10', '2026-11-12', parishAdmin);
+
+      expect(filterByPlan).toHaveBeenCalledWith(parishAdmin, expect.any(Array), expect.any(Function));
+      expect(prisma.massSchedule.findMany.mock.calls[0][0].where).toEqual({ id: { in: ['m1'] } });
+      expect(res.map((o: any) => o.massScheduleId)).toEqual(['m1']);
     });
   });
 
@@ -715,12 +756,17 @@ describe('MassSchedulesService — agenda fixa', () => {
     });
 
     describe('aviso para quem favoritou', () => {
+      // O aviso sai fora do caminho da requisição: espera a fila de promessas esvaziar
+      const flush = () => new Promise((resolve) => setImmediate(resolve));
+
       beforeEach(() => {
         prisma.massScheduleFavorite.findMany.mockResolvedValue([{ userId: 'fiel1' }, { userId: 'fiel2' }]);
       });
 
-      it('suspensão para HOJE avisa os favoritos (menos o autor)', async () => {
+      it('suspensão para HOJE avisa os favoritos (menos o autor), como difusão (sem SMS)', async () => {
         await service.cancelOccurrences('conf', { dates: [HOJE], reason: 'Agenda dos padres' }, coordenador);
+        await flush();
+        expect(notifications.notifyUsers.mock.calls[0][5]).toEqual({ bulk: true });
         expect(prisma.massScheduleFavorite.findMany.mock.calls[0][0].where).toEqual({
           massScheduleId: 'conf',
           userId: { not: 'autor' },
@@ -737,15 +783,23 @@ describe('MassSchedulesService — agenda fixa', () => {
       it('suspensão para AMANHÃ diz "amanhã"; reativação diz "voltou a acontecer"', async () => {
         prisma.massSchedule.findUnique.mockResolvedValue(confissao({ dayOfWeek: 5 })); // sexta 25/09
         await service.cancelOccurrences('conf', { dates: ['2026-09-25'] }, coordenador);
+        await flush();
         expect(notifications.notifyUsers.mock.calls[0][2]).toBe('Confissão das 15:00 não vai acontecer amanhã');
 
         prisma.massScheduleCancellation.findUnique.mockResolvedValue({ id: 'cx', reason: null });
         await service.restoreOccurrence('conf', '2026-09-25', coordenador);
+        await flush();
         expect(notifications.notifyUsers.mock.calls[1][2]).toBe('Confissão das 15:00 voltou a acontecer amanhã');
+      });
+
+      it('suspensão não espera o aviso terminar para responder', async () => {
+        notifications.notifyUsers.mockReturnValue(new Promise(() => undefined));
+        await expect(service.cancelOccurrences('conf', { dates: [HOJE] }, coordenador)).resolves.toHaveLength(1);
       });
 
       it('data mais distante não dispara push', async () => {
         await service.cancelOccurrences('conf', { dates: ['2026-10-01', '2026-10-08'] }, coordenador);
+        await flush();
         expect(prisma.massScheduleFavorite.findMany).not.toHaveBeenCalled();
         expect(notifications.notifyUsers).not.toHaveBeenCalled();
       });
@@ -753,6 +807,7 @@ describe('MassSchedulesService — agenda fixa', () => {
       it('falha no aviso não derruba a suspensão', async () => {
         notifications.notifyUsers.mockRejectedValue(new Error('expo fora'));
         await expect(service.cancelOccurrences('conf', { dates: [HOJE] }, coordenador)).resolves.toHaveLength(1);
+        await flush();
       });
     });
 
@@ -917,7 +972,15 @@ describe('MassSchedulesService — agenda fixa', () => {
       });
       prisma.massSchedule.findMany.mockResolvedValue([linhaAgenda('AC'), linhaAgenda('SP')]);
       const r = await service.findAll('c1');
-      expect(prisma.massSchedule.findMany.mock.calls[0][0].where).toEqual({ communityId: 'c1' });
+      // Especial (data única) vencido fica de fora; o "hoje" é o do Acre (o mais cedo do país)
+      expect(prisma.massSchedule.findMany.mock.calls[0][0].where).toEqual({
+        communityId: 'c1',
+        OR: [
+          { isSpecial: false },
+          { specialDate: null },
+          { specialDate: { gte: new Date('2026-09-25T00:00:00.000Z') } },
+        ],
+      });
       expect(r[0].upcomingCancellations.map((c) => c.date)).toEqual(['2026-09-25', '2026-09-27']);
       expect(r[1].upcomingCancellations.map((c) => c.date)).toEqual(['2026-09-27']);
       // o contrato da comunidade continua { id, name }
@@ -960,6 +1023,41 @@ describe('MassSchedulesService — agenda fixa', () => {
       // Contrato antigo preservado: horário "cru" + comunidade { id, name }, sem o array interno
       expect(r[0]).toEqual(expect.objectContaining({ id: 's-AC', time: '19:00', community: { id: 'c1', name: 'Matriz' } }));
       expect(r[0]).not.toHaveProperty('cancellations');
+    });
+  });
+
+  describe('favoritos valem para horário de qualquer comunidade (BAGE-01)', () => {
+    const fiel = { id: 'fiel', role: UserRole.FAITHFUL, communityId: 'c-principal' } as any;
+
+    beforeEach(() => {
+      prisma.massScheduleFavorite.upsert = jest.fn().mockResolvedValue({});
+      prisma.massScheduleFavorite.deleteMany = jest.fn().mockResolvedValue({ count: 1 });
+    });
+
+    it('fiel favorita e desfavorita horário de comunidade secundária (antes: 403)', async () => {
+      prisma.massSchedule.findUnique.mockResolvedValue({ id: 's2', communityId: 'c-secundaria' });
+
+      await expect(service.addFavorite('s2', fiel)).resolves.toEqual({ massScheduleId: 's2', favorite: true });
+      await expect(service.removeFavorite('s2', fiel)).resolves.toEqual({ massScheduleId: 's2', favorite: false });
+      expect(prisma.massScheduleFavorite.upsert.mock.calls[0][0].create).toEqual({
+        userId: 'fiel',
+        massScheduleId: 's2',
+      });
+    });
+
+    it('horário inexistente → 404', async () => {
+      prisma.massSchedule.findUnique.mockResolvedValue(null);
+
+      await expect(service.addFavorite('nao-existe', fiel)).rejects.toBeInstanceOf(NotFoundException);
+    });
+
+    it('lista: todos os favoritos do usuário; communityId só filtra quando vier', async () => {
+      await service.getFavorites(fiel);
+      await service.getFavorites(fiel, 'c-secundaria');
+
+      const [semFiltro, comFiltro] = prisma.massScheduleFavorite.findMany.mock.calls.map((c: any[]) => c[0].where);
+      expect(semFiltro).toEqual({ userId: 'fiel' });
+      expect(comFiltro).toEqual({ userId: 'fiel', massSchedule: { communityId: 'c-secundaria' } });
     });
   });
 
@@ -1201,6 +1299,67 @@ describe('MassSchedulesService — agenda fixa', () => {
       expect(hoje).toHaveBeenCalledWith('AC');
       // a busca do horário traz a UF
       expect(prisma.massSchedule.findUnique.mock.calls[0][0].include.community.select.state).toBe(true);
+    });
+  });
+
+  describe('auditoria e rota pública do horário (BAGE-11/BAGE-14)', () => {
+    const missa = {
+      id: 'm1',
+      communityId: 'c1',
+      type: MassScheduleType.MASS,
+      time: '19:00',
+      endTime: null,
+      recurrence: 'WEEKLY',
+      dayOfWeek: 0,
+      dayOfMonth: null,
+      weeksOfMonth: [],
+      isSpecial: false,
+      specialDate: null,
+      notes: null,
+      community: { id: 'c1', name: 'Matriz' },
+      pastorals: [
+        { communityPastoralId: 'cp1', requiredPeople: 2, communityPastoral: { globalPastoral: { name: 'Liturgia' } } },
+      ],
+    };
+
+    beforeEach(() => {
+      prisma.community.findUnique = jest.fn().mockResolvedValue({ id: 'c1', parishId: 'p1' });
+      prisma.massSchedule.findUnique.mockResolvedValue(missa);
+      prisma.massSchedule.create = jest.fn(async ({ data }: any) => ({ ...missa, id: 'novo', ...data }));
+      prisma.massSchedule.update = jest.fn(async ({ data }: any) => ({ ...missa, ...data }));
+      prisma.massSchedule.delete = jest.fn().mockResolvedValue({ id: 'm1' });
+      prisma.massScheduleFavorite.count = jest.fn().mockResolvedValue(37);
+    });
+
+    it('criar, editar e apagar ficam na auditoria (apagar guarda o retrato e os favoritos)', async () => {
+      await service.create({ communityId: 'c1', type: 'MASS', time: '07:00', dayOfWeek: 0 } as any, parishAdmin);
+      await service.update('m1', { time: '19:30' } as any, parishAdmin);
+      await service.remove('m1', parishAdmin);
+
+      const entries = audit.log.mock.calls.map(([entry]: any[]) => entry);
+      expect(entries.map((entry: any) => [entry.action, entry.entity])).toEqual([
+        ['CREATE', 'MassSchedule'],
+        ['UPDATE', 'MassSchedule'],
+        ['DELETE', 'MassSchedule'],
+      ]);
+      expect(entries[0]).toMatchObject({ entityId: 'novo', actor: { id: 'u1' }, after: { time: '07:00' } });
+      expect(entries[1]).toMatchObject({ before: { time: '19:00' }, after: { time: '19:30' } });
+      expect(entries[2]).toMatchObject({
+        entityId: 'm1',
+        before: { time: '19:00', dayOfWeek: 0, pastorals: [{ communityPastoralId: 'cp1', name: 'Liturgia', requiredPeople: 2 }] },
+        metadata: { communityId: 'c1', favoritesCount: 37 },
+      });
+    });
+
+    it('GET /mass-schedules/:id público: só nome/cidade/UF da comunidade e nunca de comunidade arquivada', async () => {
+      prisma.massSchedule.findFirst = jest.fn().mockResolvedValue(missa);
+      await service.findPublicOne('m1');
+      const args = prisma.massSchedule.findFirst.mock.calls[0][0];
+      expect(args.where).toEqual({ id: 'm1', community: { deletedAt: null } });
+      expect(args.include.community).toEqual({ select: { id: true, name: true, city: true, state: true } });
+
+      prisma.massSchedule.findFirst.mockResolvedValue(null);
+      await expect(service.findPublicOne('m-arquivado')).rejects.toBeInstanceOf(NotFoundException);
     });
   });
 });

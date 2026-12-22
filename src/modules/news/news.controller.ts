@@ -37,6 +37,7 @@ export class NewsController {
 
   // Leituras PÚBLICAS (sem login o guard do plano não age): o NewsService
   // corta os avisos de comunidades sem acesso no PLAN_ENFORCEMENT=on.
+  // As listas exigem communityId (400 sem ele) e têm teto de itens.
   @Get()
   findAll(
     @Query('communityId') communityId?: string,
@@ -52,8 +53,8 @@ export class NewsController {
     @Query('communityId') communityId?: string,
     @Query('limit') limit?: string,
   ) {
-    const limitNum = limit ? parseInt(limit) : 10;
-    return this.newsService.findRecent(communityId, limitNum);
+    // Padrão 10, teto 50 e valor inválido no padrão: no service
+    return this.newsService.findRecent(communityId, limit ? parseInt(limit, 10) : undefined);
   }
 
   @Get('urgent')

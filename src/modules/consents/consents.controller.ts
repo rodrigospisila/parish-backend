@@ -33,3 +33,17 @@ export class ConsentsController {
     return { policyVersion: CURRENT_POLICY_VERSION };
   }
 }
+
+/**
+ * Versão vigente da política e dos termos, PÚBLICA (LGPD-10): as páginas
+ * /privacidade e /termos (sem login) mostram a mesma versão que o aceite
+ * grava em acceptedTermsVersion/Consent.policyVersion. Limite geral por IP
+ * do guard global.
+ */
+@Controller('legal')
+export class LegalController {
+  @Get('policy-version')
+  policyVersion() {
+    return { policyVersion: CURRENT_POLICY_VERSION };
+  }
+}

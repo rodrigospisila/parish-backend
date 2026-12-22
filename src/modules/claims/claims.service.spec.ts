@@ -6,7 +6,7 @@ import {
   ServiceUnavailableException,
 } from '@nestjs/common';
 import { UserRole } from '@prisma/client';
-import { ClaimsService, CLAIM_MAX_PER_EMAIL_24H } from './claims.service';
+import { ClaimsService, CLAIM_MAX_PER_EMAIL_24H, CLAIM_REMOVED_NAME } from './claims.service';
 import {
   CLAIM_CODE_MAX_ATTEMPTS,
   claimCodeMatches,
@@ -49,7 +49,7 @@ describe('ClaimsService (C1)', () => {
   };
   let messaging: { sendSms: jest.Mock; smsConfigured: boolean };
   let email: { trySend: jest.Mock; configured: boolean };
-  let audit: { log: jest.Mock };
+  let audit: { log: jest.Mock; pseudonymizeSubject: jest.Mock };
   let planAccess: { invalidate: jest.Mock };
   let notifications: { notifyUser: jest.Mock; notifyUsers: jest.Mock };
   let service: ClaimsService;
@@ -110,6 +110,7 @@ describe('ClaimsService (C1)', () => {
       user: {
         count: jest.fn().mockResolvedValue(0),
         findMany: jest.fn().mockResolvedValue([]),
+        findUnique: jest.fn().mockResolvedValue(null),
       },
       notification: { findFirst: jest.fn().mockResolvedValue(null) },
       $transaction: jest.fn(async (cb: any) => cb(tx)),
@@ -131,7 +132,7 @@ describe('ClaimsService (C1)', () => {
       smsConfigured: false,
     };
     email = { trySend: jest.fn().mockResolvedValue(false), configured: false };
-    audit = { log: jest.fn() };
+    audit = { log: jest.fn(), pseudonymizeSubject: jest.fn().mockResolvedValue(0) };
     planAccess = { invalidate: jest.fn() };
     notifications = {
       notifyUser: jest.fn().mockResolvedValue(null),
@@ -244,7 +245,7 @@ describe('ClaimsService (C1)', () => {
         );
       });
 
-      it('1º pedido da paróquia em 24 h: avisa a gestão atual e a plataforma, sem push urgente nem SMS', async () => {
+      it('1º pedido da paróquia em 24 h: avisa a gestão atual e a plataforma, sem push urgente', async () => {
         prisma.parishClaim.count.mockResolvedValueOnce(0).mockResolvedValueOnce(3); // e-mail 24 h; fila aberta
         await service.create('p1', body, null);
         await flush();
@@ -261,8 +262,8 @@ describe('ClaimsService (C1)', () => {
         expect(platform[1]).toBe('TEAM_BROADCAST');
         expect(platform[3]).toContain('Há 3 pedidos aguardando análise');
         expect(platform[4]).toMatchObject({ kind: 'PARISH_CLAIM_QUEUE' });
-        // S2: o e-mail aos SYSTEM_ADMIN sai pelo próprio fluxo — sem e-mail/SMS de reserva
-        expect(platform[5]).toEqual({ bulk: true, skipFallback: true });
+        // JORN-10: sem SMTP (configured=false) a cadeia de reserva fica livre (pode chegar ao SMS)
+        expect(platform[5]).toEqual({ bulk: false, skipFallback: false, essential: true });
         expect(email.trySend).toHaveBeenCalledTimes(2);
         expect(current[0]).toEqual(['pa1', 'pa2']);
         expect(current[1]).toBe('TEAM_BROADCAST');
@@ -270,14 +271,55 @@ describe('ClaimsService (C1)', () => {
         for (const call of notifications.notifyUsers.mock.calls) expect(call[1]).not.toBe('URGENT_NOTICE');
       });
 
-      it('outro pedido da mesma paróquia em 24 h (e-mail descartável novo): grava, mas ninguém é avisado de novo', async () => {
+      it('outro pedido da mesma paróquia em 24 h (ex.: reenvio depois da recusa): a gestão atual não é avisada de novo, a plataforma sim', async () => {
         tx.parishClaim.count.mockResolvedValueOnce(1);
         const out = await service.create('p1', { ...body, email: 'novo-descartavel@x.com' }, null);
         await flush();
         expect(out.claimId).toBe('cl1');
         expect(tx.parishClaim.create).toHaveBeenCalled();
+        // BENT-01: o teto por paróquia vale só para a gestão atual (antifraude)
+        expect(notifications.notifyUsers).toHaveBeenCalledTimes(1);
+        expect(notifications.notifyUsers.mock.calls[0][0]).toEqual(['sys1', 'sys2']);
+        expect(notifications.notifyUsers.mock.calls[0][4]).toMatchObject({ kind: 'PARISH_CLAIM_QUEUE' });
+      });
+
+      it('rotina: pedido que chegou dentro da janela do último aviso é avisado depois (agregado)', async () => {
+        const now = new Date();
+        const last = new Date(now.getTime() - 20 * 60_000);
+        prisma.notification.findFirst.mockResolvedValueOnce({ createdAt: last });
+        prisma.parishClaim.count.mockResolvedValueOnce(2).mockResolvedValueOnce(5);
+        await expect(service.remindPlatform(now)).resolves.toBe(2);
+        expect(prisma.parishClaim.count.mock.calls[0][0].where).toMatchObject({
+          status: { in: ['PENDING', 'VERIFIED'] },
+          createdAt: { gt: last },
+        });
+        expect(notifications.notifyUsers).toHaveBeenCalledTimes(1);
+        const [ids, , title, text, data, options] = notifications.notifyUsers.mock.calls[0];
+        expect(ids).toEqual(['sys1', 'sys2']);
+        expect(title).toBe('Reivindicações de paróquia aguardando');
+        expect(text).toContain('Chegaram 2 pedidos novos');
+        expect(text).toContain('Há 5 pedidos aguardando');
+        expect(data).toEqual({ kind: 'PARISH_CLAIM_QUEUE' });
+        // RB-PLANO-ENTRADA-03: essencial, senão o opt-out apagava a marca do último aviso
+        expect(options).toEqual({ bulk: false, skipFallback: false, essential: true });
+      });
+
+      it('JORN-10: com SMTP o e-mail sai pelo próprio fluxo — sem e-mail/SMS de reserva (S2)', async () => {
+        email.configured = true;
+        prisma.parishClaim.count.mockResolvedValueOnce(1).mockResolvedValueOnce(1);
+        await expect(service.remindPlatform(new Date())).resolves.toBe(1);
+        expect(notifications.notifyUsers.mock.calls[0][5]).toEqual({ bulk: false, skipFallback: true, essential: true });
+        expect(email.trySend).toHaveBeenCalledTimes(2);
+      });
+
+      it('rotina: aviso há menos de 15 min ou nada novo → não avisa', async () => {
+        const now = new Date();
+        prisma.notification.findFirst.mockResolvedValueOnce({ createdAt: new Date(now.getTime() - 5 * 60_000) });
+        await expect(service.remindPlatform(now)).resolves.toBe(0);
+        prisma.notification.findFirst.mockResolvedValueOnce({ createdAt: new Date(now.getTime() - 60 * 60_000) });
+        prisma.parishClaim.count.mockResolvedValueOnce(0);
+        await expect(service.remindPlatform(now)).resolves.toBe(0);
         expect(notifications.notifyUsers).not.toHaveBeenCalled();
-        expect(email.trySend).not.toHaveBeenCalled();
       });
 
       it('plataforma agregada: já houve aviso de fila nos últimos 15 min → só a gestão da paróquia é avisada', async () => {
@@ -385,6 +427,48 @@ describe('ClaimsService (C1)', () => {
         claimRow({ codeHash, codeSentAt: new Date(Date.now() - 31 * 60_000) }),
       );
       await expect(service.verifyCode('cl1', '123456')).rejects.toThrow(/venceu/);
+    });
+  });
+
+  describe('fila (GET /platform/claims)', () => {
+    const row = (over: Record<string, any> = {}) => ({
+      ...claimRow(over),
+      grantedUserId: null,
+      parish: { id: 'p1', name: 'Paróquia São José', city: 'Imbituva', state: 'PR', phone: null, email: null, managedAt: null, diocese: null },
+    });
+
+    beforeEach(() => {
+      prisma.user.groupBy = jest.fn().mockResolvedValue([]);
+      prisma.userInvite = { findMany: jest.fn().mockResolvedValue([]) };
+    });
+
+    it('WPLA-13: página com total; em análise, do mais antigo para o mais novo', async () => {
+      prisma.parishClaim.findMany.mockResolvedValue([row()]);
+      prisma.parishClaim.count.mockResolvedValue(412);
+      const out = await service.list({ status: 'PENDING' as any });
+      expect(out).toMatchObject({ total: 412, limit: 300, offset: 0 });
+      expect(out.items).toHaveLength(1);
+      const args = prisma.parishClaim.findMany.mock.calls[0][0];
+      expect(args.orderBy).toEqual({ createdAt: 'asc' });
+      expect(args.take).toBe(300);
+      expect(args.skip).toBe(0);
+      expect(prisma.parishClaim.count.mock.calls[0][0].where).toEqual(args.where);
+    });
+
+    it('WPLA-13: busca por nome/e-mail/paróquia/cidade (e celular com 4+ dígitos); outras situações, mais novos primeiro', async () => {
+      await service.list({ status: 'APPROVED' as any, search: '  São  José ', limit: 25, offset: 50 });
+      const args = prisma.parishClaim.findMany.mock.calls[0][0];
+      expect(args.orderBy).toEqual({ createdAt: 'desc' });
+      expect(args.take).toBe(25);
+      expect(args.skip).toBe(50);
+      const [status, search] = args.where.AND;
+      expect(status).toEqual({ status: 'APPROVED' });
+      expect(search.OR).toHaveLength(4);
+      expect(search.OR[2]).toEqual({ parish: { name: { contains: 'São José', mode: 'insensitive' } } });
+
+      await service.list({ search: '(42) 9999' });
+      const phoneSearch = prisma.parishClaim.findMany.mock.calls[1][0].where.AND[0];
+      expect(phoneSearch.OR).toContainEqual({ phone: { contains: '429999' } });
     });
   });
 
@@ -512,9 +596,14 @@ describe('ClaimsService (C1)', () => {
 
     it('S12: desfazer com conta já promovida avisa para ajustar na tela de Usuários; corrida → 409', async () => {
       prisma.parishClaim.findUnique.mockResolvedValue(claimRow({ status: 'APPROVED', grantedUserId: 'u9' }));
+      const account = { id: 'u9', name: 'Pedro', email: 'pedro@x.com', phone: null, role: 'PARISH_ADMIN', parishId: 'p1', isActive: true };
+      prisma.user.findUnique.mockResolvedValueOnce(account);
       const out: any = await service.review('cl1', { action: 'REJECT' } as any, reviewer);
       expect(out.grantedUserId).toBe('u9');
       expect(out.warning).toContain('tela de Usuários');
+      // WPLA-01: quem continua com a gestão vem na resposta (alerta fixo no painel)
+      expect(out.grantedAccount).toEqual(account);
+      expect(prisma.user.findUnique.mock.calls[0][0].where).toEqual({ id: 'u9' });
 
       tx.parishClaim.updateMany.mockResolvedValueOnce({ count: 0 });
       await expect(service.review('cl1', { action: 'REJECT' } as any, reviewer)).rejects.toBeInstanceOf(
@@ -548,6 +637,86 @@ describe('ClaimsService (C1)', () => {
         },
       });
       expect(users.applyGrantToExistingAccount).not.toHaveBeenCalled();
+    });
+
+    it('rejeitar: o aviso leva o motivo e diz se chegou a alguém (texto pronto para o aviso manual)', async () => {
+      prisma.parishClaim.findUnique.mockResolvedValue(claimRow());
+      const out: any = await service.review('cl1', { action: 'REJECT', note: 'falta o documento' } as any, reviewer);
+      const [, , body] = email.trySend.mock.calls[0];
+      expect(body).toContain('Motivo: falta o documento');
+      expect(body).toContain('fale com o suporte do Parish');
+      expect(body).not.toContain('responda a este contato');
+      // sem SMTP e sem conta: nada chegou — o painel oferece WhatsApp/e-mail manual
+      expect(out).toMatchObject({ notified: false, emailSent: false, noticeText: body });
+
+      email.trySend.mockResolvedValueOnce(true);
+      const sent: any = await service.review('cl1', { action: 'REJECT' } as any, reviewer);
+      expect(sent).toMatchObject({ notified: true, emailSent: true });
+      expect(sent.noticeText).not.toContain('Motivo:');
+    });
+
+    it('aprovar conta existente: o aviso leva o endereço do painel e a resposta diz se o e-mail saiu', async () => {
+      prisma.parishClaim.findUnique.mockResolvedValue(claimRow({ userId: 'u1' }));
+      tx.user.findUnique.mockResolvedValue({
+        id: 'u1',
+        role: UserRole.FAITHFUL,
+        parishId: null,
+        isActive: true,
+        anonymizedAt: null,
+      });
+      const out: any = await service.review('cl1', { action: 'APPROVE' } as any, reviewer);
+      expect(out.emailSent).toBe(false);
+      expect(out.noticeText).toContain('https://parish-web-three.vercel.app/login');
+      expect(email.trySend.mock.calls[0][2]).toBe(out.noticeText);
+    });
+  });
+
+  describe('apagar dados (LGPD)', () => {
+    it('pedido recusado: anonimiza o pedido e o Lead CLAIM do mesmo contato; registra na auditoria', async () => {
+      prisma.parishClaim.findUnique.mockResolvedValue({
+        id: 'cl1',
+        parishId: 'p1',
+        email: 'maria@x.com',
+        status: 'REJECTED',
+        name: 'Maria',
+      });
+      const out = await service.anonymize('cl1', reviewer);
+      expect(out).toEqual({ anonymized: true, leads: 1 });
+      const claimUpdate = tx.parishClaim.updateMany.mock.calls[0][0];
+      expect(claimUpdate.where).toEqual({ id: 'cl1', status: { in: ['REJECTED', 'CANCELED'] } });
+      expect(claimUpdate.data).toEqual({
+        name: CLAIM_REMOVED_NAME,
+        email: 'removido-cl1@sem-email.parish.invalid',
+        phone: null,
+        message: null,
+        evidenceUrl: null,
+        reviewNote: null,
+      });
+      expect(tx.lead.updateMany.mock.calls[0][0]).toMatchObject({
+        where: { source: 'CLAIM', parishId: 'p1', email: { equals: 'maria@x.com', mode: 'insensitive' } },
+        data: { name: CLAIM_REMOVED_NAME, email: null, phone: null },
+      });
+      expect(audit.log).toHaveBeenCalledWith(expect.objectContaining({ action: 'ANONYMIZE', entity: 'ParishClaim' }));
+      // e-mail/celular gravados na trilha da criação do pedido também saem
+      expect(audit.pseudonymizeSubject).toHaveBeenCalledWith({ memberId: 'cl1' });
+    });
+
+    it('lead do cliente fica quando o mesmo contato tem pedido aprovado; pedido em análise/aprovado → 409', async () => {
+      prisma.parishClaim.findUnique.mockResolvedValue({
+        id: 'cl1',
+        parishId: 'p1',
+        email: 'maria@x.com',
+        status: 'CANCELED',
+        name: 'Maria',
+      });
+      tx.parishClaim.count.mockResolvedValueOnce(1);
+      await expect(service.anonymize('cl1', reviewer)).resolves.toEqual({ anonymized: true, leads: 0 });
+      expect(tx.lead.updateMany).not.toHaveBeenCalled();
+
+      prisma.parishClaim.findUnique.mockResolvedValue({ id: 'cl2', parishId: 'p1', email: 'a@x.com', status: 'APPROVED', name: 'A' });
+      await expect(service.anonymize('cl2', reviewer)).rejects.toBeInstanceOf(ConflictException);
+      prisma.parishClaim.findUnique.mockResolvedValue(null);
+      await expect(service.anonymize('x', reviewer)).rejects.toBeInstanceOf(NotFoundException);
     });
   });
 });

@@ -1,5 +1,6 @@
 import { Controller, Get, Post, Patch, Delete, Body, Param, Query, UseGuards, Request } from '@nestjs/common';
 import { DocumentsService } from './documents.service';
+import { AddDocumentVersionDto, ArchiveDocumentDto, CreateDocumentDto, UpdateDocumentDto } from './dto/create-document.dto';
 import { JwtAuthGuard } from '../auth/guards/jwt-auth.guard';
 import { PlanFeatureGuard } from '../plans/plan-feature.guard';
 import { PlanResource, RequiresFeature } from '../plans/plan.decorators';
@@ -16,7 +17,7 @@ export class DocumentsController {
   constructor(private readonly service: DocumentsService) {}
 
   @Post()
-  create(@Body() dto: any, @Request() req: any) {
+  create(@Body() dto: CreateDocumentDto, @Request() req: any) {
     return this.service.create(dto, req.user);
   }
 
@@ -45,13 +46,20 @@ export class DocumentsController {
 
   @Post(':id/versions')
   @PlanResource('pastoralDocument')
-  addVersion(@Param('id') id: string, @Body() dto: any, @Request() req: any) {
+  addVersion(@Param('id') id: string, @Body() dto: AddDocumentVersionDto, @Request() req: any) {
     return this.service.addVersion(id, dto, req.user);
+  }
+
+  // Corrige título, categoria, comunidade e validade (sem versão nova)
+  @Patch(':id')
+  @PlanResource('pastoralDocument')
+  update(@Param('id') id: string, @Body() dto: UpdateDocumentDto, @Request() req: any) {
+    return this.service.update(id, dto, req.user);
   }
 
   @Patch(':id/archive')
   @PlanResource('pastoralDocument')
-  archive(@Param('id') id: string, @Body() body: { isArchived: boolean }, @Request() req: any) {
+  archive(@Param('id') id: string, @Body() body: ArchiveDocumentDto, @Request() req: any) {
     return this.service.archive(id, body.isArchived, req.user);
   }
 

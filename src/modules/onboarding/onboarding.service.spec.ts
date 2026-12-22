@@ -65,6 +65,47 @@ describe('OnboardingService', () => {
     expect(res.items.find((i) => i.key === 'billing')!.done).toBe(true);
   });
 
+  it('plano grátis com bloqueio ligado: pastorais, dízimo e catequese ficam fora do progresso (selo do plano)', async () => {
+    const planAccess = { enforcement: jest.fn().mockReturnValue('on'), targetHasAccess: jest.fn().mockResolvedValue(false) };
+    service = new OnboardingService(prisma, planAccess as any);
+    const res = await service.checklist(parishAdmin);
+    expect(planAccess.targetHasAccess).toHaveBeenCalledWith({ parishId: 'p1' }, expect.any(Date));
+    expect(res.planLocked).toBe(true);
+    const locked = res.items.filter((item) => item.requiresPlan).map((item) => item.key);
+    expect(locked).toEqual(['pastorals', 'pix', 'catechesis']);
+    expect(res.items.find((i) => i.key === 'billing')!.label).toMatch(/Testar o plano completo por 30 dias/);
+    // communities, massSchedules, team feitos; members e billing não (pix fica fora)
+    expect(res.progress).toEqual({ done: 3, total: 5 });
+
+    // com acesso (plano, teste ou piloto) ou bloqueio em log: tudo conta, como antes
+    planAccess.targetHasAccess.mockResolvedValue(true);
+    expect((await service.checklist(parishAdmin)).progress).toEqual({ done: 4, total: 8 });
+    planAccess.enforcement.mockReturnValue('log');
+    planAccess.targetHasAccess.mockResolvedValue(false);
+    const log = await service.checklist(parishAdmin);
+    expect(log.planLocked).toBe(false);
+    expect(log.items.some((item) => item.requiresPlan)).toBe(false);
+  });
+
+  it('paróquia que entrou por reivindicação: comunidades da carga só contam depois de conferidas', async () => {
+    const managedAt = new Date('2026-12-01T12:00:00Z');
+    prisma.parish.findUnique.mockImplementation(async ({ where }: any) => ({
+      id: where.id,
+      dioceseId: 'd1',
+      onboardingDismissedAt: null,
+      managedAt,
+      titheEnabled: false,
+      pixKey: null,
+      providerConfiguredAt: null,
+    }));
+    prisma.community.findMany.mockResolvedValue([{ id: 'c1', status: 'ACTIVE', updatedAt: new Date('2026-11-01') }]);
+    let res = await service.checklist(parishAdmin);
+    expect(res.items.find((i) => i.key === 'communities')).toMatchObject({ done: false, count: 1 });
+    prisma.community.findMany.mockResolvedValue([{ id: 'c1', status: 'ACTIVE', updatedAt: new Date('2026-12-02') }]);
+    res = await service.checklist(parishAdmin);
+    expect(res.items.find((i) => i.key === 'communities')!.done).toBe(true);
+  });
+
   it('escopo: PARISH_ADMIN de outra paróquia e diocesano de outra diocese → 403; SYSTEM_ADMIN passa', async () => {
     await expect(service.checklist(parishAdmin, 'p2')).rejects.toBeInstanceOf(ForbiddenException);
     await expect(

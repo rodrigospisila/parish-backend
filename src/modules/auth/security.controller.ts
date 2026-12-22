@@ -7,6 +7,7 @@ import { Roles } from './decorators/roles.decorator';
 import { AuthService } from './auth.service';
 import { SessionSecurityService } from './session-security.service';
 import { UserThrottlerGuard } from './guards/app-throttler.guard';
+import { RegenerateBackupCodesDto } from './dto/regenerate-backup-codes.dto';
 
 const metaFrom = (headers: Record<string, string | undefined>, ip: string) => ({
   ip,
@@ -73,6 +74,15 @@ export class SecurityController {
   @Throttle({ default: { limit: 5, ttl: 60_000 } })
   disable(@Body() body: { password: string; code: string }, @Request() req: any) {
     return this.security.disable(req.user.id, String(body?.password ?? ''), String(body?.code ?? ''));
+  }
+
+  /** Códigos de recuperação novos (senha + código); os antigos deixam de valer. Freio por usuário e no freio de senha da conta. */
+  @Post('2fa/backup-codes')
+  @HttpCode(HttpStatus.OK)
+  @UseGuards(JwtAuthGuard, UserThrottlerGuard)
+  @Throttle({ default: { limit: 5, ttl: 60_000 } })
+  regenerateBackupCodes(@Body() body: RegenerateBackupCodesDto, @Request() req: any, @Ip() ip: string) {
+    return this.security.regenerateBackupCodes(req.user.id, body.password, body.code, { ip });
   }
 
   /** Administração redefine o 2FA de alguém abaixo dela no seu escopo (perdeu o celular). */

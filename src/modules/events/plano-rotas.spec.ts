@@ -111,18 +111,35 @@ describe('Lançamento — rotas pagas (módulos A)', () => {
     ['approve', 'prayer-requests', ['prayerRequest']],
     ['reject', 'prayer-requests', ['prayerRequest']],
     ['incrementPrayerCount', 'prayer-requests', ['prayerRequest']],
+    ['report', 'prayer-requests', ['prayerRequest']],
+    ['blockAuthor', 'prayer-requests', ['prayerRequest']],
   ];
+  /**
+   * Dados/preferências da própria pessoa: ver e retirar o próprio pedido, e
+   * desfazer os autores ocultados, nunca ficam bloqueados pelo plano.
+   */
+  const PRAYER_OWN = ['findMine', 'withdraw', 'clearAuthorBlocks'];
 
   it.each(PRAYER)('PrayerRequestsController.%s → %s', (...row) => expectGated(PrayerRequestsController, row));
 
-  it('PrayerRequestsController: nenhuma rota fica fora do plano', () => {
-    expect(routesOf(PrayerRequestsController).sort()).toEqual(PRAYER.map(([method]) => method).sort());
+  it('PrayerRequestsController: nenhuma rota fica fora do plano (menos as do próprio autor)', () => {
+    const gated = routesOf(PrayerRequestsController).filter((method) => !PRAYER_OWN.includes(method));
+    expect(gated.sort()).toEqual(PRAYER.map(([method]) => method).sort());
+  });
+
+  it.each(PRAYER_OWN)('PrayerRequestsController.%s é da própria pessoa: logada, sem plano', (method) => {
+    const handler = (PrayerRequestsController.prototype as any)[method];
+    expect(typeof handler).toBe('function');
+    expect(Reflect.getMetadata(PLAN_FEATURE_KEY, handler)).toBeUndefined();
+    expect(guardsOf(handler)).not.toContain(PlanFeatureGuard);
+    expect(guardsOf(handler)).toContain(JwtAuthGuard);
   });
 
   it.each<Row>([
     ['create', 'clergy-messages', ['communityPastoral:body.communityPastoralId']],
     ['feed', 'clergy-messages', []],
     ['mine', 'clergy-messages', []],
+    ['update', 'clergy-messages', ['clergyMessage']],
     ['remove', 'clergy-messages', ['clergyMessage']],
   ])('ClergyMessagesController.%s → %s', (...row) => expectGated(ClergyMessagesController, row));
 

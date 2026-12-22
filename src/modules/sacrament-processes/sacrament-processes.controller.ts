@@ -7,6 +7,7 @@ import { Roles } from '../auth/decorators/roles.decorator';
 import { SacramentProcessStatus, UserRole } from '@prisma/client';
 import { PlanFeatureGuard } from '../plans/plan-feature.guard';
 import { PlanResource, RequiresFeature } from '../plans/plan.decorators';
+import { UpdateSacramentProcessDto } from './dto/update-sacrament-process.dto';
 
 // Recurso pago da comunidade (`sacrament-processes`)
 @Controller('sacrament-processes')
@@ -36,6 +37,13 @@ export class SacramentProcessesController {
   @PlanResource('sacramentProcess')
   updateChecklist(@Param('id') id: string, @Body() body: { documentsChecklist: unknown }, @Request() req: any) {
     return this.service.updateChecklist(id, body.documentsChecklist, req.user);
+  }
+
+  // Remarcar a data prevista / trocar o celebrante antes da celebração
+  @Patch(':id')
+  @PlanResource('sacramentProcess')
+  updateDetails(@Param('id') id: string, @Body() dto: UpdateSacramentProcessDto, @Request() req: any) {
+    return this.service.updateDetails(id, dto, req.user);
   }
 
   @Patch(':id/celebrate')

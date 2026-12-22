@@ -68,4 +68,11 @@ export class DataProposalsController {
   reject(@Param('id') id: string, @Body() dto: RejectDataProposalDto, @CurrentUser() user: any) {
     return this.service.reject(id, { note: dto.note }, actorOf(user));
   }
+
+  /** Rejeitada por engano volta para a fila (PENDING). Aprovada não reabre. */
+  @Post(':id/reopen')
+  @HttpCode(200)
+  reopen(@Param('id') id: string, @CurrentUser() user: any) {
+    return this.service.reopen(id, actorOf(user));
+  }
 }

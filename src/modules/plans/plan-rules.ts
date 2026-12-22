@@ -75,6 +75,12 @@ export interface PlanAccessFields {
   trialEndsAt?: Date | string | null;
   currentPeriodEnd?: Date | string | null;
   graceDays?: number | null;
+  /**
+   * Status da conta de faturamento que paga este plano (BillingAccount.status),
+   * quando o chamador o conhece. Só muda o TRIAL: contratação com a 1ª
+   * cobrança ainda em aberto (PENDING) ganha a carência depois do teste.
+   */
+  billingStatus?: string | null;
 }
 
 const DAY_MS = 24 * 60 * 60 * 1000;
@@ -89,7 +95,10 @@ function toTime(value: Date | string | null | undefined): number | null {
 /**
  * A comunidade tem acesso aos recursos pagos?
  * - sem plano (null) / FREE / SUSPENDED / CANCELED → não
- * - TRIAL → só enquanto trialEndsAt > agora
+ * - TRIAL → só enquanto trialEndsAt > agora; se a paróquia já contratou e a 1ª
+ *   cobrança ainda está compensando (`billingStatus` PENDING), até
+ *   trialEndsAt + graceDays — o 1º vencimento cai no último dia do teste
+ *   (firstDueDate) e boleto/Pix pago nesse dia chega depois
  * - ACTIVE → até currentPeriodEnd + graceDays; sem currentPeriodEnd (contrato
  *   sem data de renovação) → sim. Período vencido vale como PAST_DUE mesmo
  *   antes de a rotina `markOverduePlans` gravar o status
@@ -106,7 +115,9 @@ export function hasPaidAccess(plan: PlanAccessFields | null | undefined, now: Da
     }
     case 'TRIAL': {
       const ends = toTime(plan.trialEndsAt);
-      return ends !== null && ends > nowMs;
+      if (ends === null) return false;
+      if (ends > nowMs) return true;
+      return plan.billingStatus === 'PENDING' && withinGrace(ends, plan.graceDays, nowMs);
     }
     case 'PAST_DUE': {
       const end = toTime(plan.currentPeriodEnd);
@@ -121,6 +132,20 @@ export function hasPaidAccess(plan: PlanAccessFields | null | undefined, now: Da
 function withinGrace(endMs: number, graceDays: number | null | undefined, nowMs: number): boolean {
   const grace = graceDays ?? DEFAULT_GRACE_DAYS;
   return endMs + Math.max(0, grace) * DAY_MS > nowMs;
+}
+
+/**
+ * Quando o acesso pago acaba, pelas mesmas regras de `hasPaidAccess`
+ * (carência incluída). null = sem acesso agora, ou acesso sem prazo (ACTIVE
+ * sem currentPeriodEnd).
+ */
+export function paidAccessEndsAt(plan: PlanAccessFields | null | undefined, now: Date = new Date()): Date | null {
+  if (!plan || !hasPaidAccess(plan, now)) return null;
+  if (plan.status === 'TRIAL') {
+    const ends = toTime(plan.trialEndsAt)!;
+    return new Date(plan.billingStatus === 'PENDING' ? ends + Math.max(0, plan.graceDays ?? DEFAULT_GRACE_DAYS) * DAY_MS : ends);
+  }
+  return graceEndsAt(plan);
 }
 
 /** Plano pago (ACTIVE/PAST_DUE) com o período já vencido (currentPeriodEnd <= agora). */

@@ -74,7 +74,9 @@ export class TitheCampaignsController {
     return this.service.activate(req.user, id);
   }
 
+  // Aberta: encerrar a campanha (parar de receber) não depende do plano
   @Post(':id/close')
+  @SkipPlanCheck()
   @PlanResource('titheCampaign')
   @Roles(UserRole.COMMUNITY_COORDINATOR)
   close(@Param('id') id: string, @Request() req: any) {
@@ -95,7 +97,8 @@ export class TitheCampaignsController {
 
   /** Estorna um lançamento manual (cria a saída correspondente; nunca apaga). */
   @Delete(':id/entries/:entryId')
-  // O lançamento é conferido contra a campanha no service: vale o plano da campanha
+  // Aberta: estornar lançamento errado não pode esperar o plano (o lançamento é conferido contra a campanha no service)
+  @SkipPlanCheck()
   @PlanResource('titheCampaign')
   @Roles(UserRole.COMMUNITY_COORDINATOR)
   @Throttle({ default: { limit: 20, ttl: 60_000 } })

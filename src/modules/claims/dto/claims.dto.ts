@@ -3,14 +3,18 @@ import {
   IsBoolean,
   IsEmail,
   IsIn,
+  IsInt,
   IsNotEmpty,
   IsOptional,
   IsString,
   IsUrl,
   Matches,
+  Max,
   MaxLength,
+  Min,
   MinLength,
 } from 'class-validator';
+import { Type } from 'class-transformer';
 import { ParishClaimStatus } from '@prisma/client';
 
 /** POST /public/parishes/:parishId/claims — "Sou da equipe desta paróquia". */
@@ -70,10 +74,32 @@ export class VerifyClaimCodeDto {
   code: string;
 }
 
+/** Página máxima da fila de reivindicações (GET /platform/claims). */
+export const CLAIMS_PAGE_MAX = 300;
+
 export class ListClaimsQueryDto {
   @IsOptional()
   @IsIn(Object.values(ParishClaimStatus), { message: 'Situação inválida' })
   status?: ParishClaimStatus;
+
+  /** Paróquia, cidade, nome, e-mail ou celular de quem pediu */
+  @IsOptional()
+  @IsString({ message: 'Busca inválida' })
+  @MaxLength(80, { message: 'Busca muito longa (até 80 caracteres)' })
+  search?: string;
+
+  @IsOptional()
+  @Type(() => Number)
+  @IsInt({ message: 'Quantidade inválida' })
+  @Min(1, { message: 'Quantidade inválida' })
+  @Max(CLAIMS_PAGE_MAX, { message: `Quantidade inválida (até ${CLAIMS_PAGE_MAX})` })
+  limit?: number;
+
+  @IsOptional()
+  @Type(() => Number)
+  @IsInt({ message: 'Posição inválida' })
+  @Min(0, { message: 'Posição inválida' })
+  offset?: number;
 }
 
 export class ReviewClaimDto {

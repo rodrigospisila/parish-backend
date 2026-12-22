@@ -29,7 +29,14 @@ export class ConsentsService {
   private async assertConsentAccess(currentUser: CurrentUser, memberId: string) {
     const member = await this.prisma.member.findFirst({
       where: { id: memberId, deletedAt: null },
-      select: { id: true, userId: true, responsibleId: true, responsible: { select: { userId: true } } },
+      select: {
+        id: true,
+        userId: true,
+        responsibleId: true,
+        consentGiven: true,
+        consentDate: true,
+        responsible: { select: { userId: true } },
+      },
     });
 
     if (!member) {
@@ -51,27 +58,36 @@ export class ConsentsService {
     return { member, isSelf, isGuardian };
   }
 
+  /**
+   * Os três tipos sempre aparecem. Sem registro, `granted` é o valor que o
+   * sistema APLICA (`implicit: true`), para a tela não dizer o contrário do que
+   * acontece: comunicações valem até a revogação (allowsNonEssentialComms),
+   * tratamento de dados segue o aceite legado do cadastro (Member.consentGiven)
+   * e uso de imagem só com autorização expressa.
+   */
   async getMemberConsents(memberId: string, currentUser: CurrentUser) {
-    await this.assertConsentAccess(currentUser, memberId);
+    const { member } = await this.assertConsentAccess(currentUser, memberId);
 
     const consents = await this.prisma.consent.findMany({
       where: { memberId },
       orderBy: { type: 'asc' },
     });
 
-    // Garante que os três tipos sempre apareçam (default: não concedido)
     const byType = new Map(consents.map((c) => [c.type, c]));
-    return Object.values(ConsentType).map(
-      (type) =>
-        byType.get(type) ?? {
-          memberId,
-          type,
-          granted: false,
-          policyVersion: null,
-          grantedAt: null,
-          revokedAt: null,
-        },
-    );
+    return Object.values(ConsentType).map((type) => {
+      const record = byType.get(type);
+      if (record) return { ...record, implicit: false };
+      const legacyDataProcessing = type === ConsentType.DATA_PROCESSING && member.consentGiven === true;
+      return {
+        memberId,
+        type,
+        granted: type === ConsentType.COMMUNICATIONS || legacyDataProcessing,
+        implicit: true,
+        policyVersion: null,
+        grantedAt: legacyDataProcessing ? (member.consentDate ?? null) : null,
+        revokedAt: null,
+      };
+    });
   }
 
   async setConsent(
@@ -84,7 +100,18 @@ export class ConsentsService {
       throw new BadRequestException('Tipo de consentimento inválido');
     }
 
-    const { member } = await this.assertConsentAccess(currentUser, memberId);
+    const { member, isSelf, isGuardian } = await this.assertConsentAccess(currentUser, memberId);
+
+    // BENT-06: quem tem conta dá o próprio consentimento (LGPD art. 8º). A
+    // gestão só registra revogação; conceder (ou religar o que o titular
+    // desligou) fica com ele ou com o responsável legal. Cadastro sem conta
+    // segue registrado pela secretaria.
+    if (granted && member.userId && !isSelf && !isGuardian) {
+      throw new ForbiddenException(
+        'Só a própria pessoa pode dar este consentimento, pela conta dela (Privacidade no app ou Meus dados no painel).',
+      );
+    }
+
     const now = new Date();
 
     const consent = await this.prisma.consent.upsert({

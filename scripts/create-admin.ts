@@ -4,13 +4,15 @@ import * as bcrypt from 'bcrypt';
 // Trava de produção (achado B55): contra o banco do Railway só com CONFIRM_PROD=sim
 const { assertNotProduction } = require('../prisma/lib/prod-guard.cjs');
 assertNotProduction('create-admin');
+// Senha de SEED_ADMIN_PASSWORD ou aleatória (INFR-02): nunca fixa no código
+const { seedPassword, describeSeedPassword } = require('../prisma/lib/seed-password.cjs');
 
 const prisma = new PrismaClient();
 
 async function createAdmin() {
   try {
     const email = 'admin@parish.app';
-    const password = 'Admin@123';
+    const initial = seedPassword();
     const name = 'Administrador';
 
     // Verificar se o usuário já existe
@@ -25,7 +27,7 @@ async function createAdmin() {
     }
 
     // Hash da senha
-    const hashedPassword = await bcrypt.hash(password, 10);
+    const hashedPassword = await bcrypt.hash(initial.password, 10);
 
     // Criar usuário administrador
     const admin = await prisma.user.create({
@@ -35,17 +37,18 @@ async function createAdmin() {
         name,
         role: UserRole.DIOCESAN_ADMIN,
         isActive: true,
+        forcePasswordChange: true,
       },
     });
 
     console.log('✅ Usuário administrador criado com sucesso!');
     console.log('');
     console.log('📧 Email:', email);
-    console.log('🔑 Senha:', password);
+    console.log('🔑 Senha:', describeSeedPassword(initial));
     console.log('👤 Nome:', name);
     console.log('🎭 Role:', admin.role);
     console.log('');
-    console.log('⚠️  IMPORTANTE: Altere a senha após o primeiro login!');
+    console.log('⚠️  IMPORTANTE: a troca de senha é pedida no primeiro login.');
   } catch (error) {
     console.error('❌ Erro ao criar usuário administrador:', error);
   } finally {

@@ -1,5 +1,5 @@
 import { Test, TestingModule } from '@nestjs/testing';
-import { ForbiddenException, NotFoundException } from '@nestjs/common';
+import { BadRequestException, ForbiddenException, NotFoundException } from '@nestjs/common';
 import { UserRole } from '@prisma/client';
 import { NewsService } from './news.service';
 import { PrismaService } from '../../database/prisma.service';
@@ -143,8 +143,40 @@ describe('NewsService — plano nas leituras públicas', () => {
 
   it.each(['findAll', 'findRecent', 'findUrgent'] as const)('on: %s só traz comunidades com acesso', async (method) => {
     const { service, prisma } = build('on', ['c-paga']);
-    await service[method]();
+    await service[method]('c-paga');
     expect(listCall(prisma).where.AND).toContainEqual({ communityId: { in: ['c-paga'] } });
+  });
+
+  it.each(['findAll', 'findRecent', 'findUrgent'] as const)('%s sem comunidade → 400 (não lista o país)', async (method) => {
+    const { service, prisma } = build('off', []);
+    await expect(service[method]()).rejects.toBeInstanceOf(BadRequestException);
+    await expect(service[method]('  ')).rejects.toBeInstanceOf(BadRequestException);
+    expect(prisma.news.findMany).not.toHaveBeenCalled();
+  });
+
+  it('listas com teto: findAll/findUrgent até 100; recent padrão 10, máximo 50, inválido no padrão', async () => {
+    const { service, prisma } = build('off', []);
+    await service.findAll('c1');
+    await service.findUrgent('c1');
+    await service.findRecent('c1');
+    await service.findRecent('c1', 1_000_000);
+    await service.findRecent('c1', Number.NaN);
+    const takes = prisma.news.findMany.mock.calls.map(([args]: any[]) => args.take);
+    expect(takes).toEqual([100, 100, 10, 50, 10]);
+  });
+
+  it('comunicado novo avisa a comunidade como difusão (bulk: sem SMS pago)', async () => {
+    const notifyUsers = jest.fn().mockResolvedValue(undefined);
+    const prisma: any = {
+      community: { findUnique: jest.fn().mockResolvedValue({ id: 'c1' }) },
+      news: { create: jest.fn().mockResolvedValue({ id: 'n1', title: 'Festa', communityId: 'c1', isUrgent: false }) },
+      user: { findMany: jest.fn().mockResolvedValue([{ id: 'u1' }]) },
+    };
+    const hierarchy: any = { isCommunityInScope: jest.fn().mockResolvedValue(true) };
+    const service = new NewsService(prisma, hierarchy, { notifyUsers } as any);
+    await service.create({ communityId: 'c1', title: 'Festa', content: 'x' } as any, { id: 'u', role: UserRole.PARISH_ADMIN } as any);
+    await new Promise((resolve) => setImmediate(resolve));
+    expect(notifyUsers).toHaveBeenCalledWith(['u1'], expect.anything(), 'Novo comunicado', 'Festa', { newsId: 'n1' }, { bulk: true });
   });
 
   it('on: nenhuma comunidade com acesso → lista vazia, sem consultar os avisos', async () => {
@@ -171,7 +203,7 @@ describe('NewsService — plano nas leituras públicas', () => {
 
   it.each(['log', 'off'] as const)('%s: nada muda', async (mode) => {
     const { service, prisma, planAccess } = build(mode, []);
-    await expect(service.findAll()).resolves.toEqual([{ id: 'n1' }]);
+    await expect(service.findAll('c1')).resolves.toEqual([{ id: 'n1' }]);
     await expect(service.findOne('n1')).resolves.toMatchObject({ id: 'n1' });
     expect(prisma.news.findMany).toHaveBeenCalledTimes(1);
     expect(planAccess.restrictToPaid).not.toHaveBeenCalled();

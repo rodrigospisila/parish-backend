@@ -4,6 +4,19 @@ import { PrismaService } from '../../database/prisma.service';
 import { HierarchyService, CurrentUser } from '../../common/hierarchy.service';
 import { AuditService } from '../../common/audit.service';
 import { memberOfParishWhere } from '../pastorals/coordination-scope';
+import { parseYmd } from '../../common/schedule-time';
+
+/**
+ * Prazo da ação é um DIA: grava o dia civil às 12:00Z (mesma convenção dos
+ * lançamentos financeiros). Aceita 'AAAA-MM-DD' ou ISO; antes, o
+ * '2026-12-20T00:00:00Z' do painel aparecia como 19/12 no fuso de Brasília.
+ */
+function dueDateOrNull(raw?: string | null): Date | null {
+  if (!raw) return null;
+  const day = String(raw).trim().slice(0, 10);
+  if (!parseYmd(day)) throw new BadRequestException('Prazo inválido. Use uma data no formato AAAA-MM-DD');
+  return new Date(`${day}T12:00:00Z`);
+}
 
 /**
  * Planejamento pastoral (roadmap 3.2).
@@ -65,7 +78,10 @@ export class PlanningService {
     }
     return this.prisma.pastoralPlan.findMany({
       where,
-      include: { _count: { select: { objectives: true } } },
+      include: {
+        _count: { select: { objectives: true } },
+        community: { select: { id: true, name: true } },
+      },
       orderBy: { year: 'desc' },
     });
   }
@@ -168,7 +184,7 @@ export class PlanningService {
       data: {
         objectiveId,
         title: dto.title,
-        dueDate: dto.dueDate ? new Date(dto.dueDate) : null,
+        dueDate: dueDateOrNull(dto.dueDate),
         responsibleMemberId: dto.responsibleMemberId ?? null,
       },
     });
@@ -200,7 +216,7 @@ export class PlanningService {
         ...(dto.status !== undefined ? { status: dto.status } : {}),
         ...(dto.resultNotes !== undefined ? { resultNotes: dto.resultNotes } : {}),
         ...(dto.title !== undefined ? { title: dto.title } : {}),
-        ...(dto.dueDate !== undefined ? { dueDate: dto.dueDate ? new Date(dto.dueDate) : null } : {}),
+        ...(dto.dueDate !== undefined ? { dueDate: dueDateOrNull(dto.dueDate) } : {}),
       },
     });
     await this.auditService.log({

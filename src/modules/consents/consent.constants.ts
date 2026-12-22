@@ -3,7 +3,9 @@ import { NotificationType } from '@prisma/client';
 /**
  * Versão vigente da política de privacidade / termos de uso.
  * Incrementar quando o texto mudar de forma material (novo aceite é exigido).
- * Mantida em sincronia com docs/privacidade.md e docs/termos.md.
+ * O texto aceito é o das páginas /privacidade e /termos do painel, que mostram
+ * esta versão (GET /legal/policy-version); cada versão publicada fica
+ * arquivada em docs/politicas/<versão>.md (LGPD-10).
  */
 export const CURRENT_POLICY_VERSION = '2026-07-14';
 

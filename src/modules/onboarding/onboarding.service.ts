@@ -1,7 +1,8 @@
-import { BadRequestException, ForbiddenException, Injectable, NotFoundException } from '@nestjs/common';
+import { BadRequestException, ForbiddenException, Injectable, NotFoundException, Optional } from '@nestjs/common';
 import { BillingAccountStatus, CommunityPlanStatus, EntityStatus, MemberStatus, UserRole } from '@prisma/client';
 import { PrismaService } from '../../database/prisma.service';
 import { CurrentUser } from '../../common/hierarchy.service';
+import { PlanAccessService } from '../plans/plan-access.service';
 
 /**
  * "Primeiros passos" da paróquia (C5 — saas-implantacao-08 / ux-dashboards-10):
@@ -40,11 +41,20 @@ export interface OnboardingItem {
   done: boolean;
   count?: number;
   href: string;
+  /** Recurso do plano pago sem acesso na paróquia: fica fora do progresso (o painel mostra o selo) */
+  requiresPlan?: boolean;
 }
+
+/** Passos que dependem de recurso pago (pastorais, dízimo, catequese). */
+const PAID_STEPS: OnboardingKey[] = ['pastorals', 'pix', 'catechesis'];
 
 @Injectable()
 export class OnboardingService {
-  constructor(private readonly prisma: PrismaService) {}
+  constructor(
+    private readonly prisma: PrismaService,
+    // Global (PlansModule); opcional para as specs antigas
+    @Optional() private readonly planAccess?: PlanAccessService,
+  ) {}
 
   /**
    * Paróquia do checklist: PARISH_ADMIN só a própria (parishId opcional);
@@ -59,6 +69,7 @@ export class OnboardingService {
         id: true,
         dioceseId: true,
         onboardingDismissedAt: true,
+        managedAt: true,
         titheEnabled: true,
         pixKey: true,
         providerConfiguredAt: true,
@@ -77,11 +88,20 @@ export class OnboardingService {
     const parish = await this.resolveParish(user, parishId);
     const communityRows = await this.prisma.community.findMany({
       where: { parishId: parish.id, deletedAt: null },
-      select: { id: true, status: true },
+      select: { id: true, status: true, updatedAt: true },
     });
     const communityIds = communityRows.map((c) => c.id);
-    const activeCommunities = communityRows.filter((c) => c.status === EntityStatus.ACTIVE).length;
+    const active = communityRows.filter((c) => c.status === EntityStatus.ACTIVE);
+    const activeCommunities = active.length;
+    // Paróquia que entrou por reivindicação/convite de titular (managedAt): as
+    // comunidades vêm da carga do território, então "conferir" só conta depois
+    // de alguma edição ou confirmação de pino feita a partir da entrada
+    const managedAt = parish.managedAt;
+    const communitiesChecked = managedAt
+      ? active.some((c) => c.updatedAt.getTime() > managedAt.getTime())
+      : activeCommunities > 0;
     const inParish = { in: communityIds };
+    const planLocked = await this.isPlanLocked(parish.id, now);
 
     const [massSchedules, pastorals, staff, invites, members, classes, paidPlans, billingAccount] = await Promise.all([
       this.prisma.massSchedule.count({ where: { communityId: inParish } }),
@@ -123,7 +143,7 @@ export class OnboardingService {
       {
         key: 'communities',
         label: 'Conferir os dados da paróquia e das comunidades (endereço, telefone, pino no mapa)',
-        done: activeCommunities > 0,
+        done: communitiesChecked,
         count: activeCommunities,
         href: ONBOARDING_HREFS.communities,
       },
@@ -170,19 +190,36 @@ export class OnboardingService {
       },
       {
         key: 'billing',
-        label: 'Escolher o plano das comunidades',
+        label: planLocked
+          ? 'Testar o plano completo por 30 dias ou contratar o plano'
+          : 'Escolher o plano das comunidades',
         done: billingReady,
         count: paidPlans,
         href: ONBOARDING_HREFS.billing,
       },
     ];
+    if (planLocked) {
+      for (const item of items) if (PAID_STEPS.includes(item.key)) item.requiresPlan = true;
+    }
+    // Passo de recurso pago sem acesso não conta: o progresso chega a 100% no plano grátis
+    const available = items.filter((item) => !item.requiresPlan);
 
     return {
       parishId: parish.id,
       dismissed: !!parish.onboardingDismissedAt,
-      progress: { done: items.filter((item) => item.done).length, total: items.length },
+      planLocked,
+      progress: { done: available.filter((item) => item.done).length, total: available.length },
       items,
     };
+  }
+
+  /**
+   * Plano grátis com o bloqueio ligado (PLAN_ENFORCEMENT=on) e nenhuma
+   * comunidade da paróquia com acesso pago (plano, teste ou piloto).
+   */
+  private async isPlanLocked(parishId: string, now: Date): Promise<boolean> {
+    if (!this.planAccess || this.planAccess.enforcement() !== 'on') return false;
+    return !(await this.planAccess.targetHasAccess({ parishId }, now));
   }
 
   /** Dispensa (ou, com `dismissed: false`, traz de volta) o cartão "Primeiros passos". */

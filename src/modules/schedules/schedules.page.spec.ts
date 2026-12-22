@@ -45,12 +45,20 @@ describe('SchedulesService — janela e página', () => {
 
   const lastQuery = () => prisma.schedule.findMany.mock.calls[0][0];
 
-  it('sem janela nem página: consulta como antes (lista, sem skip/take, sem count)', async () => {
+  it('sem janela nem página: lista dos últimos 180 dias em diante (BESC-14), sem skip/take nem count', async () => {
     await expect(service.findAllSchedules(undefined, coordinator)).resolves.toEqual([]);
     expect(lastQuery().orderBy).toEqual({ date: 'asc' });
     expect(lastQuery().skip).toBeUndefined();
-    expect(JSON.stringify(lastQuery().where)).not.toContain('"date"');
+    const dateFilter = lastQuery().where.AND.find((clause: any) => clause.date);
+    const daysBack = (Date.now() - dateFilter.date.gte.getTime()) / (24 * 60 * 60 * 1000);
+    expect(Math.round(daysBack)).toBe(180);
+    expect(dateFilter.date.lt).toBeUndefined();
     expect(prisma.schedule.count).not.toHaveBeenCalled();
+  });
+
+  it('sem janela mas com eventId: todas as escalas do evento (sem corte de data)', async () => {
+    await service.findAllSchedules('ev-1', coordinator);
+    expect(JSON.stringify(lastQuery().where)).not.toContain('"date"');
   });
 
   it('from/to: filtro de data aplicado no banco (schedules.date), somado ao escopo', async () => {

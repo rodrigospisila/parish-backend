@@ -33,13 +33,16 @@ export const IMPORT_CHUNK_SIZE = 200;
 
 /** Mesma mensagem do cadastro (handleUniqueConstraint): não revela onde o CPF está. */
 const CPF_OUT_OF_SCOPE = 'Não foi possível usar este CPF — confira o número ou procure a secretaria da paróquia';
+/** Mesmo texto do cadastro avulso (members.service assertCpfAvailable). */
+const CPF_OF_DELETED_MEMBER =
+  'Este CPF pertence a um cadastro excluído. Restaure o cadastro em Membros › Excluídos em vez de cadastrar de novo.';
 
 export interface ImportRequest {
   kind?: ImportKind;
   communityId: string;
   rows: Array<Record<string, unknown>>;
   dryRun?: boolean;
-  /** O que fazer com o duplicado PROVÁVEL (CPF, nome+nascimento, telefone+nome) */
+  /** O que fazer com o duplicado PROVÁVEL (CPF, nome+nascimento, e-mail, telefone+nome) */
   onDuplicate?: ImportAction;
   /** Decisão por linha (1 = primeira linha de `rows`) — vence o `onDuplicate` */
   rowActions?: Record<string, ImportAction>;
@@ -66,7 +69,7 @@ export interface ImportRowResult {
     fullName: string;
     communityName: string | null;
     reasons: DuplicateReason[];
-    /** CPF, nome+nascimento ou telefone+mesmo nome; só telefone = fraco (família) */
+    /** CPF, nome+nascimento, e-mail ou telefone+mesmo nome; só telefone = fraco (família) */
     strong: boolean;
     isTither: boolean;
   } | null;
@@ -109,7 +112,7 @@ const phoneVariants = (digits: string | null): string[] => {
  *
  * Duplicado provável (só no escopo de leitura de quem importa, e dentro da
  * paróquia da comunidade de destino): mesmo CPF, mesmo nome (sem acento) +
- * nascimento, ou mesmo telefone. Telefone com nome diferente é FRACO (família
+ * nascimento, mesmo e-mail, ou mesmo telefone. Telefone com nome diferente é FRACO (família
  * divide o celular): por padrão vira cadastro novo, sinalizado na prévia.
  */
 @Injectable()
@@ -160,7 +163,7 @@ export class MemberImportService {
     // S16: a prévia nunca consulta CPF fora do escopo (seria um oráculo de
     // "esta pessoa está no Parish"); só a gravação confere — o índice é único
     // nacional — e fica auditada com a contagem.
-    const foreignCpfs = dryRun ? new Set<string>() : await this.cpfsOutsideScope(parsed, candidates);
+    const foreignCpfs = dryRun ? new Map<string, string>() : await this.cpfsOutsideScope(parsed, candidates, currentUser);
     const manageable = await this.manageableCommunityIds(currentUser);
     const usedRegistrations = kind === 'TITHERS' ? await this.registrationsInUse(parsed, community.parishId) : new Map();
 
@@ -286,7 +289,10 @@ export class MemberImportService {
     });
   }
 
-  /** Mesma pessoa duas vezes na planilha (CPF ou nome+nascimento): a repetida vira erro. */
+  /**
+   * Mesma pessoa duas vezes na planilha (CPF, nome+nascimento ou e-mail+nome): a repetida
+   * vira erro. E-mail sozinho não basta: a família costuma usar um só (casal, filhos).
+   */
   private markRepeatedInFile(parsed: ParsedImportRow[]) {
     const seen = new Map<string, number>();
     for (const row of parsed) {
@@ -294,6 +300,7 @@ export class MemberImportService {
       const keys = [
         row.data.cpf ? `cpf:${row.data.cpf}` : null,
         row.nameKey && row.birthKey ? `nb:${row.nameKey}|${row.birthKey}` : null,
+        row.data.email && row.nameKey ? `em:${row.data.email}|${row.nameKey}` : null,
       ].filter((k): k is string => !!k);
       const first = keys.map((k) => seen.get(k)).find((line) => line !== undefined);
       if (first !== undefined) {
@@ -317,7 +324,8 @@ export class MemberImportService {
     const cpfs = [...new Set(parsed.map((r) => r.data?.cpf).filter((v): v is string => !!v))];
     const phones = [...new Set(parsed.flatMap((r) => phoneVariants(r.phoneDigits)))];
     const days = [...new Set(parsed.map((r) => r.birthKey).filter((v): v is string => !!v))];
-    if (!cpfs.length && !phones.length && !days.length) return [];
+    const emails = [...new Set(parsed.map((r) => r.data?.email).filter((v): v is string => !!v))];
+    if (!cpfs.length && !phones.length && !days.length && !emails.length) return [];
 
     const scope = this.hierarchy.applyMemberFilter(currentUser);
     if (isNoAccessWhere(scope)) return [];
@@ -332,6 +340,7 @@ export class MemberImportService {
           m.cpf = ANY(${cpfs}::text[])
           OR regexp_replace(COALESCE(m.phone, ''), '[^0-9]', '', 'g') = ANY(${phones}::text[])
           OR m."birthDate"::date = ANY(${days}::date[])
+          OR lower(m.email) = ANY(${emails}::text[])
         )
       LIMIT 20000
     `);
@@ -346,15 +355,30 @@ export class MemberImportService {
   /**
    * CPF que já existe no país FORA dos candidatos (outra paróquia, fora do
    * escopo, cadastro excluído): o índice é único nacional e o create falharia.
-   * A linha recebe a mesma mensagem genérica do cadastro (não revela onde).
-   * Só na GRAVAÇÃO (auditada) — nunca na prévia (S16).
+   * A linha recebe a mesma mensagem genérica do cadastro (não revela onde) —
+   * salvo cadastro EXCLUÍDO no escopo de quem importa, que aponta a restauração.
+   * Só na GRAVAÇÃO (auditada) — nunca na prévia (S16). Devolve CPF → mensagem.
    */
-  private async cpfsOutsideScope(parsed: ParsedImportRow[], candidates: Candidate[]): Promise<Set<string>> {
+  private async cpfsOutsideScope(
+    parsed: ParsedImportRow[],
+    candidates: Candidate[],
+    currentUser: CurrentUser,
+  ): Promise<Map<string, string>> {
     const cpfs = [...new Set(parsed.map((r) => r.data?.cpf).filter((v): v is string => !!v))];
-    if (!cpfs.length) return new Set();
+    if (!cpfs.length) return new Map();
     const known = new Set(candidates.map((c) => c.cpf).filter(Boolean));
     const rows = await this.prisma.member.findMany({ where: { cpf: { in: cpfs } }, select: { cpf: true } });
-    return new Set(rows.map((r) => r.cpf!).filter((cpf) => cpf && !known.has(cpf)));
+    const foreign = [...new Set(rows.map((r) => r.cpf!).filter((cpf) => cpf && !known.has(cpf)))];
+    if (!foreign.length) return new Map();
+    const scope = this.hierarchy.applyMemberFilter(currentUser);
+    const deletedInScope = isNoAccessWhere(scope)
+      ? []
+      : await this.prisma.member.findMany({
+          where: { AND: [scope, { cpf: { in: foreign } }, { deletedAt: { not: null } }] },
+          select: { cpf: true },
+        });
+    const deleted = new Set(deletedInScope.map((r) => r.cpf));
+    return new Map(foreign.map((cpf) => [cpf, deleted.has(cpf) ? CPF_OF_DELETED_MEMBER : CPF_OUT_OF_SCOPE]));
   }
 
   /** Comunidades cujos membros quem importa pode ATUALIZAR (null = todas as do escopo de leitura). */
@@ -398,7 +422,15 @@ export class MemberImportService {
         }
         const candidatePhone = (candidate.phone ?? '').replace(/\D/g, '');
         if (candidatePhone && phoneVariants(row.phoneDigits).includes(candidatePhone)) reasons.push('PHONE');
-        const strong = reasons.includes('CPF') || reasons.includes('NAME_BIRTH') || (reasons.includes('PHONE') && sameName);
+        // E-mail só conta com o mesmo nome: casal/família que divide o e-mail são pessoas diferentes
+        if (row.data!.email && sameName && candidate.email?.trim().toLowerCase() === row.data!.email) {
+          reasons.push('EMAIL');
+        }
+        const strong =
+          reasons.includes('CPF') ||
+          reasons.includes('NAME_BIRTH') ||
+          reasons.includes('EMAIL') ||
+          (reasons.includes('PHONE') && sameName);
         return { candidate, reasons, strong };
       })
       .filter((m) => m.reasons.length > 0)
@@ -411,7 +443,7 @@ export class MemberImportService {
     kind: ImportKind,
     request: ImportRequest,
     candidates: Candidate[],
-    foreignCpfs: Set<string>,
+    foreignCpfs: Map<string, string>,
     manageable: Set<string> | null,
     usedRegistrations: Map<string, string>,
   ): ImportRowResult {
@@ -440,7 +472,8 @@ export class MemberImportService {
         isTither: !!match.candidate.tither,
       };
     }
-    if (row.data?.cpf && foreignCpfs.has(row.data.cpf)) result.errors.push(CPF_OUT_OF_SCOPE);
+    const cpfError = row.data?.cpf ? foreignCpfs.get(row.data.cpf) : undefined;
+    if (cpfError) result.errors.push(cpfError);
 
     if (result.errors.length) {
       result.status = 'ERROR';

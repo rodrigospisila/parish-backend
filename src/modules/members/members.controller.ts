@@ -9,7 +9,9 @@ import {
   Delete,
   UseGuards,
   Query,
+  Res,
 } from '@nestjs/common';
+import type { Response } from 'express';
 import { MembersService } from './members.service';
 import { CreateMemberDto } from './dto/create-member.dto';
 import { UpdateMemberDto } from './dto/update-member.dto';
@@ -142,24 +144,35 @@ export class MembersController {
   //
   // `?page=&pageSize=&search=` (C5 / ux-web-04): lista paginada
   // `{ items, total, page, pageSize }` com busca sem acento (nome, telefone por
-  // dígitos, CPF) e `access` de cada item. Sem `page`: a resposta de sempre.
+  // dígitos, CPF) e `access` de cada item (`?fields=basic`: item enxuto para
+  // seletor com busca). Sem `page`: a resposta de sempre,
+  // com teto (MEMBER_LIST_LIMIT; passou → cabeçalho `X-Truncated: true`) e
+  // `?fields=basic` para seletores (sem CPF/RG/endereço/contatos/pastorais).
   @Get()
-  findAll(
+  async findAll(
     @CurrentUser() user: any,
+    @Res({ passthrough: true }) res: Response,
     @Query('communityId') communityId?: string,
     @Query('status') status?: MemberStatus,
     @Query('page') page?: string,
     @Query('pageSize') pageSize?: string,
     @Query('search') search?: string,
+    @Query('fields') fields?: string,
   ) {
     const paging = parsePaging(page, pageSize, search);
     if (paging) {
-      return this.membersService.findPage(user, paging, {
-        communityId: communityId || undefined,
-        status: status || undefined,
-      });
+      return this.membersService.findPage(
+        user,
+        paging,
+        { communityId: communityId || undefined, status: status || undefined },
+        { basic: fields === 'basic' },
+      );
     }
-    return this.membersService.findAll(user, communityId, status);
+    const { rows, truncated } = await this.membersService.findAllCapped(user, communityId, status, {
+      basic: fields === 'basic',
+    });
+    if (truncated) res.setHeader('X-Truncated', 'true');
+    return rows;
   }
 
   // Busca no cadastro: ferramenta da coordenação (piso: coordenador de pastoral)
@@ -210,9 +223,35 @@ export class MembersController {
     return this.memberImport.run(body, user);
   }
 
+  // Exportação em massa (CSV do painel): só as colunas da planilha, auditada
+  // com a contagem. Piso: coordenador de pastoral, o mesmo de quem já vê a
+  // lista completa (o escopo vem de applyMemberFilter no service). Mesmos
+  // filtros e a mesma busca (`?search=`) da lista paginada.
+  @Get('export')
+  @Roles(UserRole.PASTORAL_COORDINATOR)
+  exportList(
+    @CurrentUser() user: any,
+    @Query('communityId') communityId?: string,
+    @Query('status') status?: MemberStatus,
+    @Query('search') search?: string,
+  ) {
+    return this.membersService.findForExport(user, {
+      communityId: communityId || undefined,
+      status: status || undefined,
+      search: search || undefined,
+    });
+  }
+
+  // Cadastros excluídos do escopo (aba "Excluídos"), para restaurar
+  @Get('deleted')
+  @Roles(UserRole.COMMUNITY_COORDINATOR)
+  findDeleted(@CurrentUser() user: any) {
+    return this.membersService.findDeleted(user);
+  }
+
   @Get(':id')
   findOne(@Param('id') id: string, @CurrentUser() user: any) {
-    return this.membersService.findOne(id, user);
+    return this.membersService.findProfile(id, user);
   }
 
   @Patch(':id')
@@ -235,7 +274,14 @@ export class MembersController {
     return this.membersService.remove(id, user);
   }
 
-  // LGPD: Exportar dados (o próprio titular ou gestor com escopo)
+  // Desfaz a exclusão (mesmo escopo do DELETE)
+  @Post(':id/restore')
+  @Roles(UserRole.SYSTEM_ADMIN, UserRole.DIOCESAN_ADMIN, UserRole.PARISH_ADMIN, UserRole.COMMUNITY_COORDINATOR)
+  restore(@Param('id') id: string, @CurrentUser() user: any) {
+    return this.membersService.restore(id, user);
+  }
+
+  // LGPD: Exportar dados (o próprio titular, o responsável pelo dependente ou gestor com escopo)
   @Get(':id/export')
   exportData(@Param('id') id: string, @CurrentUser() user: any) {
     return this.membersService.exportMemberData(id, user);

@@ -39,14 +39,27 @@ export function validateEnv(): void {
     throw new Error('[SEGURANÇA] DATABASE_URL não definida.');
   }
 
-  // Provedores de pagamento (dízimo D3): opcional — sem a chave, o cadastro de
-  // provedor é recusado com mensagem clara em vez de derrubar o servidor
+  const production = process.env.NODE_ENV === 'production';
+
+  // Provedores de pagamento (dízimo D3) e segredo do 2FA: sem a chave, o
+  // cadastro de provedor e o 2FA são recusados com mensagem clara em vez de
+  // derrubar o servidor. Em produção é erro de configuração (no log, sem
+  // impedir a subida): as credenciais já cifradas dependem desta chave.
   if (!process.env.PAYMENTS_ENCRYPTION_KEY) {
-    console.warn('[AVISO] PAYMENTS_ENCRYPTION_KEY não definida — provedores de pagamento do dízimo ficam indisponíveis.');
+    const message = 'PAYMENTS_ENCRYPTION_KEY não definida — provedores de pagamento do dízimo e 2FA ficam indisponíveis.';
+    if (production) console.error(`[CONFIG] ${message} Defina a MESMA chave de antes (nunca troque).`);
+    else console.warn(`[AVISO] ${message}`);
+  }
+
+  // Sem PLAN_ENFORCEMENT o bloqueio de plano cai em "log" (parseEnforcement):
+  // os recursos pagos ficam liberados para todos. Em produção é quase sempre
+  // um serviço recriado sem a variável.
+  if (production && !process.env.PLAN_ENFORCEMENT?.trim()) {
+    console.error('[CONFIG] PLAN_ENFORCEMENT não definida — o bloqueio de plano está em "log" e libera os recursos pagos. Em produção use PLAN_ENFORCEMENT=on.');
   }
 
   // Em produção, CORS aberto ("*") não é aceitável com credenciais
-  if (process.env.NODE_ENV === 'production') {
+  if (production) {
     const corsOrigin = process.env.CORS_ORIGIN?.trim();
     if (!corsOrigin || corsOrigin === '*') {
       throw new Error(

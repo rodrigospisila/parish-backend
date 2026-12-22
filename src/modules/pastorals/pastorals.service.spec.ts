@@ -61,6 +61,7 @@ describe('PastoralsService — escopo e coordenação (C7, C8, A13)', () => {
         findMany: jest.fn().mockResolvedValue([]),
       },
       pastoralMember: { findMany: jest.fn().mockResolvedValue([]) },
+      consent: { findMany: jest.fn().mockResolvedValue([]) },
       pastoralCoordinator: { findMany: jest.fn().mockResolvedValue([]) },
       pastoralJoinRequest: { findMany: jest.fn().mockResolvedValue([]), findUnique: jest.fn() },
       auditLog: {
@@ -111,6 +112,25 @@ describe('PastoralsService — escopo e coordenação (C7, C8, A13)', () => {
       expect(args.include.member).toEqual({
         select: { id: true, fullName: true, photoUrl: true, phone: true, email: true },
       });
+    });
+
+    it('acrescenta os selos de LGPD em cada membro, com uma consulta só (LGPD-09)', async () => {
+      prisma.pastoralMember.findMany.mockResolvedValueOnce([
+        { id: 'pm1', member: { id: 'm1', fullName: 'Ana' } },
+        { id: 'pm2', member: { id: 'm2', fullName: 'Bia' } },
+      ]);
+      prisma.consent.findMany.mockResolvedValueOnce([
+        { memberId: 'm1', type: 'DATA_PROCESSING', granted: false },
+        { memberId: 'm2', type: 'IMAGE_USE', granted: true },
+      ]);
+
+      const rows = await service.findPastoralMembers('cp-cat', undefined, catCoordinator);
+
+      expect(prisma.consent.findMany).toHaveBeenCalledTimes(1);
+      expect(rows.map((row: any) => row.member)).toEqual([
+        { id: 'm1', fullName: 'Ana', consentRevoked: true, imageUseDenied: true },
+        { id: 'm2', fullName: 'Bia', consentRevoked: false, imageUseDenied: false },
+      ]);
     });
 
     it('grupos exigem a pastoral (400 sem ela) e passam pelo escopo', async () => {
@@ -444,6 +464,28 @@ describe('PastoralsService — escopo e coordenação (C7, C8, A13)', () => {
       expect(prisma.pastoralMember.update.mock.calls[0][0].include.member).toEqual(TEAM_SELECT);
     });
 
+    it('BESC-15: incluir um segundo coordenador não encerra o coordenador atual (grava na mesma transação)', async () => {
+      prisma.member = {
+        findUnique: jest.fn().mockResolvedValue({ id: 'm2', communityId: 'c1', status: 'ACTIVE', userId: null }),
+      };
+      prisma.pastoralMember.findFirst = jest.fn().mockResolvedValue(null);
+      prisma.pastoralMember.create = jest.fn().mockResolvedValue({ id: 'pm2', role: 'COORDINATOR', isActive: true });
+      prisma.pastoralCoordinator.findFirst = jest.fn().mockResolvedValue(null);
+      prisma.pastoralCoordinator.create = jest.fn().mockResolvedValue({ id: 'pc2' });
+      prisma.pastoralCoordinator.updateMany = jest.fn();
+
+      await service.addMemberToPastoral(
+        { memberId: 'm2', communityPastoralId: 'cp-cat', role: 'COORDINATOR' } as any,
+        catCoordinator,
+      );
+
+      expect(prisma.$transaction).toHaveBeenCalled();
+      expect(prisma.pastoralCoordinator.create).toHaveBeenCalledWith({
+        data: expect.objectContaining({ communityPastoralId: 'cp-cat', memberId: 'm2', isCurrent: true }),
+      });
+      expect(prisma.pastoralCoordinator.updateMany).not.toHaveBeenCalled();
+    });
+
     it('available-members: coordenador de OUTRA pastoral é barrado; quem coordena recebe nome/e-mail, sem telefone', async () => {
       prisma.member = { findMany: jest.fn().mockResolvedValue([]) };
       await expect(service.findAvailableMembersForCommunityPastoral('cp-cat', fiel20)).rejects.toBeInstanceOf(
@@ -474,6 +516,88 @@ describe('PastoralsService — escopo e coordenação (C7, C8, A13)', () => {
 
     it('resolveCoordinatedPastoralIds sem usuário → nada', async () => {
       await expect(resolveCoordinatedPastoralIds(prisma, undefined)).resolves.toEqual([]);
+    });
+  });
+
+  describe('removeGlobalPastoral (WPAS-03)', () => {
+    beforeEach(() => {
+      prisma.globalPastoral.delete = jest.fn().mockResolvedValue({ id: 'gp-cat' });
+      prisma.communityPastoral.count = jest.fn().mockResolvedValue(0);
+      prisma.parishPastoral = { count: jest.fn().mockResolvedValue(0) };
+      prisma.diocesanPastoral = { count: jest.fn().mockResolvedValue(0) };
+    });
+
+    it('em uso por comunidades → 409, nada apagado (a cascata levaria as equipes de todas as paróquias)', async () => {
+      prisma.communityPastoral.count.mockResolvedValue(12);
+
+      await expect(service.removeGlobalPastoral('gp-cat', UserRole.SYSTEM_ADMIN)).rejects.toThrow(
+        'Esta pastoral está em uso (12 comunidades). Marque como Inativa em vez de excluir.',
+      );
+      expect(prisma.communityPastoral.count).toHaveBeenCalledWith({ where: { globalPastoralId: 'gp-cat' } });
+      expect(prisma.globalPastoral.delete).not.toHaveBeenCalled();
+    });
+
+    it('vínculo só de paróquia/diocese também segura a exclusão', async () => {
+      prisma.parishPastoral.count.mockResolvedValue(1);
+
+      await expect(service.removeGlobalPastoral('gp-cat', UserRole.SYSTEM_ADMIN)).rejects.toThrow('em uso');
+      expect(prisma.globalPastoral.delete).not.toHaveBeenCalled();
+    });
+
+    it('sem uso: exclui', async () => {
+      await service.removeGlobalPastoral('gp-cat', UserRole.SYSTEM_ADMIN);
+      expect(prisma.globalPastoral.delete).toHaveBeenCalledWith({ where: { id: 'gp-cat' } });
+    });
+  });
+
+  describe('saída da pastoral e da coordenação (WPAS-18 / WPAS-06)', () => {
+    beforeEach(() => {
+      prisma.pastoralMember.delete = jest.fn().mockResolvedValue({ id: 'pm1' });
+      prisma.pastoralMember.deleteMany = jest.fn().mockResolvedValue({ count: 1 });
+      prisma.pastoralMember.count = jest.fn().mockResolvedValue(0);
+      prisma.pastoralMember.update = jest.fn().mockResolvedValue({ id: 'pm1', role: 'MEMBER', isActive: true });
+      prisma.pastoralCoordinator.count = jest.fn().mockResolvedValue(0);
+      prisma.pastoralCoordinator.updateMany = jest.fn();
+      prisma.member = { findUnique: jest.fn().mockResolvedValue({ userId: null }) };
+    });
+
+    it('remover da pastoral tira a pessoa dos subgrupos dela na mesma transação', async () => {
+      prisma.pastoralMember.findUnique = jest.fn().mockResolvedValue({
+        id: 'pm1',
+        memberId: 'm1',
+        communityPastoralId: 'cp-cat',
+        pastoralGroupId: null,
+        role: 'MEMBER',
+        isActive: true,
+        member: { userId: 'u-outro' },
+      });
+      await service.removeMemberFromPastoral('pm1', catCoordinator);
+      expect(prisma.$transaction).toHaveBeenCalled();
+      expect(prisma.pastoralMember.deleteMany).toHaveBeenCalledWith({
+        where: { memberId: 'm1', pastoralGroup: { communityPastoralId: 'cp-cat' } },
+      });
+    });
+
+    it('único coordenador não tira a própria coordenação (nem se remove); com outro coordenador, pode', async () => {
+      prisma.pastoralMember.findUnique = jest.fn().mockResolvedValue({
+        id: 'pm1',
+        memberId: 'm1',
+        communityPastoralId: 'cp-cat',
+        pastoralGroupId: null,
+        role: 'COORDINATOR',
+        isActive: true,
+        member: { userId: catCoordinator.id },
+      });
+      await expect(service.updateMember('pm1', { role: 'MEMBER' } as any, catCoordinator)).rejects.toThrow(
+        'Defina outro coordenador',
+      );
+      await expect(service.removeMemberFromPastoral('pm1', catCoordinator)).rejects.toThrow('Defina outro coordenador');
+      expect(prisma.pastoralMember.update).not.toHaveBeenCalled();
+      expect(prisma.pastoralMember.delete).not.toHaveBeenCalled();
+
+      prisma.pastoralCoordinator.count.mockResolvedValue(1);
+      await service.updateMember('pm1', { role: 'MEMBER' } as any, catCoordinator);
+      expect(prisma.pastoralMember.update).toHaveBeenCalled();
     });
   });
 });

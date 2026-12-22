@@ -12,10 +12,31 @@ import { PAID_STATUSES, PaymentMethod, ProviderCharge } from '../payments/paymen
 import { buildPixBrCode, normalizeAscii } from './pix-brcode';
 import { TitheService, appMethodLabel, refundProgress, safeName } from './tithe.service';
 import { PROVIDER_FEE_CATEGORY, PROVIDER_FEE_COST_CENTER, round2 } from '../finance/money';
+import { assertLedgerDate, assertMonthOpen } from '../finance/closed-month';
 import { PlanAccessService } from '../plans/plan-access.service';
 
 const MAX_AMOUNT = 50000;
 const MAX_OPEN_PER_EMAIL_DAY = 5;
+// Freios da página pública (o e-mail é livre; IP e paróquia não): em 24 h
+const MAX_OPEN_PER_IP_DAY = 50;
+const MAX_GATEWAY_PER_IP_DAY = 20;
+const MAX_GATEWAY_PER_PARISH_DAY = 200;
+// Retenção (LGPD): oferta nunca paga encerra em 7 dias; "já paguei" parado há 30 dias avisa a tesouraria
+const GIFT_EXPIRE_AFTER_DAYS = 7;
+const DECLARED_WARN_AFTER_DAYS = 30;
+const GIFT_SYNC_GIVE_UP_DAYS = 30;
+const GIFT_EXPIRED_NOTE = 'Oferta expirada — não foi paga';
+/**
+ * Encerrada pelo prazo, mas o dinheiro pode ter caído: Pix estático em que o
+ * visitante não tocou em "Já paguei", ou cobrança paga com valor divergente
+ * encerrada antes desta regra. A tesouraria ainda confirma ao achar no extrato.
+ */
+const confirmableAfterExpiry = (gift: { status: string; method: string; note: string | null; providerStatus: string | null; confirmedAt: Date | null; refundedAmount: number }) =>
+  gift.status === 'CANCELLED' &&
+  gift.note === GIFT_EXPIRED_NOTE &&
+  !gift.confirmedAt &&
+  !(gift.refundedAmount > 0) &&
+  (gift.method === 'PIX_STATIC' || gift.providerStatus === 'mismatch');
 const money = (value: number) => `R$ ${value.toFixed(2).replace('.', ',')}`;
 const day = (value: Date | null | undefined) => (value ? value.toLocaleDateString('pt-BR', { timeZone: 'America/Sao_Paulo' }) : '—');
 const text = (value: unknown, max: number) => (typeof value === 'string' ? value.replace(/[\r\n\t]+/g, ' ').trim().slice(0, max) : '');
@@ -116,11 +137,14 @@ export class TitheGuestService {
     };
   }
 
-  private async presentPublic(gift: any) {
+  private async presentPublic(gift: any, parishData?: { id: string; name: string; logoUrl: string | null } | null) {
     const open = gift.status === 'CREATED' || gift.status === 'DECLARED';
     const qrDataUrl = open && gift.brCode ? await QRCode.toDataURL(gift.brCode, { margin: 1, width: 360, errorCorrectionLevel: 'M' }) : null;
+    // Dado público (o mesmo de /public/tithe/:parishId): a página do recibo mostra para quem foi a oferta e leva de volta à doação
+    const parish = gift.parish ?? parishData ?? null;
     return {
       token: gift.receiptToken,
+      parish: parish ? { id: parish.id, name: parish.name, logoUrl: parish.logoUrl ?? null } : null,
       status: gift.status,
       amount: gift.amount,
       amountPaid: gift.amountPaid ?? null,
@@ -165,8 +189,15 @@ export class TitheGuestService {
     if (!Number.isFinite(amount) || amount < 1 || amount > MAX_AMOUNT) throw new BadRequestException(`Informe um valor entre R$ 1,00 e R$ ${MAX_AMOUNT.toLocaleString('pt-BR')}`);
     const message = text(dto.message, 200) || null;
     const since = new Date(Date.now() - 24 * 60 * 60 * 1000);
-    const openCount = await this.prisma.titheGuestGift.count({ where: { email, createdAt: { gte: since }, status: { in: ['CREATED', 'DECLARED'] } } });
+    const [openCount, ipOpenCount, parishGatewayCount] = await Promise.all([
+      this.prisma.titheGuestGift.count({ where: { email, createdAt: { gte: since }, status: { in: ['CREATED', 'DECLARED'] } } }),
+      ip ? this.prisma.titheGuestGift.count({ where: { parishId: parish.id, createdByIp: ip, createdAt: { gte: since }, status: { in: ['CREATED', 'DECLARED'] } } }) : 0,
+      this.prisma.titheGuestGift.count({ where: { parishId: parish.id, method: 'GATEWAY', createdAt: { gte: since } } }),
+    ]);
     if (openCount >= MAX_OPEN_PER_EMAIL_DAY) throw new BadRequestException('Você já tem ofertas em aberto — pague uma delas ou tente amanhã');
+    if (ipOpenCount >= MAX_OPEN_PER_IP_DAY) throw new BadRequestException('Muitas ofertas em aberto a partir desta conexão — pague uma delas ou tente amanhã');
+    // Acima do teto, a oferta sai no Pix da própria paróquia: nada de cliente/cobrança novos na conta do provedor
+    const providerCapped = ipOpenCount >= MAX_GATEWAY_PER_IP_DAY || parishGatewayCount >= MAX_GATEWAY_PER_PARISH_DAY;
     let campaign: { id: string; name: string } | null = null;
     if (typeof dto.campaignId === 'string' && dto.campaignId) {
       const now = new Date();
@@ -184,7 +215,8 @@ export class TitheGuestService {
     }
     const wanted = String(dto.paymentMethod ?? 'PIX').toUpperCase();
     const paymentMethod: PaymentMethod = wanted === 'CARD' ? 'CARD' : wanted === 'BOLETO' ? 'BOLETO' : 'PIX';
-    const gatewayOk = this.paymentsService.hasProvider(parish) && (parish.paymentProvider !== 'ASAAS' || !!cpfDigits);
+    const gatewayOk = this.paymentsService.hasProvider(parish) && (parish.paymentProvider !== 'ASAAS' || !!cpfDigits) && !providerCapped;
+    if (paymentMethod !== 'PIX' && providerCapped) throw new BadRequestException('Cartão e boleto estão indisponíveis no momento — faça a oferta por Pix');
     if (paymentMethod !== 'PIX' && (!gatewayOk || parish.paymentProvider !== 'ASAAS')) {
       throw new BadRequestException(cpfDigits ? 'Cartão e boleto não estão disponíveis nesta paróquia' : 'Para cartão ou boleto, informe o CPF');
     }
@@ -262,7 +294,7 @@ export class TitheGuestService {
       }
     }
     await this.auditService.log({ actor: null, action: 'CREATE', entity: 'TitheGuestGift', entityId: gift.id, metadata: { parishId: parish.id, amount, method: gift.method, paymentMethod, campaignId: campaign?.id ?? null, ip } });
-    return this.presentPublic(gift);
+    return this.presentPublic(gift, parish);
   }
 
   private plusDays(days: number): string {
@@ -338,7 +370,14 @@ export class TitheGuestService {
   /** Liquidação (tesouraria ou provedor): lançamento + recibo por e-mail. */
   private async settle(
     giftId: string,
-    opts: { paidAmount: number; paidAt: Date; byUserId: string | null; source: 'treasury' | 'provider'; /** Taxa real do provedor (valor − líquido) */ feeAmount?: number | null },
+    opts: {
+      paidAmount: number;
+      paidAt: Date;
+      byUserId: string | null;
+      source: 'treasury' | 'provider';
+      /** Taxa real do provedor (valor − líquido) */ feeAmount?: number | null;
+      /** Tesouraria confirmando oferta encerrada pelo prazo (confirmableAfterExpiry) */ afterExpiry?: boolean;
+    },
   ) {
     const gift = await this.prisma.titheGuestGift.findUnique({ where: { id: giftId }, include: { campaign: { select: { id: true, name: true } }, parish: { select: { id: true, name: true, dioceseId: true } } } });
     if (!gift) return null;
@@ -346,7 +385,9 @@ export class TitheGuestService {
     const fee = opts.source === 'provider' && opts.feeAmount ? round2(Math.max(0, opts.feeAmount)) : 0;
     const settled = await this.prisma.$transaction(async (tx) => {
       const moved = await tx.titheGuestGift.updateMany({
-        where: { id: giftId, status: { in: opts.source === 'provider' ? ['CREATED', 'DECLARED', 'CANCELLED'] : ['CREATED', 'DECLARED'] } },
+        where: opts.afterExpiry
+          ? { id: giftId, status: 'CANCELLED', note: GIFT_EXPIRED_NOTE, confirmedAt: null, refundedAmount: 0, OR: [{ method: 'PIX_STATIC' }, { providerStatus: 'mismatch' }] }
+          : { id: giftId, status: { in: opts.source === 'provider' ? ['CREATED', 'DECLARED', 'CANCELLED'] : ['CREATED', 'DECLARED'] } },
         data: {
           status: 'CONFIRMED',
           confirmedAt: new Date(),
@@ -536,6 +577,83 @@ export class TitheGuestService {
     return true;
   }
 
+  /**
+   * Job diário (LGPD): oferta nunca paga não guarda dado pessoal sem prazo.
+   * Aberta há mais de 7 dias (e com o QR/boleto já vencido) é encerrada — a do
+   * provedor é conferida antes (o webhook pode ter falhado) e cancelada lá; a
+   * liquidação tardia pelo provedor continua valendo (settle aceita CANCELLED).
+   * Encerrada sem pagamento perde CPF, mensagem e IP. "Já paguei" sem
+   * conferência há 30 dias vira aviso à tesouraria (uma vez). Paga com valor
+   * divergente (mismatch) não expira: espera a conciliação manual.
+   */
+  async expireStale(now: Date): Promise<number> {
+    const cutoff = new Date(now.getTime() - GIFT_EXPIRE_AFTER_DAYS * 24 * 60 * 60 * 1000);
+    const scrub = { cpf: null, message: null, createdByIp: null };
+    // `not` do Prisma não casa NULL: a situação vazia precisa entrar explícita
+    const notMismatch = { OR: [{ providerStatus: null }, { providerStatus: { not: 'mismatch' } }] };
+    const stale = await this.prisma.titheGuestGift.findMany({
+      where: { status: 'CREATED', createdAt: { lt: cutoff }, OR: [{ qrExpiresAt: null }, { qrExpiresAt: { lt: now } }], AND: [notMismatch] },
+      select: { id: true, parishId: true, method: true, providerRef: true, createdAt: true },
+      take: 500,
+    });
+    const giveUpBefore = new Date(now.getTime() - GIFT_SYNC_GIVE_UP_DAYS * 24 * 60 * 60 * 1000);
+    let count = 0;
+    for (const gift of stale) {
+      if (gift.method === 'GATEWAY' && gift.providerRef) {
+        const parish = await this.tithe.parishFor(gift.parishId);
+        if (parish && this.paymentsService.hasProvider(parish)) {
+          const provider = this.paymentsService.forParish(parish);
+          try {
+            await this.applyCharge(gift.id, await provider.getCharge(gift.providerRef));
+          } catch (error) {
+            // Provedor fora do ar: tenta de novo amanhã — até a cobrança ficar velha demais para seguir esperando
+            this.logger.warn(`Expiração da oferta ${gift.id}: ${String(error)}`);
+            if (gift.createdAt >= giveUpBefore) continue;
+          }
+          const fresh = await this.prisma.titheGuestGift.findUnique({ where: { id: gift.id }, select: { status: true, providerStatus: true } });
+          if (fresh?.status !== 'CREATED') continue;
+          // Cartão em análise de risco ou cobrança em disputa: o provedor decide, não o prazo.
+          // Paga com valor divergente: vai à conciliação manual, não expira
+          if (fresh.providerStatus === 'in_review' || fresh.providerStatus === 'disputed' || fresh.providerStatus === 'mismatch') continue;
+          await provider.cancelCharge(gift.providerRef).catch(() => undefined);
+        }
+      }
+      const moved = await this.prisma.titheGuestGift.updateMany({
+        where: { id: gift.id, status: 'CREATED', AND: [notMismatch] },
+        data: { status: 'CANCELLED', note: GIFT_EXPIRED_NOTE, ...scrub },
+      });
+      count += moved.count;
+    }
+    // Encerradas sem pagamento (recusadas, canceladas no provedor) também não guardam CPF/IP
+    await this.prisma.titheGuestGift.updateMany({
+      where: {
+        status: 'CANCELLED',
+        confirmedAt: null,
+        refundedAmount: 0,
+        updatedAt: { lt: cutoff },
+        OR: [{ cpf: { not: null } }, { message: { not: null } }, { createdByIp: { not: null } }],
+      },
+      data: scrub,
+    });
+    // Um aviso por paróquia no dia em que o "já paguei" completa 30 dias sem conferência
+    const declaredFrom = new Date(now.getTime() - (DECLARED_WARN_AFTER_DAYS + 1) * 24 * 60 * 60 * 1000);
+    const declaredTo = new Date(now.getTime() - DECLARED_WARN_AFTER_DAYS * 24 * 60 * 60 * 1000);
+    const pending = await this.prisma.titheGuestGift.groupBy({
+      by: ['parishId'],
+      where: { status: 'DECLARED', declaredAt: { gte: declaredFrom, lt: declaredTo } },
+      _count: { _all: true },
+    });
+    for (const row of pending) {
+      await this.tithe.notifyTreasury(
+        { communityId: null, parishId: row.parishId },
+        'Ofertas de visitante esperando conferência',
+        `${row._count._all === 1 ? 'Uma oferta de visitante está' : `${row._count._all} ofertas de visitante estão`} há ${DECLARED_WARN_AFTER_DAYS} dias com "já paguei" sem conferência. Confira no extrato e confirme ou recuse em Financeiro > Visitantes.`,
+        { kind: 'tithe-guest-declared-stale' },
+      );
+    }
+    return count;
+  }
+
   private async sendReceipt(giftId: string): Promise<boolean> {
     const gift = await this.prisma.titheGuestGift.findUnique({ where: { id: giftId }, include: { campaign: { select: { name: true } }, parish: { select: { name: true } } } });
     if (!gift || gift.status !== 'CONFIRMED') return false;
@@ -609,13 +727,26 @@ export class TitheGuestService {
     }
   }
 
-  async list(user: CurrentUser, filters: { parishId?: string; status?: string }) {
+  async list(user: CurrentUser, filters: { parishId?: string; status?: string; month?: string; q?: string }) {
     const parishId = filters.parishId || user.parishId;
     if (!parishId) throw new BadRequestException('Informe a paróquia');
     await this.assertParish(user, parishId);
     const status = (filters.status ?? 'DECLARED').toUpperCase();
     const where: any = { parishId };
     if (status !== 'ALL') where.status = ['CREATED', 'DECLARED', 'CONFIRMED', 'CANCELLED'].includes(status) ? status : 'DECLARED';
+    // Mês da oferta (AAAA-MM, pelo dia em Brasília)
+    const month = typeof filters.month === 'string' ? filters.month.trim() : '';
+    if (month) {
+      if (!/^\d{4}-(0[1-9]|1[0-2])$/.test(month)) throw new BadRequestException('Mês inválido (use AAAA-MM)');
+      const [year, mm] = month.split('-').map(Number);
+      const next = mm === 12 ? `${year + 1}-01` : `${year}-${String(mm + 1).padStart(2, '0')}`;
+      where.createdAt = { gte: new Date(`${month}-01T00:00:00.000-03:00`), lt: new Date(`${next}-01T00:00:00.000-03:00`) };
+    }
+    // Busca por nome, e-mail ou id do Pix
+    const q = text(filters.q, 80);
+    if (q.length >= 2) {
+      where.OR = [{ name: { contains: q, mode: 'insensitive' } }, { email: { contains: q, mode: 'insensitive' } }, { txid: { contains: q, mode: 'insensitive' } }];
+    }
     const gifts = await this.prisma.titheGuestGift.findMany({ where, orderBy: [{ status: 'asc' }, { createdAt: 'desc' }], include: { campaign: { select: { id: true, name: true } } }, take: 300 });
     return gifts.map((g) => ({
       id: g.id,
@@ -638,6 +769,7 @@ export class TitheGuestService {
       declaredAt: g.declaredAt,
       confirmedAt: g.confirmedAt,
       createdAt: g.createdAt,
+      confirmableAfterExpiry: confirmableAfterExpiry(g),
     }));
   }
 
@@ -646,9 +778,13 @@ export class TitheGuestService {
     if (!gift) throw new NotFoundException('Oferta não encontrada');
     await this.assertParish(user, gift.parishId);
     if (gift.status === 'CONFIRMED') throw new BadRequestException('Já confirmada');
-    if (gift.status === 'CANCELLED') throw new BadRequestException('Oferta cancelada');
+    const afterExpiry = confirmableAfterExpiry(gift);
+    if (gift.status === 'CANCELLED' && !afterExpiry) throw new BadRequestException('Oferta cancelada');
     if (gift.method === 'GATEWAY' && gift.providerRef && gift.providerStatus !== 'mismatch') throw new BadRequestException('Cobrança do provedor: a confirmação é automática — use “Consultar provedor”');
-    const paidAmount = dto.amountPaid !== undefined && dto.amountPaid !== null ? Math.round(Number(dto.amountPaid) * 100) / 100 : gift.amount;
+    const informed = dto.amountPaid !== undefined && dto.amountPaid !== null && String(dto.amountPaid).trim() !== '';
+    // Divergência: o provedor informou outro valor — vale o que caiu na conta, nunca o esperado por omissão
+    if (gift.providerStatus === 'mismatch' && !informed) throw new BadRequestException('Informe o valor que realmente caiu na conta (o provedor informou um valor diferente)');
+    const paidAmount = informed ? Math.round(Number(dto.amountPaid) * 100) / 100 : gift.amount;
     if (!Number.isFinite(paidAmount) || paidAmount <= 0 || paidAmount > MAX_AMOUNT) throw new BadRequestException('Valor pago inválido');
     let paidAt = new Date(`${this.plusDays(0)}T12:00:00.000Z`);
     if (dto.date) {
@@ -656,8 +792,10 @@ export class TitheGuestService {
       if (!/^\d{4}-\d{2}-\d{2}$/.test(raw)) throw new BadRequestException('Data inválida (use AAAA-MM-DD)');
       paidAt = new Date(`${raw}T12:00:00.000Z`);
       if (Number.isNaN(paidAt.getTime()) || paidAt.getTime() > Date.now() + 24 * 60 * 60 * 1000) throw new BadRequestException('Data inválida');
+      assertLedgerDate(paidAt);
+      await assertMonthOpen(this.prisma, { parishId: gift.parishId, date: paidAt });
     }
-    const settled = await this.settle(id, { paidAmount, paidAt, byUserId: user.id, source: 'treasury' });
+    const settled = await this.settle(id, { paidAmount, paidAt, byUserId: user.id, source: 'treasury', afterExpiry });
     return settled ? { id, status: settled.status, receiptSentAt: settled.receiptSentAt } : { id, status: gift.status };
   }
 

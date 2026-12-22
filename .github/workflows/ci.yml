@@ -8,10 +8,14 @@
 #   boot    — nest build + node dist/main com env mínimo, esperando /health 200.
 #             O Railway mantém a versão antiga EM SILÊNCIO quando o container
 #             novo não sobe; este job é o alarme;
-#   lint    — ESLint, por enquanto NÃO bloqueante (ver o comentário do job).
+#   lint    — ESLint completo NÃO bloqueante (ver o comentário do job) + catraca
+#             bloqueante só com regras de defeito (eslint.bugs.config.mjs);
+#   deploy-check — só em push na master: espera o /health de produção mostrar
+#             este commit (pega o deploy que falhou em silêncio no Railway).
 #
-# Node 20 = o mesmo do Dockerfile (node:20-bookworm-slim). Postgres 17 = o do
-# docker-compose de desenvolvimento (postgres:17-alpine).
+# Node 22 = o mesmo do Dockerfile (node:22-bookworm-slim; o Node 20 saiu de
+# suporte em 30/04/2026). Postgres 18 = o de produção no Railway (o
+# docker-compose de desenvolvimento segue em 17 para não perder o volume local).
 name: CI
 
 on:
@@ -38,7 +42,7 @@ jobs:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
         with:
-          node-version: 20
+          node-version: 22
           cache: npm
       # npm ci falha se o package-lock.json divergir do package.json (achado B37)
       - run: npm ci
@@ -52,16 +56,27 @@ jobs:
         run: npx jest --ci
       - name: Trava de produção dos scripts (prisma/lib/prod-guard)
         run: node prisma/lib/prod-guard.test.cjs
-      - name: Dependências de produção sem vulnerabilidade crítica
+      # Aviso, não trava: um audit bloqueante impediria qualquer deploy (inclusive
+      # correção urgente) sempre que saísse um aviso novo. O resultado vai para o
+      # resumo do job para não passar despercebido.
+      - name: Dependências de produção sem vulnerabilidade alta (aviso)
         continue-on-error: true
-        run: npm audit --omit=dev --audit-level=critical
+        run: |
+          if npm audit --omit=dev --audit-level=high > audit.txt 2>&1; then
+            echo "### npm audit: nenhuma vulnerabilidade alta ou crítica nas dependências de produção" >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "::warning::npm audit encontrou vulnerabilidade alta ou crítica nas dependências de produção (ver o resumo do job)"
+            { echo "### npm audit: vulnerabilidade alta ou crítica nas dependências de produção"; echo; echo '```'; tail -n 60 audit.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+            cat audit.txt
+            exit 1
+          fi
 
   e2e:
     runs-on: ubuntu-latest
     timeout-minutes: 25
     services:
       postgres:
-        image: postgres:17
+        image: postgres:18
         env:
           POSTGRES_USER: parish
           POSTGRES_PASSWORD: parish_ci
@@ -82,7 +97,7 @@ jobs:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
         with:
-          node-version: 20
+          node-version: 22
           cache: npm
       - run: npm ci
       - run: npx prisma generate
@@ -109,7 +124,7 @@ jobs:
     timeout-minutes: 20
     services:
       postgres:
-        image: postgres:17
+        image: postgres:18
         env:
           POSTGRES_USER: parish
           POSTGRES_PASSWORD: parish_ci
@@ -127,7 +142,7 @@ jobs:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
         with:
-          node-version: 20
+          node-version: 22
           cache: npm
       - run: npm ci
       - run: npx prisma generate
@@ -184,19 +199,19 @@ jobs:
   # 26.084 erros e 1.857 avisos em 390 arquivos — 18.944 são prettier/prettier
   # (formatação, corrigíveis com --fix) e ~6.800 são no-unsafe-* do
   # recommendedTypeChecked. Corrigir é uma tarefa à parte (um commit só de
-  # formatação + regras ajustadas); depois disso, tirar o continue-on-error ou
-  # trocar por uma catraca "a contagem não pode subir". O "npm run lint" do
-  # package.json usa --fix e por isso NÃO é usado aqui.
+  # formatação + regras ajustadas); depois disso, tirar o continue-on-error.
+  # Enquanto isso, o último passo é a catraca bloqueante das regras de defeito.
+  # O "npm run lint" do package.json usa --fix e por isso NÃO é usado aqui.
   lint:
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 30
     env:
       DATABASE_URL: postgresql://ci:ci@localhost:5432/ci
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
         with:
-          node-version: 20
+          node-version: 22
           cache: npm
       - run: npm ci
       # As regras type-checked precisam dos tipos do @prisma/client gerado
@@ -217,3 +232,35 @@ jobs:
             const linhas = Object.entries(porRegra).sort((a, b) => b[1] - a[1]).map(([k, n]) => `| ${k} | ${n} |`);
             console.log(`### ESLint (não bloqueante)\n\n${e} erros e ${w} avisos em ${r.length} arquivos (linha de base em 19/10/2026: 26084 erros, 1857 avisos).\n\n| Regra | Erros |\n|---|---|\n${linhas.join("\n")}`);
           ' | tee -a "$GITHUB_STEP_SUMMARY"
+      # Catraca BLOQUEANTE, só com regras de defeito (eslint.bugs.config.mjs:
+      # promessa solta e async onde se espera retorno síncrono, em src/ sem os
+      # specs). Estava zerada em 22/12/2026: qualquer ocorrência nova reprova.
+      - name: ESLint — regras de defeito (bloqueante)
+        run: npx eslint -c eslint.bugs.config.mjs "src/**/*.ts"
+
+  # Confere se o commit chegou à produção. O Railway publica a master sozinho e,
+  # se a migration ou a subida falhar com os dados reais, mantém a versão antiga
+  # no ar EM SILÊNCIO (docs/MIGRATIONS.md). Só leitura do /health público; não
+  # depende dos outros jobs porque o Railway publica mesmo com o CI vermelho.
+  deploy-check:
+    if: github.event_name == 'push' && github.ref == 'refs/heads/master'
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - name: /health de produção mostra este commit
+        env:
+          HEALTH_URL: https://parish-backend-production.up.railway.app/health
+        run: |
+          want="${GITHUB_SHA:0:7}"
+          got=""
+          # até 20 min, a cada 30 s (build da imagem + migrate deploy + troca)
+          for i in $(seq 1 40); do
+            got=$(curl -fsS --max-time 15 "$HEALTH_URL" | node -e 'let s="";process.stdin.on("data",d=>s+=d).on("end",()=>{try{process.stdout.write(String(JSON.parse(s).commit||""))}catch{}})' || true)
+            if [ "$got" = "$want" ]; then
+              echo "Produção está no commit $want (após ~$(( (i - 1) * 30 )) s)"
+              exit 0
+            fi
+            sleep 30
+          done
+          echo "::error::Depois de 20 min o /health de produção mostra o commit '${got:-sem resposta}', não $want. O deploy falhou ou ficou parado no Railway: veja os logs do deploy (migration com P3009? ver docs/MIGRATIONS.md)."
+          exit 1

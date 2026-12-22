@@ -3,7 +3,7 @@ import { CreateUserDto } from './create-user.dto';
 import { IsBoolean, IsOptional } from 'class-validator';
 
 export class UpdateUserDto extends PartialType(CreateUserDto) {
-  @IsBoolean()
+  @IsBoolean({ message: 'Ativo deve ser verdadeiro ou falso' })
   @IsOptional()
   isActive?: boolean;
 

@@ -46,7 +46,15 @@ function linked(over: Record<string, unknown> = {}) {
 }
 
 function setup(
-  opts: { env?: Record<string, string>; plans?: any[]; existingEvent?: any; checkouts?: any[]; paidEvents?: any[]; account?: any } = {},
+  opts: {
+    env?: Record<string, string>;
+    plans?: any[];
+    existingEvent?: any;
+    checkouts?: any[];
+    paidEvents?: any[];
+    firstActivation?: any;
+    account?: any;
+  } = {},
 ) {
   const plans = opts.plans ?? [linked()];
   const env = opts.env ?? { PLATFORM_ASAAS_WEBHOOK_TOKEN: TOKEN };
@@ -75,6 +83,8 @@ function setup(
     },
     communityPlanEvent: {
       findMany: jest.fn(async ({ where }: any) => (where.action === 'CHECKOUT' ? (opts.checkouts ?? defaultCheckout) : (opts.paidEvents ?? []))),
+      // 1º evento BILLING de pago desta cobrança (CONFIRMED antes do RECEIVED)
+      findFirst: jest.fn().mockResolvedValue(opts.firstActivation ?? null),
     },
     user: { findMany: jest.fn().mockResolvedValue([{ id: 'sys1', email: 'sys@parish.app' }]) },
     parish: { findUnique: jest.fn().mockResolvedValue({ name: 'Paróquia Santo Antônio' }) },
@@ -187,7 +197,7 @@ describe('BillingWebhookService — POST /platform/billing/webhook', () => {
         expect.any(String),
         expect.stringContaining(event),
         expect.any(Object),
-        { skipFallback: true },
+        { skipFallback: true, essential: true },
       );
       expect(ctx.email.trySend).toHaveBeenCalledWith('sys@parish.app', expect.any(String), expect.any(String));
       expect(ctx.tx.communityPlan.update).not.toHaveBeenCalled();
@@ -288,6 +298,40 @@ describe('BillingWebhookService — POST /platform/billing/webhook', () => {
       expect(call[0].where).toMatchObject({ action: 'BILLING', data: { path: ['paidPaymentId'], equals: 'pay_1' } });
     });
 
+    it('troca de mesmo valor entre CONFIRMED e RECEIVED: o 2º evento reusa a cobertura do 1º e não ativa a nova', async () => {
+      const checkouts = [checkoutEvent('capA', R1, 'YEARLY', 49000, before), checkoutEvent('capB', R2, 'YEARLY', 49000, after)];
+      const plans = [
+        linked({ id: 'cpA', communityId: 'capA', status: 'ACTIVE', billingCycle: 'YEARLY', currentPeriodEnd: new Date(now.getTime() + 330 * DAY) }),
+        linked({ id: 'cpB', communityId: 'capB', status: 'FREE', billingCycle: 'YEARLY', trialEndsAt: null }),
+      ];
+      const received = paymentEvent('PAYMENT_RECEIVED', { value: 490, externalReference: `billing:acc1:${R1}` });
+
+      const ctx = setup({
+        checkouts,
+        plans,
+        paidEvents: [{ communityId: 'capA' }],
+        firstActivation: { data: { paidPaymentId: 'pay_1', checkoutRef: R1, billingAccountId: 'acc1' } },
+      });
+      const res = await ctx.service.handle(headers, received, now);
+      expect(res).toMatchObject({ action: 'activated', communityIds: [] });
+      expect(ctx.tx.communityPlan.update).not.toHaveBeenCalled();
+      expect(ctx.prisma.communityPlan.findMany.mock.calls[0][0].where.communityId).toEqual({ in: ['capA'] });
+      expect(ctx.prisma.communityPlanEvent.findFirst.mock.calls[0][0].where).toEqual({
+        action: 'BILLING',
+        AND: [{ data: { path: ['paidPaymentId'], equals: 'pay_1' } }, { data: { path: ['billingAccountId'], equals: 'acc1' } }],
+      });
+
+      // Evento antigo sem retrato: nada a fazer, sem alerta
+      const legacy = setup({ checkouts, plans, firstActivation: { data: { paidPaymentId: 'pay_1', billingAccountId: 'acc1' } } });
+      await expect(legacy.service.handle(headers, received, now)).resolves.toMatchObject({ action: 'already_processed', communityIds: [] });
+      expect(legacy.tx.communityPlan.update).not.toHaveBeenCalled();
+      expect(legacy.notifications.notifyUsers).not.toHaveBeenCalled();
+
+      // Troca feita ANTES do 1º pagamento (cobrança em aberto): ativa a escolhida
+      const fresh = setup({ checkouts, plans });
+      await expect(fresh.service.handle(headers, received, now)).resolves.toMatchObject({ action: 'activated', communityIds: ['capB'] });
+    });
+
     it('valor que não bate com nenhuma contratação: nada ativa e o SYSTEM_ADMIN é avisado', async () => {
       const ctx = setup();
       const res = await ctx.service.handle(headers, paymentEvent('PAYMENT_RECEIVED', { value: 12.34 }), now);
@@ -299,7 +343,7 @@ describe('BillingWebhookService — POST /platform/billing/webhook', () => {
         expect.stringContaining('sem contratação'),
         expect.any(String),
         expect.any(Object),
-        { skipFallback: true },
+        { skipFallback: true, essential: true },
       );
       expect(ctx.email.trySend).toHaveBeenCalledTimes(1);
     });

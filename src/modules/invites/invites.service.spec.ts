@@ -1,6 +1,6 @@
 import { BadRequestException, ConflictException, ForbiddenException, GoneException } from '@nestjs/common';
 import { UserRole } from '@prisma/client';
-import { InvitesService, INVITE_GONE_MESSAGES } from './invites.service';
+import { InvitesService, INVITE_ACCOUNT_EXISTS, INVITE_EXPIRED, INVITE_GONE_MESSAGES } from './invites.service';
 import { UsersService } from '../users/users.service';
 import {
   generateInviteToken,
@@ -314,6 +314,24 @@ describe('InvitesService (C2)', () => {
       ).rejects.toBeInstanceOf(ForbiddenException);
     });
 
+    it('WPES-07: cadastro de falecido ou anonimizado não recebe convite', async () => {
+      for (const status of ['DECEASED', 'ANONYMIZED']) {
+        prisma.member.findFirst.mockResolvedValueOnce({
+          id: 'm4',
+          fullName: 'José',
+          userId: null,
+          communityId: 'c1',
+          responsibleId: null,
+          birthDate: null,
+          status,
+        });
+        await expect(
+          service.create({ role: UserRole.FAITHFUL, memberId: 'm4' } as any, parishAdmin),
+        ).rejects.toThrow(/falecida ou com os dados apagados/);
+      }
+      expect(prisma.userInvite.create).not.toHaveBeenCalled();
+    });
+
     it('convite pendente para a mesma pessoa vira 409 (usar Reenviar)', async () => {
       prisma.userInvite.findFirst.mockResolvedValueOnce({ id: 'old' });
       await expect(
@@ -404,6 +422,46 @@ describe('InvitesService (C2)', () => {
         service.accept(token, { name: 'Ana', password: '12345678', acceptTerms: true } as any, null),
       ).rejects.toBeInstanceOf(GoneException);
       expect(tx.user.create).not.toHaveBeenCalled();
+    });
+
+    it('JORN-09: convite de titular vencido → 410 com código, "fale com a equipe do Parish" e o e-mail de suporte', async () => {
+      (service as any).config.get.mockImplementation((key: string) =>
+        key === 'SUPPORT_EMAIL' ? 'suporte@exemplo.com.br' : undefined,
+      );
+      prisma.userInvite.findUnique.mockResolvedValue(
+        pendingInvite({ role: UserRole.PARISH_ADMIN, communityId: null, holder: true, expiresAt: new Date(Date.now() - 1000) }),
+      );
+      const error: any = await service.getPublic(generateInviteToken()).catch((e) => e);
+      expect(error).toBeInstanceOf(GoneException);
+      expect(error.getResponse()).toEqual({
+        code: INVITE_EXPIRED,
+        message: INVITE_GONE_MESSAGES.expiredHolder,
+        holder: true,
+        supportEmail: 'suporte@exemplo.com.br',
+      });
+
+      prisma.userInvite.findUnique.mockResolvedValue(pendingInvite({ expiresAt: new Date(Date.now() - 1000) }));
+      const common: any = await service.getPublic(generateInviteToken()).catch((e) => e);
+      expect(common.getResponse()).toMatchObject({ code: INVITE_EXPIRED, holder: false, supportEmail: null });
+    });
+
+    it('JORN-09: mostra quem convidou; a plataforma aparece como "A equipe do Parish"', async () => {
+      const base = prisma.user.findUnique.getMockImplementation();
+      prisma.user.findUnique.mockImplementation(async (args: any) =>
+        args?.select?.name && args?.select?.role
+          ? { name: args.where.id === 'sys' ? 'Rodrigo' : 'Pe. João', role: inviters[args.where.id]?.role }
+          : base(args),
+      );
+      prisma.userInvite.findUnique.mockResolvedValue(pendingInvite());
+      await expect(service.getPublic(generateInviteToken())).resolves.toMatchObject({ invitedByName: 'Pe. João' });
+
+      prisma.userInvite.findUnique.mockResolvedValue(
+        pendingInvite({ role: UserRole.PARISH_ADMIN, communityId: null, holder: true, invitedByUserId: 'sys' }),
+      );
+      await expect(service.getPublic(generateInviteToken())).resolves.toMatchObject({
+        holder: true,
+        invitedByName: 'A equipe do Parish',
+      });
     });
 
     it('token malformado nem consulta o banco', async () => {
@@ -533,9 +591,12 @@ describe('InvitesService (C2)', () => {
         BadRequestException,
       );
       prisma.user.findFirst.mockResolvedValueOnce({ id: 'other' });
-      await expect(
-        service.accept(token, { name: 'Ana', password: '12345678', acceptTerms: true } as any, null),
-      ).rejects.toBeInstanceOf(ConflictException);
+      const taken = await service
+        .accept(token, { name: 'Ana', password: '12345678', acceptTerms: true } as any, null)
+        .catch((error) => error);
+      expect(taken).toBeInstanceOf(ConflictException);
+      // a tela oferece "Entrar e voltar a este convite" por este código
+      expect(taken.getResponse()).toMatchObject({ code: INVITE_ACCOUNT_EXISTS });
       expect(tx.user.create).not.toHaveBeenCalled();
     });
 
@@ -713,6 +774,19 @@ describe('InvitesService (C2)', () => {
 
       prisma.userInvite.findUnique.mockResolvedValueOnce(pendingInvite({ acceptedAt: new Date() }));
       await expect(service.resend('inv1', parishAdmin)).rejects.toBeInstanceOf(ConflictException);
+    });
+
+    it('quem reenvia passa a ser quem convida (o link não morre com o convidador antigo)', async () => {
+      prisma.userInvite.findUnique.mockResolvedValueOnce(pendingInvite({ invitedByUserId: 'coord-c1' }));
+      await service.resend('inv1', parishAdmin);
+      expect(prisma.userInvite.updateMany.mock.calls[0][0].data.invitedByUserId).toBe('adm-p1');
+
+      // convite ligado a membro fora do escopo de quem reenvia → 403, nada gravado
+      prisma.userInvite.updateMany.mockClear();
+      hierarchy.canManageMember.mockResolvedValueOnce(false);
+      prisma.userInvite.findUnique.mockResolvedValueOnce(pendingInvite({ memberId: 'm9' }));
+      await expect(service.resend('inv1', parishAdmin)).rejects.toBeInstanceOf(ForbiddenException);
+      expect(prisma.userInvite.updateMany).not.toHaveBeenCalled();
     });
 
     it('fora do escopo não reenvia nem cancela; convite de titular só o titular', async () => {

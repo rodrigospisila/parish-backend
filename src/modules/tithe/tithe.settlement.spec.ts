@@ -146,10 +146,12 @@ function makePrisma(seed: Partial<Record<string, Row[]>> = {}) {
       }),
     };
   };
-  const names = ['titheIntent', 'titheGuestGift', 'financialTransaction', 'titheContribution', 'tither', 'paymentWebhookEvent', 'parish', 'member', 'titheCampaign', 'user', 'memberProviderCustomer', 'titheSchedule', 'community', 'titheCampaignPledge'];
+  const names = ['titheIntent', 'titheGuestGift', 'financialTransaction', 'titheContribution', 'tither', 'paymentWebhookEvent', 'parish', 'member', 'titheCampaign', 'user', 'memberProviderCustomer', 'titheSchedule', 'community', 'titheCampaignPledge', 'financialStatement'];
   const prisma: Row = { tables };
   for (const n of names) prisma[n] = model(n);
   prisma.$transaction = jest.fn(async (cb: (tx: unknown) => unknown) => cb(prisma));
+  // SQL cru (contribuições manuais do relatório do mês): nenhum cenário daqui as tem
+  prisma.$queryRaw = jest.fn(async () => []);
   return prisma as any;
 }
 
@@ -493,6 +495,19 @@ describe('Oferta de visitante pelo provedor (M11, M46, B20)', () => {
     expect(out.boletoUrl).toBe('https://sandbox.asaas.com/b/x');
   });
 
+  // Prazo maior: gera o QR do Pix estático (lento em máquina carregada)
+  it('BDIZ-07: acima do teto por IP, a oferta sai no Pix da paróquia sem criar cliente/cobrança no provedor', async () => {
+    const gifts = Array.from({ length: 20 }, (_, i) => ({ id: `gx${i}`, parishId: 'p1', email: `v${i}@x.org`, createdByIp: '10.0.0.9', status: 'CREATED', method: 'GATEWAY', txid: `VSX${i}`, receiptToken: `token-${i}-xxxxxxxxxxxx` }));
+    const ctx = setup({ gifts });
+    const ensure = jest.spyOn(ctx.provider, 'ensureCustomer');
+    const charge = jest.spyOn(ctx.provider, 'createCharge');
+    await expect(ctx.guest.create('p1', guestDto, '10.0.0.9')).rejects.toThrow('Cartão e boleto estão indisponíveis no momento');
+    const out: any = await ctx.guest.create('p1', { ...guestDto, paymentMethod: 'PIX' }, '10.0.0.9');
+    expect(out).toMatchObject({ method: 'PIX_STATIC', parish: { id: 'p1', name: 'Paróquia São José' } });
+    expect(ensure).not.toHaveBeenCalled();
+    expect(charge).not.toHaveBeenCalled();
+  }, 30_000);
+
   it('M11 no provedor: com reuseExisting=false o Asaas não consulta /customers?cpfCnpj', async () => {
     const calls: string[] = [];
     const p = new AsaasProvider({ apiKey: 'x', env: 'sandbox' }, async (url: string, init?: RequestInit) => {
@@ -527,6 +542,113 @@ describe('Oferta de visitante pelo provedor (M11, M46, B20)', () => {
     await ctx.tithe.handleWebhook('ASAAS', 'p1', webhook('PAYMENT_REFUNDED', 'evt_g3', { id: 'pay_g' }));
     expect(lines(ctx).filter((t) => t.type === 'EXPENSE' && t.category === 'Ofertas').map((t) => t.amount)).toEqual([10, 40]);
     expect(ctx.prisma.tables.titheGuestGift[0]).toMatchObject({ status: 'CANCELLED', refundedAmount: 50 });
+  });
+
+  it('BDIZ-08: oferta nunca paga expira, perde CPF/mensagem/IP e a do provedor é cancelada lá', async () => {
+    const now = new Date();
+    const daysAgo = (d: number) => new Date(now.getTime() - d * 24 * 60 * 60 * 1000);
+    const personal = { name: 'Visitante', email: 'v@x.org', amount: 50, cpf: '52998224725', message: 'Pela família', createdByIp: '10.0.0.1' };
+    const ctx = setup({
+      gifts: [
+        { id: 'g-velha', parishId: 'p1', method: 'PIX_STATIC', txid: 'VS1', receiptToken: 'token-velha-xxxxxxxx', createdAt: daysAgo(10), qrExpiresAt: null, ...personal },
+        { id: 'g-nova', parishId: 'p1', method: 'PIX_STATIC', txid: 'VS2', receiptToken: 'token-nova-xxxxxxxxx', createdAt: daysAgo(2), qrExpiresAt: null, ...personal },
+        { id: 'g-prov', parishId: 'p1', method: 'GATEWAY', providerRef: 'pay_velho', txid: 'VS3', receiptToken: 'token-prov-xxxxxxxxx', createdAt: daysAgo(10), qrExpiresAt: daysAgo(7), ...personal },
+        { id: 'g-pagou', parishId: 'p1', status: 'DECLARED', declaredAt: new Date(now.getTime() - 30.5 * 24 * 60 * 60 * 1000), method: 'PIX_STATIC', txid: 'VS4', receiptToken: 'token-pagou-xxxxxxxx', createdAt: daysAgo(31), ...personal },
+      ],
+    });
+    mockCharge(ctx, { id: 'pay_velho', value: 50, status: 'PENDING', externalReference: 'guest-g-prov' });
+    const notify = jest.spyOn(ctx.tithe, 'notifyTreasury').mockResolvedValue(undefined as any);
+    await expect(ctx.guest.expireStale(now)).resolves.toBe(2);
+    const byId = (id: string) => ctx.prisma.tables.titheGuestGift.find((g: Row) => g.id === id);
+    expect(byId('g-velha')).toMatchObject({ status: 'CANCELLED', cpf: null, message: null, createdByIp: null });
+    expect(byId('g-prov')).toMatchObject({ status: 'CANCELLED', cpf: null });
+    expect(ctx.provider.cancelCharge).toHaveBeenCalledWith('pay_velho');
+    expect(byId('g-nova')).toMatchObject({ status: 'CREATED', cpf: '52998224725' });
+    expect(byId('g-pagou')).toMatchObject({ status: 'DECLARED' });
+    expect(notify).toHaveBeenCalledTimes(1);
+    expect(notify.mock.calls[0][0]).toEqual({ communityId: null, parishId: 'p1' });
+  });
+
+  it('RB-FINANCAS-01: paga com valor divergente não expira e mantém a nota da divergência', async () => {
+    const now = new Date();
+    const daysAgo = (d: number) => new Date(now.getTime() - d * 24 * 60 * 60 * 1000);
+    const base = { parishId: 'p1', name: 'Visitante', email: 'v@x.org', amount: 50, method: 'GATEWAY', cpf: '52998224725', createdAt: daysAgo(10), qrExpiresAt: daysAgo(7) };
+    const ctx = setup({
+      gifts: [
+        { ...base, id: 'g-div', providerRef: 'pay_div', txid: 'VS5', receiptToken: 'token-div-xxxxxxxxxx' },
+        { ...base, id: 'g-div-antes', providerRef: 'pay_div2', providerStatus: 'mismatch', note: 'Provedor informa R$ 55,00; esperado R$ 50,00', txid: 'VS6', receiptToken: 'token-div2-xxxxxxxxx' },
+      ],
+    });
+    mockCharge(ctx, { id: 'pay_div', value: 60, externalReference: 'guest-g-div' });
+    await expect(ctx.guest.expireStale(now)).resolves.toBe(0);
+    const byId = (id: string) => ctx.prisma.tables.titheGuestGift.find((g: Row) => g.id === id);
+    expect(byId('g-div')).toMatchObject({ status: 'CREATED', providerStatus: 'mismatch', cpf: '52998224725' });
+    expect(byId('g-div').note).toMatch(/^Provedor informa R\$ 60,00/);
+    expect(byId('g-div-antes')).toMatchObject({ status: 'CREATED', note: 'Provedor informa R$ 55,00; esperado R$ 50,00' });
+    expect(ctx.provider.cancelCharge).not.toHaveBeenCalled();
+    expect(ctx.getCharge).toHaveBeenCalledTimes(1);
+  });
+
+  it('RB-FINANCAS-01: Pix estático expirado ainda é confirmado pela tesouraria; recusado à mão, não', async () => {
+    const now = new Date();
+    const expired = { parishId: 'p1', name: 'Visitante', email: 'v@x.org', amount: 50, method: 'PIX_STATIC', status: 'CREATED', createdAt: new Date(now.getTime() - 10 * 24 * 60 * 60 * 1000), qrExpiresAt: null };
+    const ctx = setup({
+      gifts: [
+        { ...expired, id: 'g-pix', txid: 'VS7', receiptToken: 'token-pix-xxxxxxxxxx' },
+        { ...expired, id: 'g-recusada', status: 'CANCELLED', note: 'Pix não localizado no extrato', txid: 'VS8', receiptToken: 'token-rec-xxxxxxxxxx' },
+        { ...expired, id: 'g-prov-exp', method: 'GATEWAY', providerRef: 'pay_exp', providerStatus: 'pending', status: 'CANCELLED', note: 'Oferta expirada — não foi paga', txid: 'VS9', receiptToken: 'token-pexp-xxxxxxxxx' },
+      ],
+    });
+    await expect(ctx.guest.expireStale(now)).resolves.toBe(1);
+    const listed: any[] = await ctx.guest.list(admin, { status: 'CANCELLED' });
+    expect(Object.fromEntries(listed.map((g) => [g.id, g.confirmableAfterExpiry]))).toEqual({ 'g-pix': true, 'g-recusada': false, 'g-prov-exp': false });
+
+    await expect(ctx.guest.confirm(admin, 'g-pix', {})).resolves.toMatchObject({ id: 'g-pix', status: 'CONFIRMED' });
+    expect(lines(ctx).filter((t) => t.guestGiftId === 'g-pix')).toEqual([expect.objectContaining({ type: 'INCOME', amount: 50 })]);
+    expect(ctx.prisma.tables.titheGuestGift.find((g: Row) => g.id === 'g-pix')).toMatchObject({ note: null });
+    await expect(ctx.guest.confirm(admin, 'g-pix', {})).rejects.toThrow('Já confirmada');
+    await expect(ctx.guest.confirm(admin, 'g-recusada', {})).rejects.toThrow('Oferta cancelada');
+    await expect(ctx.guest.confirm(admin, 'g-prov-exp', {})).rejects.toThrow('Oferta cancelada');
+  });
+});
+
+describe('Modo agente — reenvio e mês fechado (ADIZ-11, BDIZ-02)', () => {
+  const agentUser = { id: 'u-agente', role: UserRole.COMMUNITY_COORDINATOR, parishId: 'p1', communityId: 'c1' } as any;
+
+  it('mesma chave de envio: o reenvio devolve o lançamento feito, sem duplicar', async () => {
+    const ctx = setup();
+    const first = await ctx.agent.register(agentUser, { memberId: 'm1', amount: 40, method: 'CASH', idempotencyKey: 'form-0001-abcd' });
+    const again: any = await ctx.agent.register(agentUser, { memberId: 'm1', amount: 40, method: 'CASH', idempotencyKey: 'form-0001-abcd' });
+    expect(again).toMatchObject({ id: first.id, status: 'CONFIRMED', replayed: true });
+    expect(lines(ctx).filter((t) => t.type === 'INCOME').map((t) => t.amount)).toEqual([40]);
+    // Outra chave (outro formulário): lançamento novo
+    await ctx.agent.register(agentUser, { memberId: 'm1', amount: 40, method: 'CASH', idempotencyKey: 'form-0002-abcd' });
+    expect(lines(ctx).filter((t) => t.type === 'INCOME')).toHaveLength(2);
+  });
+
+  it('data em mês com balancete aprovado é recusada', async () => {
+    const ctx = setup();
+    ctx.prisma.tables.financialStatement.push({ id: 's1', parishId: 'p1', communityId: null, scopeKey: 'PARISH', referenceMonth: '2026-10', status: 'APPROVED' });
+    await expect(ctx.agent.register(agentUser, { memberId: 'm1', amount: 40, method: 'CASH', date: '2026-10-05' })).rejects.toThrow('já foi aprovado');
+    expect(lines(ctx)).toHaveLength(0);
+  });
+});
+
+describe('BDIZ-01 — cobrança do provedor anterior (não consultável)', () => {
+  it('não fica presa: "Conferir à mão" libera e a tesouraria confirma com o valor do extrato', async () => {
+    const ctx = setup({ intents: [gatewayIntent({ status: 'DECLARED', providerStatus: 'provider_changed' })] });
+    ctx.getCharge.mockRejectedValue(new Error('cobrança não encontrada'));
+    let [row] = await ctx.tithe.listIntents(admin, { status: 'DECLARED' });
+    expect(row).toMatchObject({ manualConfirm: false, canReopen: true });
+    await expect(ctx.tithe.confirmIntent('i1', admin, { amountPaid: 100 })).rejects.toThrow('provedor de pagamento anterior');
+
+    await ctx.tithe.reopenIntent('i1', admin);
+    expect(ctx.prisma.tables.titheIntent[0].reopenedAt).toBeInstanceOf(Date);
+    [row] = await ctx.tithe.listIntents(admin, { status: 'DECLARED' });
+    expect(row.manualConfirm).toBe(true);
+    await ctx.tithe.confirmIntent('i1', admin, { amountPaid: 100, date: '2026-12-01' });
+    expect(ctx.prisma.tables.titheIntent[0].status).toBe('CONFIRMED');
+    expect(lines(ctx).filter((t) => t.type === 'INCOME').map((t) => t.amount)).toEqual([100]);
   });
 });
 

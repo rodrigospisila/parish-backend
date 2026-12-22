@@ -1,12 +1,13 @@
-import { Controller, Get, Post, Body, Query, UseGuards, Request } from '@nestjs/common';
+import { Controller, Get, Post, Body, Param, Query, UseGuards, Request } from '@nestjs/common';
 import { FinanceService } from './finance.service';
 import { JwtAuthGuard } from '../auth/guards/jwt-auth.guard';
 import { RolesGuard } from '../auth/guards/roles.guard';
 import { Roles } from '../auth/decorators/roles.decorator';
 import { UserRole } from '@prisma/client';
 import { CreateTransactionDto } from './dto/create-transaction.dto';
+import { ReverseDto } from './dto/reverse.dto';
 import { PlanFeatureGuard } from '../plans/plan-feature.guard';
-import { PlanResource, RequiresFeature } from '../plans/plan.decorators';
+import { PlanResource, RequiresFeature, SkipPlanCheck } from '../plans/plan.decorators';
 
 // Recurso pago da comunidade (`finance`). A comunidade vem de `communityId`/
 // `parishId` em query/body (o guard procura sozinho) ou, sem eles, do usuário.
@@ -30,6 +31,13 @@ export class FinanceController {
     @Query('to') to?: string,
   ) {
     return this.service.listTransactions(req.user, { communityId, from, to });
+  }
+
+  // Correção de dinheiro já lançado: aberta sem plano (dinheiro não fica preso)
+  @Post('transactions/:id/reverse')
+  @SkipPlanCheck()
+  reverseTransaction(@Param('id') id: string, @Body() dto: ReverseDto, @Request() req: any) {
+    return this.service.reverseTransaction(id, dto, req.user);
   }
 
   @Get('summary')
@@ -62,6 +70,12 @@ export class FinanceController {
   @RequiresFeature('tithe', { level: 'parish' })
   addContribution(@Body() dto: any, @Request() req: any) {
     return this.service.addContribution(dto, req.user);
+  }
+
+  @Post('tithe/contributions/:id/reverse')
+  @SkipPlanCheck()
+  reverseContribution(@Param('id') id: string, @Body() dto: ReverseDto, @Request() req: any) {
+    return this.service.reverseContribution(id, dto, req.user);
   }
 
   @Get('tithe/contributions')

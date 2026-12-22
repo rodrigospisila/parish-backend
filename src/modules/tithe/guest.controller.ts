@@ -26,8 +26,14 @@ export class TitheGuestController {
 
   @Get()
   @SkipPlanCheck()
-  list(@Request() req: any, @Query('parishId') parishId?: string, @Query('status') status?: string) {
-    return this.service.list(req.user, { parishId: parishId || undefined, status });
+  list(
+    @Request() req: any,
+    @Query('parishId') parishId?: string,
+    @Query('status') status?: string,
+    @Query('month') month?: string,
+    @Query('q') q?: string,
+  ) {
+    return this.service.list(req.user, { parishId: parishId || undefined, status, month, q });
   }
 
   @Post(':id/confirm')

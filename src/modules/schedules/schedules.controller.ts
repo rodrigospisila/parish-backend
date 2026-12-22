@@ -21,6 +21,9 @@ import { ReplaceAssignmentDto } from './dto/replace-assignment.dto';
 import { UpdateScheduleStatusDto } from './dto/update-schedule-status.dto';
 import { UpdateSchedulePastoralsDto } from './dto/update-schedule-pastorals.dto';
 import { NotifyTeamDto } from './dto/notify-team.dto';
+import { GenerateRotationDto } from './dto/generate-rotation.dto';
+import { DeclineAssignmentDto } from './dto/decline-assignment.dto';
+import { GroupAssignmentDto, RespondGroupAssignmentDto } from './dto/group-assignment.dto';
 import { JwtAuthGuard } from '../auth/guards/jwt-auth.guard';
 import { PlanFeatureGuard } from '../plans/plan-feature.guard';
 import { PlanResource, RequiresFeature } from '../plans/plan.decorators';
@@ -67,7 +70,7 @@ export class SchedulesController {
   @PlanResource('assignment')
   async declineAssignment(
     @Param('id') id: string,
-    @Body() body: { reason?: string; declineCouple?: boolean },
+    @Body() body: DeclineAssignmentDto,
     @Request() req: any,
   ) {
     return this.schedulesService.declineAssignment(id, req.user, body?.reason, body?.declineCouple === true);
@@ -114,19 +117,7 @@ export class SchedulesController {
     UserRole.COMMUNITY_COORDINATOR,
     UserRole.PASTORAL_COORDINATOR,
   )
-  generateRotation(
-    @Body()
-    dto: {
-      scheduleIds: string[];
-      dryRun?: boolean;
-      slotOverrides?: Array<{
-        scheduleId: string;
-        settings: Array<{ communityPastoralId: string; requiredPeople: number }>;
-      }>;
-      couplesTogether?: boolean;
-    },
-    @Request() req: any,
-  ) {
+  generateRotation(@Body() dto: GenerateRotationDto, @Request() req: any) {
     return this.schedulesService.generateRotation(dto, req.user);
   }
 
@@ -239,14 +230,7 @@ export class SchedulesController {
     UserRole.PASTORAL_COORDINATOR,
   )
   createGroupAssignment(
-    @Body()
-    dto: {
-      scheduleId: string;
-      pastoralGroupId: string;
-      role?: string;
-      overrideConflict?: boolean;
-      replaceGroupId?: string;
-    },
+    @Body() dto: GroupAssignmentDto,
     @Request() req: any,
   ) {
     return this.schedulesService.createGroupAssignment(dto, req.user);
@@ -274,7 +258,7 @@ export class SchedulesController {
   @Patch('assignments/group/respond')
   @PlanResource('schedule:body.scheduleId')
   respondGroupAssignment(
-    @Body() dto: { scheduleId: string; pastoralGroupId: string; action: 'confirm' | 'decline'; reason?: string },
+    @Body() dto: RespondGroupAssignmentDto,
     @Request() req: any,
   ) {
     return this.schedulesService.respondGroupAssignment(dto, req.user);

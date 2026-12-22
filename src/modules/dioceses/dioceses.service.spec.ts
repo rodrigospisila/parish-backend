@@ -1,4 +1,4 @@
-import { ForbiddenException } from '@nestjs/common';
+import { ConflictException, ForbiddenException } from '@nestjs/common';
 import { UserRole } from '@prisma/client';
 import { DiocesesService } from './dioceses.service';
 import { DiocesesController } from './dioceses.controller';
@@ -8,6 +8,7 @@ import { ROLES_KEY } from '../auth/decorators/roles.decorator';
 describe('DiocesesService (escopo — C1)', () => {
   let service: DiocesesService;
   let prisma: any;
+  let audit: { log: jest.Mock };
 
   const system = { id: 'sys', role: UserRole.SYSTEM_ADMIN } as any;
   const dioPG = { id: 'd1', role: UserRole.DIOCESAN_ADMIN, dioceseId: 'dio-pg' } as any;
@@ -23,8 +24,11 @@ describe('DiocesesService (escopo — C1)', () => {
         create: jest.fn(async ({ data }: any) => ({ id: 'nova', ...data })),
         delete: jest.fn(async ({ where }: any) => ({ id: where.id })),
       },
+      parish: { count: jest.fn(async () => 0) },
     };
-    service = new DiocesesService(prisma);
+    prisma.$transaction = jest.fn(async (fn: any) => fn(prisma));
+    audit = { log: jest.fn() };
+    service = new DiocesesService(prisma, audit as any);
   });
 
   it('DIOCESAN_ADMIN NÃO edita outra diocese', async () => {
@@ -60,6 +64,16 @@ describe('DiocesesService (escopo — C1)', () => {
     expect(prisma.diocese.delete).not.toHaveBeenCalled();
     await service.remove('dio-pg', system);
     expect(prisma.diocese.delete).toHaveBeenCalled();
+    expect(audit.log).toHaveBeenCalledWith(
+      expect.objectContaining({ action: 'DELETE', entity: 'Diocese', entityId: 'dio-pg' }),
+    );
+  });
+
+  it('diocese com paróquias não é excluída (cascata apagaria livros e dízimo) — 409', async () => {
+    prisma.parish.count.mockResolvedValue(3);
+    await expect(service.remove('dio-pg', system)).rejects.toBeInstanceOf(ConflictException);
+    expect(prisma.diocese.delete).not.toHaveBeenCalled();
+    expect(audit.log).not.toHaveBeenCalled();
   });
 
   it('rotas de criar/excluir exigem SYSTEM_ADMIN no guard', () => {

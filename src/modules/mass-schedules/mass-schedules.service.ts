@@ -42,6 +42,13 @@ import {
 export const MAX_BROAD_OCCURRENCE_WINDOW_DAYS = 62;
 /** Janela máxima (dias) com a consulta presa a uma comunidade (~15 meses). */
 export const MAX_OCCURRENCE_WINDOW_DAYS = 460;
+/**
+ * Teto de horários numa consulta ampla SEM comunidade escolhida (Agenda Fixa,
+ * ocorrências, export .ics). Para o SYSTEM_ADMIN o escopo é o país (~54 mil
+ * horários): listar ou expandir tudo numa requisição trava a API.
+ */
+export const MAX_BROAD_SCHEDULES = 5000;
+export const BROAD_SCHEDULES_MESSAGE = 'Escolha uma comunidade para ver a agenda fixa';
 import { AuditService } from '../../common/audit.service';
 import { MASS_SCHEDULE_TYPE_LABELS } from './mass-schedule-types';
 import {
@@ -54,6 +61,7 @@ import {
   shiftedEndTime,
 } from './mass-schedule-window';
 import { PlanAccessService } from '../plans/plan-access.service';
+import { PLAN_REQUIRED_MESSAGE } from '../plans/plan-feature.guard';
 import { NotificationsService } from '../notifications/notifications.service';
 import { earliestBrazilToday, nowBrazilFloating, nowFloatingIn, timeZoneForState } from '../masses/map-search.utils';
 
@@ -70,6 +78,38 @@ const PASTORAL_INCLUDE = {
     },
   },
 } as const;
+
+/**
+ * Retrato do horário fixo para a auditoria (criar/editar/apagar): dá para
+ * saber quem mexeu e refazer a Missa apagada por engano.
+ */
+function massScheduleAuditSnapshot(schedule: {
+  communityId: string;
+  type: MassScheduleType;
+  time: string;
+  endTime: string | null;
+  recurrence: MassRecurrence;
+  dayOfWeek: number | null;
+  dayOfMonth: number | null;
+  weeksOfMonth: number[];
+  isSpecial: boolean;
+  specialDate: Date | null;
+  notes: string | null;
+}): Record<string, unknown> {
+  return {
+    communityId: schedule.communityId,
+    type: schedule.type,
+    time: schedule.time,
+    endTime: schedule.endTime,
+    recurrence: schedule.recurrence,
+    dayOfWeek: schedule.dayOfWeek,
+    dayOfMonth: schedule.dayOfMonth,
+    weeksOfMonth: schedule.weeksOfMonth,
+    isSpecial: schedule.isSpecial,
+    specialDate: schedule.specialDate ? schedule.specialDate.toISOString() : null,
+    notes: schedule.notes,
+  };
+}
 
 /** Rótulos e durações padrão por tipo de horário fixo (agenda da comunidade). */
 const SCHEDULE_LABELS = MASS_SCHEDULE_TYPE_LABELS;
@@ -259,6 +299,22 @@ export class MassSchedulesService {
     return this.planAccess.communityHasAccess(communityId);
   }
 
+  /**
+   * Escala é recurso pago da comunidade DO HORÁRIO. A rota POST :id/schedule
+   * não traz comunidade e o guard decide pelo usuário (pároco passa se alguma
+   * comunidade da paróquia paga): aqui vale a comunidade do horário. Só no
+   * modo `on`; plataforma e serviço ausente passam.
+   */
+  private async assertSchedulesPlan(communityId: string, currentUser?: CurrentUser) {
+    if (await this.pastoralSettingsAllowed(communityId, currentUser)) return;
+    throw new ForbiddenException({
+      code: 'PLAN_REQUIRED',
+      feature: 'schedules',
+      communityId,
+      message: PLAN_REQUIRED_MESSAGE,
+    });
+  }
+
   /** Hoje no relógio de São Paulo, YYYY-MM-DD (método para os testes congelarem). */
   protected todaySaoPaulo(): string {
     return nowBrazilFloating().slice(0, 10);
@@ -375,21 +431,25 @@ export class MassSchedulesService {
     return MAX_BROAD_OCCURRENCE_WINDOW_DAYS;
   }
 
-  private ensureAccess(schedule: { communityId: string }, currentUser: CurrentUser) {
-    const restrictedRoles: UserRole[] = [
-      UserRole.COMMUNITY_COORDINATOR,
-      UserRole.PASTORAL_COORDINATOR,
-      UserRole.VOLUNTEER,
-      UserRole.FAITHFUL,
-    ];
-
+  /**
+   * Consulta ampla (paróquia/diocese/plataforma) sem comunidade escolhida
+   * passa do teto de horários (MAX_BROAD_SCHEDULES)? Presa a uma comunidade
+   * ou a uma lista delas, nunca.
+   */
+  async exceedsBroadScheduleLimit(
+    currentUser?: CurrentUser,
+    communityId?: string,
+    opts?: { communityIds?: string[]; types?: MassScheduleType[] },
+  ): Promise<boolean> {
     if (
-      restrictedRoles.includes(currentUser.role) &&
-      currentUser.communityId &&
-      schedule.communityId !== currentUser.communityId
+      !currentUser ||
+      this.maxOccurrenceWindowDays(currentUser, communityId, opts) !== MAX_BROAD_OCCURRENCE_WINDOW_DAYS
     ) {
-      throw new ForbiddenException('Você não tem permissão para favoritar este horário');
+      return false;
     }
+    const where: any = this.massScopeWhere(currentUser);
+    if (opts?.types?.length) where.type = { in: opts.types };
+    return (await this.prisma.massSchedule.count({ where })) > MAX_BROAD_SCHEDULES;
   }
 
   /**
@@ -560,7 +620,7 @@ export class MassSchedulesService {
         : pastoralSettingsEnviado;
     const pastoralsCreate = await this.buildPastoralCreate(communityId, pastoralSettings);
 
-    return this.prisma.massSchedule.create({
+    const created = await this.prisma.massSchedule.create({
       data: {
         ...rest,
         endTime,
@@ -572,6 +632,21 @@ export class MassSchedulesService {
         pastorals: PASTORAL_INCLUDE,
       },
     });
+
+    await this.auditService.log({
+      actor: this.auditActor(currentUser),
+      action: 'CREATE',
+      entity: 'MassSchedule',
+      entityId: created.id,
+      after: massScheduleAuditSnapshot(created),
+      metadata: { communityId },
+    });
+
+    return created;
+  }
+
+  private auditActor(currentUser?: CurrentUser) {
+    return currentUser ? { id: currentUser.id, email: currentUser.email, role: currentUser.role } : null;
   }
 
   /**
@@ -580,7 +655,17 @@ export class MassSchedulesService {
    * numa consulta só (e caía em 500).
    */
   async findAll(communityId?: string, type?: MassScheduleType) {
-    const where: any = { communityId: requireCommunityId(communityId) };
+    const where: any = {
+      communityId: requireCommunityId(communityId),
+      // Horário especial (data única) que já passou não volta: sai da lista do
+      // app, que o mostrava para sempre como se fosse semanal. O painel lista
+      // todos pela rota /managed.
+      OR: [
+        { isSpecial: false },
+        { specialDate: null },
+        { specialDate: { gte: new Date(`${this.earliestToday()}T00:00:00.000Z`) } },
+      ],
+    };
 
     if (type) {
       where.type = type;
@@ -616,6 +701,9 @@ export class MassSchedulesService {
 
   /** Listagem escopada para o painel (Agenda Fixa). */
   async findAllManaged(currentUser: CurrentUser, communityId?: string, type?: MassScheduleType) {
+    if (await this.exceedsBroadScheduleLimit(currentUser, communityId, type ? { types: [type] } : undefined)) {
+      throw new BadRequestException(BROAD_SCHEDULES_MESSAGE);
+    }
     const where: any = this.massScopeWhere(currentUser);
     if (communityId) where.communityId = communityId;
     if (type) where.type = type;
@@ -672,6 +760,9 @@ export class MassSchedulesService {
           ? 'Período muito longo'
           : `Período muito longo — sem escolher uma comunidade, consulte até ${maxDays} dias`,
       );
+    }
+    if (await this.exceedsBroadScheduleLimit(currentUser, communityId, opts)) {
+      throw new BadRequestException(BROAD_SCHEDULES_MESSAGE);
     }
 
     let where: any = currentUser ? this.massScopeWhere(currentUser) : {};
@@ -769,7 +860,12 @@ export class MassSchedulesService {
     communityId?: string,
     pastoralId?: string,
   ) {
-    const occurrences = await this.expandOccurrences(fromStr, toStr, currentUser, communityId);
+    let occurrences = await this.expandOccurrences(fromStr, toStr, currentUser, communityId);
+    // Escala é paga por comunidade: capela sem plano fica fora das pendências
+    // (e do gerar em lote, que parte daqui). Só filtra no modo `on`.
+    if (this.planAccess) {
+      occurrences = await this.planAccess.filterByPlan(currentUser, occurrences, (o) => o.community?.id);
+    }
     if (occurrences.length === 0) return [];
 
     const massIds = [...new Set(occurrences.map((o) => o.massScheduleId))];
@@ -967,6 +1063,27 @@ export class MassSchedulesService {
     return schedule;
   }
 
+  /**
+   * GET /mass-schedules/:id (rota pública, sem login): só o que o fiel precisa
+   * da comunidade — nunca a linha inteira (nome do coordenador, quem conferiu o
+   * pino, flags internas). Comunidade arquivada responde 404.
+   */
+  async findPublicOne(id: string) {
+    const schedule = await this.prisma.massSchedule.findFirst({
+      where: { id, community: { deletedAt: null } },
+      include: {
+        community: { select: { id: true, name: true, city: true, state: true } },
+        pastorals: PASTORAL_INCLUDE,
+      },
+    });
+
+    if (!schedule) {
+      throw new NotFoundException(`Horário de missa com ID ${id} não encontrado`);
+    }
+
+    return schedule;
+  }
+
   /** O usuário é coordenador ATUAL desta pastoral da comunidade? */
   private async isCurrentPastoralCoordinator(userId: string, communityPastoralId: string) {
     const link = await this.prisma.pastoralCoordinator.findFirst({
@@ -1136,7 +1253,7 @@ export class MassSchedulesService {
       data.pastorals = { deleteMany: {}, create: pastoralsCreate };
     }
 
-    return this.prisma.massSchedule.update({
+    const updated = await this.prisma.massSchedule.update({
       where: { id },
       data,
       include: {
@@ -1144,6 +1261,18 @@ export class MassSchedulesService {
         pastorals: PASTORAL_INCLUDE,
       },
     });
+
+    await this.auditService.log({
+      actor: this.auditActor(currentUser),
+      action: 'UPDATE',
+      entity: 'MassSchedule',
+      entityId: id,
+      before: massScheduleAuditSnapshot(schedule),
+      after: massScheduleAuditSnapshot(updated),
+      metadata: { communityId: updated.communityId, pastoralsReplaced: pastoralSettings !== undefined },
+    });
+
+    return updated;
   }
 
   /**
@@ -1166,6 +1295,7 @@ export class MassSchedulesService {
       throw new NotFoundException(`Horário fixo com ID ${id} não encontrado`);
     }
     await this.assertCommunityInScope(mass.communityId, currentUser);
+    await this.assertSchedulesPlan(mass.communityId, currentUser);
 
     if (mass.pastorals.length === 0) {
       throw new BadRequestException(
@@ -1428,8 +1558,9 @@ export class MassSchedulesService {
       },
     });
 
-    // Push só para datas NOVAS (trocar o motivo não re-notifica ninguém)
-    await this.notifyFavoritesOfChange(schedule, newDates, 'cancelled', reason, currentUser.id);
+    // Push só para datas NOVAS (trocar o motivo não re-notifica ninguém). Fora do
+    // caminho da requisição: com muitos favoritos a tela ficava girando (nunca lança)
+    void this.notifyFavoritesOfChange(schedule, newDates, 'cancelled', reason, currentUser.id);
 
     return rows.map((r) => this.toCancellationView(r));
   }
@@ -1459,7 +1590,8 @@ export class MassSchedulesService {
       metadata: { communityId: schedule.communityId },
     });
 
-    await this.notifyFavoritesOfChange(schedule, [date], 'restored', null, currentUser.id);
+    // Fora do caminho da requisição, como na suspensão (nunca lança)
+    void this.notifyFavoritesOfChange(schedule, [date], 'restored', null, currentUser.id);
 
     return { ok: true };
   }
@@ -1503,12 +1635,20 @@ export class MassSchedulesService {
               ? `${communityName} — ${reason}`
               : communityName
             : `${communityName} — o horário está mantido.`;
-        await this.notificationsService.notifyUsers(userIds, NotificationType.EVENT_REMINDER, title, body, {
-          kind: kind === 'cancelled' ? 'mass-schedule-cancelled' : 'mass-schedule-restored',
-          massScheduleId: schedule.id,
-          communityId: schedule.communityId,
-          date: d,
-        });
+        await this.notificationsService.notifyUsers(
+          userIds,
+          NotificationType.EVENT_REMINDER,
+          title,
+          body,
+          {
+            kind: kind === 'cancelled' ? 'mass-schedule-cancelled' : 'mass-schedule-restored',
+            massScheduleId: schedule.id,
+            communityId: schedule.communityId,
+            date: d,
+          },
+          // Difusão a todos que favoritaram: sem SMS pago para quem não tem o app (regra B8)
+          { bulk: true },
+        );
       }
     } catch (error) {
       // Aviso é best-effort: a suspensão já foi gravada
@@ -1520,9 +1660,30 @@ export class MassSchedulesService {
     const schedule = await this.findOne(id); // Verifica se existe
     await this.assertCommunityInScope(schedule.communityId, currentUser);
 
-    return this.prisma.massSchedule.delete({
+    // A exclusão leva junto (cascata) favoritos, suspensões e vínculos de pastorais:
+    // o retrato fica na auditoria para refazer o horário apagado por engano
+    const favoritesCount = await this.prisma.massScheduleFavorite.count({ where: { massScheduleId: id } });
+    const removed = await this.prisma.massSchedule.delete({
       where: { id },
     });
+
+    await this.auditService.log({
+      actor: this.auditActor(currentUser),
+      action: 'DELETE',
+      entity: 'MassSchedule',
+      entityId: id,
+      before: {
+        ...massScheduleAuditSnapshot(schedule),
+        pastorals: schedule.pastorals.map((link) => ({
+          communityPastoralId: link.communityPastoralId,
+          name: link.communityPastoral?.globalPastoral?.name ?? null,
+          requiredPeople: link.requiredPeople,
+        })),
+      },
+      metadata: { communityId: schedule.communityId, favoritesCount },
+    });
+
+    return removed;
   }
 
   // Obter horários especiais (festas, solenidades)
@@ -1546,24 +1707,15 @@ export class MassSchedulesService {
     });
   }
 
+  /**
+   * Favoritos são pessoais e o horário é público (GET /mass-schedules é
+   * aberto): valem para horários de qualquer comunidade — o fiel segue mais de
+   * uma igreja. Nada disso dá gestão. `communityId` só filtra a lista.
+   */
   async getFavorites(currentUser: CurrentUser, communityId?: string) {
     const where: any = { userId: currentUser.id };
-    const restrictedRoles: UserRole[] = [
-      UserRole.COMMUNITY_COORDINATOR,
-      UserRole.PASTORAL_COORDINATOR,
-      UserRole.VOLUNTEER,
-      UserRole.FAITHFUL,
-    ];
-
-    const scheduleFilter: any = {};
-    if (restrictedRoles.includes(currentUser.role) && currentUser.communityId) {
-      scheduleFilter.communityId = currentUser.communityId;
-    } else if (communityId) {
-      scheduleFilter.communityId = communityId;
-    }
-
-    if (Object.keys(scheduleFilter).length > 0) {
-      where.massSchedule = scheduleFilter;
+    if (communityId) {
+      where.massSchedule = { communityId };
     }
 
     const favorites = await this.prisma.massScheduleFavorite.findMany({
@@ -1607,8 +1759,6 @@ export class MassSchedulesService {
       throw new NotFoundException(`Horario de missa com ID ${scheduleId} nao encontrado`);
     }
 
-    this.ensureAccess(schedule, currentUser);
-
     await this.prisma.massScheduleFavorite.upsert({
       where: {
         userId_massScheduleId: {
@@ -1634,8 +1784,6 @@ export class MassSchedulesService {
     if (!schedule) {
       throw new NotFoundException(`Horario de missa com ID ${scheduleId} nao encontrado`);
     }
-
-    this.ensureAccess(schedule, currentUser);
 
     await this.prisma.massScheduleFavorite.deleteMany({
       where: {

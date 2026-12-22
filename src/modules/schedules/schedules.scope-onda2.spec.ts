@@ -1,5 +1,5 @@
 import { Test, TestingModule } from '@nestjs/testing';
-import { ForbiddenException } from '@nestjs/common';
+import { BadRequestException, ForbiddenException } from '@nestjs/common';
 import { UserRole } from '@prisma/client';
 import { SchedulesService } from './schedules.service';
 import { SchedulesController } from './schedules.controller';
@@ -272,6 +272,63 @@ describe('SchedulesService — onda 2 (elegíveis, membro escalado, contatos)', 
 
       await expect(service.findOneAssignment('a1', faithful)).rejects.toBeInstanceOf(ForbiddenException);
       expect(prisma.scheduleAssignment.findUnique).not.toHaveBeenCalled();
+    });
+  });
+
+  // ===== BESC-02: vagas do rodízio só nas escalas do lote =====
+  describe('generateRotation — slotOverrides', () => {
+    const admin = { id: 'u-adm', role: UserRole.PARISH_ADMIN, parishId: 'p1' } as any;
+
+    beforeEach(() => {
+      prisma.schedulePastoral = { updateMany: jest.fn().mockResolvedValue({ count: 1 }) };
+      jest.spyOn(service, 'findScheduleCandidates').mockResolvedValue({
+        date: futureDate(),
+        startTime: null,
+        pastorals: [],
+        groups: [],
+        candidates: [],
+      } as any);
+    });
+
+    it('lote vazio → 400 (antes: plano decidido pelo usuário e vagas gravadas)', async () => {
+      await expect(
+        service.generateRotation(
+          { scheduleIds: [], dryRun: false, slotOverrides: [{ scheduleId: 's-outra', settings: [] }] },
+          admin,
+        ),
+      ).rejects.toBeInstanceOf(BadRequestException);
+      expect(prisma.schedulePastoral.updateMany).not.toHaveBeenCalled();
+    });
+
+    it('vaga de escala fora do lote é descartada, nunca gravada', async () => {
+      await service.generateRotation(
+        {
+          scheduleIds: ['s1'],
+          dryRun: false,
+          slotOverrides: [
+            { scheduleId: 's1', settings: [{ communityPastoralId: 'cp-liturgia', requiredPeople: 3 }] },
+            { scheduleId: 's-outra-paroquia', settings: [{ communityPastoralId: 'cp-x', requiredPeople: 0 }] },
+          ],
+        },
+        admin,
+      );
+
+      const written = prisma.schedulePastoral.updateMany.mock.calls.map((call: any[]) => call[0].where.scheduleId);
+      expect(written).toEqual(['s1']);
+    });
+
+    it('coordenador de pastoral: vaga de pastoral que não coordena → 403', async () => {
+      await expect(
+        service.generateRotation(
+          {
+            scheduleIds: ['s1'],
+            dryRun: false,
+            slotOverrides: [{ scheduleId: 's1', settings: [{ communityPastoralId: 'cp-coral', requiredPeople: 5 }] }],
+          },
+          pcCoordinator,
+        ),
+      ).rejects.toBeInstanceOf(ForbiddenException);
+      expect(prisma.schedulePastoral.updateMany).not.toHaveBeenCalled();
     });
   });
 

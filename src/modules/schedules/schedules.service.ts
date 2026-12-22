@@ -21,6 +21,7 @@ import { AuditService } from '../../common/audit.service';
 import { ScheduleConflictsService } from '../../common/schedule-conflicts.service';
 import {
   ScheduleTimeInput,
+  addDaysYmd,
   formatYmdBR,
   normalizeStandaloneScheduleDate,
   parseYmd,
@@ -37,6 +38,7 @@ import { isRoleAtLeast } from '../auth/constants/role-hierarchy';
 import { PlanAccessService } from '../plans/plan-access.service';
 import { planFilter, planMark } from '../../common/plan-list';
 import { DateWindow, PageRequest, dateWindowFilter, pageArgs } from '../events/list-window';
+import { BROADCAST_AUTHOR_ENTITIES, finishBroadcast, reserveBroadcastQuota } from '../pastorals/broadcast-quota';
 
 /** Comunidade da escala: a própria (agenda fixa/avulsa) ou a do evento. */
 const scheduleCommunityId = (schedule: { communityId?: string | null; event?: { communityId?: string | null; community?: { id: string } | null } | null }) =>
@@ -63,6 +65,27 @@ function canSeeScheduleContacts(user?: CurrentUser, coordinatedPastoralIds: stri
 /** Membro na resposta de GET /schedules/assignments/:id (sem cadastro completo). */
 const ASSIGNMENT_MEMBER_CONTACT_SELECT = { id: true, fullName: true, email: true, phone: true } as const;
 const ASSIGNMENT_MEMBER_NAME_SELECT = { id: true, fullName: true } as const;
+/** Campos para saber o dia civil e a situação da escala (respostas). */
+const OWN_RESPONSE_SCHEDULE_SELECT = {
+  status: true,
+  deletedAt: true,
+  date: true,
+  startTime: true,
+  endTime: true,
+  event: { select: { startDate: true, endDate: true } },
+} as const;
+
+/** Dias de histórico considerados na recomendação de candidatos. */
+const CANDIDATE_HISTORY_DAYS = 90;
+
+/**
+ * Sem `from`/`to`/`page` (e sem evento), as listas de escalas começam neste
+ * número de dias atrás: as futuras vêm todas, o passado distante só pedindo.
+ */
+const DEFAULT_LIST_PAST_DAYS = 180;
+
+/** Situações que ocupam vaga na escala: quem recusou libera o lugar. */
+const SLOT_OCCUPYING_STATUSES: AssignmentStatus[] = [AssignmentStatus.PENDING, AssignmentStatus.CONFIRMED];
 
 /** Dados mínimos da atribuição recém-criada para avisar o membro */
 interface CreatedAssignmentNotice {
@@ -97,7 +120,7 @@ export class SchedulesService {
   private toDateOrThrow(value: string): Date {
     const date = new Date(value);
     if (Number.isNaN(date.getTime())) {
-      throw new BadRequestException('Data da escala informada e inválida');
+      throw new BadRequestException('Data da escala informada é inválida');
     }
     return date;
   }
@@ -135,7 +158,7 @@ export class SchedulesService {
   }
 
   /**
-   * Notifica o membro escalado (criacao ou substituicao de atribuicao).
+   * Notifica o membro escalado (criação ou substituição de atribuição).
    * Best-effort: NotificationsService nunca lanca exception.
    */
   private async notifyMember(
@@ -248,7 +271,7 @@ export class SchedulesService {
       select: { id: true },
     });
     if (!member) {
-      throw new ForbiddenException('Membro não pertence a comunidade desta escala');
+      throw new ForbiddenException('Membro não pertence à comunidade desta escala');
     }
   }
 
@@ -423,14 +446,8 @@ export class SchedulesService {
   }) {
     const activeRules = input.rules.filter((rule) => rule.isActive);
 
-    if (!activeRules.length) {
-      return {
-        status: 'NOT_CONFIGURED' as const,
-        hasConfig: false,
-        summary: ['Disponibilidade semanal ainda nao cadastrada'],
-      };
-    }
-
+    // O bloqueio por período (férias, viagem) vale mesmo para quem não cadastrou
+    // horários semanais — por isso é avaliado antes do retorno NOT_CONFIGURED.
     const overlappingException = input.exceptions.find((item) =>
       this.windowsOverlap(input.scheduleWindow, {
         start: item.startDate,
@@ -444,9 +461,17 @@ export class SchedulesService {
         hasConfig: true,
         summary: [
           overlappingException.notes?.trim()
-            ? `Indisponivel: ${overlappingException.notes.trim()}`
+            ? `Indisponível: ${overlappingException.notes.trim()}`
             : `Bloqueado entre ${this.formatDateTimeLabel(overlappingException.startDate)} e ${this.formatDateTimeLabel(overlappingException.endDate)}`,
         ],
+      };
+    }
+
+    if (!activeRules.length) {
+      return {
+        status: 'NOT_CONFIGURED' as const,
+        hasConfig: false,
+        summary: ['Disponibilidade semanal ainda não cadastrada'],
       };
     }
 
@@ -482,7 +507,7 @@ export class SchedulesService {
         status: 'AVAILABLE' as const,
         hasConfig: true,
         summary: [
-          `Disponivel em ${this.getWeekdayLabel(dayOfWeek)}, ${this.formatMinutes(coveringRange.startMinutes)}-${this.formatMinutes(coveringRange.endMinutes)}`,
+          `Disponível em ${this.getWeekdayLabel(dayOfWeek)}, ${this.formatMinutes(coveringRange.startMinutes)}-${this.formatMinutes(coveringRange.endMinutes)}`,
         ],
       };
     }
@@ -506,7 +531,7 @@ export class SchedulesService {
       status: 'UNAVAILABLE' as const,
       hasConfig: true,
       summary: [
-        `Horario fora da janela cadastrada para ${this.getWeekdayLabel(dayOfWeek)}`,
+        `Horário fora da janela cadastrada para ${this.getWeekdayLabel(dayOfWeek)}`,
       ],
     };
   }
@@ -606,58 +631,58 @@ export class SchedulesService {
 
     if (input.currentScheduleAssigned) {
       score -= 1000;
-      reasons.push('Ja esta atribuido nesta escala');
+      reasons.push('Já está atribuído(a) nesta escala');
     }
 
     if (input.overlappingAssignmentsCount > 0) {
       score -= 60;
-      reasons.push(`Conflito de horario com ${input.overlappingAssignmentsCount} escala(s)`);
+      reasons.push(`Conflito de horário com ${input.overlappingAssignmentsCount} escala(s)`);
     }
 
     if (input.sameDayAssignmentsCount > 0) {
       score -= 20;
-      reasons.push(`Ja atua em ${input.sameDayAssignmentsCount} escala(s) no mesmo dia`);
+      reasons.push(`Já atua em ${input.sameDayAssignmentsCount} escala(s) no mesmo dia`);
     }
 
     if (input.upcoming30DaysCount >= 4) {
       score -= 15;
-      reasons.push('Carga alta de escalas nos proximos 30 dias');
+      reasons.push('Carga alta de escalas nos próximos 30 dias');
     } else if (input.upcoming30DaysCount >= 2) {
       score -= 8;
-      reasons.push('Ja possui outras escalas nos proximos dias');
+      reasons.push('Já possui outras escalas nos próximos dias');
     }
 
     if (input.noShowCount >= 3) {
       score -= 20;
-      reasons.push('Historico recente de faltas exige atencao');
+      reasons.push('Histórico recente de faltas exige atenção');
     } else if (input.noShowCount > 0) {
       score -= 8;
-      reasons.push('Ja teve falta recente em escala');
+      reasons.push('Já teve falta recente em escala');
     }
 
     if (input.checkedInCount >= 3 && input.attendanceRate >= 80) {
       score += 10;
-      reasons.push('Bom historico recente de presenca');
+      reasons.push('Bom histórico recente de presença');
     }
 
     if (input.availabilityStatus === 'AVAILABLE') {
       score += 8;
-      reasons.push('Disponibilidade compativel com data e horario');
+      reasons.push('Disponibilidade compatível com data e horário');
     } else if (input.availabilityStatus === 'PARTIAL') {
       score -= 20;
-      reasons.push('Disponibilidade cobre apenas parte do horario');
+      reasons.push('Disponibilidade cobre apenas parte do horário');
     } else if (input.availabilityStatus === 'UNAVAILABLE') {
       score -= 50;
-      reasons.push('Disponibilidade indica indisponibilidade neste horario');
+      reasons.push('Disponibilidade indica indisponibilidade neste horário');
     }
 
     if (input.respondedCount >= 3) {
       score += 5;
-      reasons.push('Costuma responder as convocacoes');
+      reasons.push('Costuma responder às convocações');
     }
 
     if (!input.hasAvailabilityConfig) {
-      reasons.push('Disponibilidade ainda nao cadastrada');
+      reasons.push('Disponibilidade ainda não cadastrada');
     }
 
     const level =
@@ -688,7 +713,7 @@ export class SchedulesService {
     const scopedPastoralIds = await this.requireCoordinatedPastoralIds(currentUser);
 
     if (scheduleDate.getTime() < now.getTime()) {
-      throw new BadRequestException('Não e possível criar escala em data e horário anteriores');
+      throw new BadRequestException('Não é possível criar escala em data e horário anteriores');
     }
 
     // Verificar se o evento existe
@@ -724,7 +749,7 @@ export class SchedulesService {
     }
 
     if (scheduleDate.getTime() < event.startDate.getTime()) {
-      throw new BadRequestException('Data da escala não pode ser anterior ao inicio do evento');
+      throw new BadRequestException('Data da escala não pode ser anterior ao início do evento');
     }
 
     if (event.endDate && scheduleDate.getTime() > event.endDate.getTime()) {
@@ -739,7 +764,7 @@ export class SchedulesService {
     });
 
     if (duplicateSchedule) {
-      throw new BadRequestException('Ja existe uma escala para este evento nesta data e horário');
+      throw new BadRequestException('Já existe uma escala para este evento nesta data e horário');
     }
 
     // Validar acesso ao evento para PASTORAL_COORDINATOR
@@ -757,7 +782,7 @@ export class SchedulesService {
     );
 
     if (duplicatePastoralIds.length > 0) {
-      throw new BadRequestException('Não envie pastorais duplicadas na configuracao da escala');
+      throw new BadRequestException('Não envie pastorais duplicadas na configuração da escala');
     }
 
     for (const pastoralSetting of pastoralSettings) {
@@ -852,7 +877,7 @@ export class SchedulesService {
     // vale o dia inteiro — hoje ainda pode.
     const normalized = normalizeStandaloneScheduleDate(dto.date, dto.startTime);
     if (!normalized) {
-      throw new BadRequestException('Data da escala informada e inválida');
+      throw new BadRequestException('Data da escala informada é inválida');
     }
     const { date: scheduleDate, startTime } = normalized;
     const now = new Date();
@@ -861,7 +886,7 @@ export class SchedulesService {
       ? scheduleStart(standaloneTime).getTime() < now.getTime()
       : scheduleCivilDay(standaloneTime) < todayYmd(now);
     if (isPast) {
-      throw new BadRequestException('Não e possível criar escala em data e horário anteriores');
+      throw new BadRequestException('Não é possível criar escala em data e horário anteriores');
     }
 
     const inScope = await this.hierarchyService.isCommunityInScope(currentUser, dto.communityId);
@@ -930,7 +955,11 @@ export class SchedulesService {
   }
 
   async findAllSchedules(eventId?: string, currentUser?: CurrentUser, window?: DateWindow) {
-    const { items } = await this.listSchedules(eventId, currentUser, window);
+    // Sem janela nem evento: todas as futuras e só os últimos meses do passado
+    // (antes vinha o histórico inteiro, que cresce toda semana com a agenda fixa)
+    const effectiveWindow =
+      window ?? (eventId ? undefined : { from: new Date(Date.now() - DEFAULT_LIST_PAST_DAYS * 24 * 60 * 60 * 1000) });
+    const { items } = await this.listSchedules(eventId, currentUser, effectiveWindow);
     return items;
   }
 
@@ -1071,6 +1100,8 @@ export class SchedulesService {
         _count: {
           select: {
             assignments: true,
+            // Total sem o filtro de pastoral (canManageWhole)
+            pastorals: true,
           },
         },
       },
@@ -1078,7 +1109,10 @@ export class SchedulesService {
       orderBy: page ? [{ date: 'asc' }, { id: 'asc' }] : { date: 'asc' },
     });
 
-    const normalized = schedules.map((schedule) => this.normalizeSchedulePayload(schedule));
+    const normalized = schedules.map((schedule) => ({
+      ...this.normalizeSchedulePayload(schedule),
+      canManageWhole: this.canManageWholeSchedule(currentUser, scopedPastoralIds, schedule),
+    }));
     // Escalas de UM evento (?eventId) são do calendário (grátis — plan-routes);
     // a lista geral marca com cadeado as de comunidade sem o plano (M35)
     if (eventId || !currentUser) return { items: normalized, total };
@@ -1210,6 +1244,8 @@ export class SchedulesService {
         _count: {
           select: {
             assignments: true,
+            // Total sem o filtro de pastoral (canManageWhole)
+            pastorals: true,
           },
         },
       },
@@ -1264,7 +1300,10 @@ export class SchedulesService {
       }
     }
 
-    return this.normalizeSchedulePayload(schedule);
+    return {
+      ...this.normalizeSchedulePayload(schedule),
+      canManageWhole: this.canManageWholeSchedule(currentUser, scopedPastoralIds, schedule),
+    };
   }
 
   async removeSchedule(id: string, currentUser?: CurrentUser) {
@@ -1276,13 +1315,79 @@ export class SchedulesService {
       if (!hasAccess) {
         throw new ForbiddenException('Você não tem permissão para excluir esta escala');
       }
+      await this.assertCanManageWholeSchedule(
+        currentUser,
+        id,
+        'Esta escala tem outras pastorais. Peça à coordenação da comunidade para excluí-la.',
+      );
     }
 
+    const schedule = await this.prisma.schedule.findUnique({
+      where: { id },
+      select: {
+        title: true,
+        status: true,
+        date: true,
+        startTime: true,
+        endTime: true,
+        event: { select: { startDate: true, endDate: true } },
+      },
+    });
+
     // Soft delete: preserva atribuições, confirmações e histórico de presença
-    return this.prisma.schedule.update({
+    const removed = await this.prisma.schedule.update({
       where: { id },
       data: { deletedAt: new Date() },
     });
+
+    // A escala some de "Minhas escalas": quem ainda ia servir é avisado como no
+    // cancelamento (escala já cancelada ou que já passou não avisa de novo)
+    if (
+      schedule &&
+      schedule.status !== ScheduleStatus.CANCELLED &&
+      scheduleCivilDay(schedule) >= todayYmd()
+    ) {
+      await this.notifyScheduleCancelled(id, schedule.title, schedule);
+    }
+
+    return removed;
+  }
+
+  /**
+   * Ações sobre a escala INTEIRA (excluir, mudar a situação): o coordenador de
+   * pastoral só age quando todas as pastorais da escala são coordenadas por
+   * ele. Antes, coordenar uma delas (ou ser da comunidade da escala sem
+   * pastoral) bastava para apagar ou cancelar a escala das outras pastorais.
+   */
+  private async assertCanManageWholeSchedule(currentUser: CurrentUser, scheduleId: string, message: string) {
+    if (currentUser.role !== UserRole.PASTORAL_COORDINATOR) {
+      return;
+    }
+    const coordinated = await this.requireCoordinatedPastoralIds(currentUser);
+    const linked = await this.prisma.schedulePastoral.findMany({
+      where: { scheduleId },
+      select: { communityPastoralId: true },
+    });
+    if (!linked.length || linked.some((sp) => !coordinated.includes(sp.communityPastoralId))) {
+      throw new ForbiddenException(message);
+    }
+  }
+
+  /**
+   * `canManageWhole` das leituras (BESC-05): o mesmo critério de
+   * assertCanManageWholeSchedule, para o painel não oferecer excluir/mudar a
+   * situação que a API recusaria. Para o coordenador de pastoral, as pastorais
+   * da escala já vêm filtradas pelas que ele coordena; o total vem do _count.
+   */
+  private canManageWholeSchedule(
+    currentUser: CurrentUser | undefined,
+    scopedPastoralIds: string[],
+    schedule: { pastorals?: unknown[]; _count?: { pastorals?: number } },
+  ) {
+    if (!currentUser || currentUser.role === UserRole.FAITHFUL) return false;
+    if (currentUser.role !== UserRole.PASTORAL_COORDINATOR) return true;
+    const total = schedule._count?.pastorals ?? 0;
+    return scopedPastoralIds.length > 0 && total > 0 && (schedule.pastorals?.length ?? 0) === total;
   }
 
   // ========== ASSIGNMENTS ==========
@@ -1323,13 +1428,13 @@ export class SchedulesService {
     }
 
     if (schedule.status !== ScheduleStatus.OPEN) {
-      throw new BadRequestException('Escala não está aberta para atribuicao');
+      throw new BadRequestException('Escala não está aberta para atribuição');
     }
 
     // Impedir atribuicao em escalas passadas (inicio efetivo: a Missa fixa de
     // hoje a noite, gravada 00:00Z, ainda aceita escalados pela manha)
     if (scheduleStart(schedule).getTime() < new Date().getTime()) {
-      throw new BadRequestException('Não e possível adicionar membros em escalas com data/hora passada');
+      throw new BadRequestException('Não é possível adicionar membros em escalas com data/hora passada');
     }
 
     // Validar acesso à escala
@@ -1391,7 +1496,7 @@ export class SchedulesService {
         }
 
         throw new BadRequestException(
-          'Este evento possui mais de uma pastoral vinculada. Selecione a pastoral para esta atribuicao',
+          'Este evento possui mais de uma pastoral vinculada. Selecione a pastoral para esta atribuição',
         );
       }
 
@@ -1420,10 +1525,12 @@ export class SchedulesService {
       });
 
       if (requiredPeople > 0 && !pastoralFlags?.scheduleByGroup) {
+        // Quem recusou não ocupa vaga (o unique escala+membro impede repeti-lo)
         const assignedCount = await this.prisma.scheduleAssignment.count({
           where: {
             scheduleId,
             communityPastoralId: resolvedCommunityPastoralId,
+            status: { in: SLOT_OCCUPYING_STATUSES },
           },
         });
 
@@ -1458,7 +1565,7 @@ export class SchedulesService {
     });
 
     if (existingForSchedule) {
-      throw new BadRequestException('Membro já foi adicionado nesta escala para outra funcao');
+      throw new BadRequestException('Membro já foi adicionado nesta escala para outra função');
     }
 
     // Conflito GLOBAL (qualquer comunidade): avisa e exige confirmação explícita
@@ -1552,7 +1659,7 @@ export class SchedulesService {
       createdAssignment.memberId,
       NotificationType.ASSIGNMENT_CREATED,
       'Nova escala',
-      `Voce foi escalado(a) para "${createdAssignment.schedule.title}"${createdCommunity ? ` · ${createdCommunity.name}` : ''} em ${this.formatDateLabel(createdAssignment.schedule)}${createdAssignment.schedule.startTime ? ` às ${createdAssignment.schedule.startTime}` : ''}.`,
+      `Você foi escalado(a) para "${createdAssignment.schedule.title}"${createdCommunity ? ` · ${createdCommunity.name}` : ''} em ${this.formatDateLabel(createdAssignment.schedule)}${createdAssignment.schedule.startTime ? ` às ${createdAssignment.schedule.startTime}` : ''}.`,
       {
         kind: 'assignment-created',
         scheduleId: createdAssignment.scheduleId,
@@ -1560,6 +1667,49 @@ export class SchedulesService {
         ...(createdCommunity ? { communityId: createdCommunity.id } : {}),
       },
     );
+  }
+
+  /**
+   * Avisa quem saiu da escala por ação da coordenação (remoção ou
+   * substituição). Não avisa quem já tinha recusado, escala cancelada ou que
+   * já passou, nem quando a própria pessoa fez a remoção. Push SEM scheduleId:
+   * o app 1.2.0 leva todo push com scheduleId à tela de coordenação, que o
+   * voluntário não acessa. Nunca derruba a operação já concluída.
+   */
+  private async notifyAssignmentRemoved(
+    assignment: { id: string; memberId: string; status: AssignmentStatus },
+    schedule: ScheduleTimeInput & { title: string; status: ScheduleStatus },
+    replaced: boolean,
+    currentUser?: CurrentUser,
+  ) {
+    try {
+      if (
+        assignment.status === AssignmentStatus.DECLINED ||
+        schedule.status === ScheduleStatus.CANCELLED ||
+        scheduleCivilDay(schedule) < todayYmd()
+      ) {
+        return;
+      }
+      const member = await this.prisma.member.findUnique({
+        where: { id: assignment.memberId },
+        select: { userId: true },
+      });
+      if (currentUser && member?.userId === currentUser.id) {
+        return;
+      }
+      const when = this.formatDateLabel(schedule);
+      await this.notifyMember(
+        assignment.memberId,
+        NotificationType.TEAM_BROADCAST,
+        'Alteração na escala',
+        replaced
+          ? `A coordenação colocou outra pessoa no seu lugar na escala "${schedule.title}" de ${when}. Você não está mais escalado(a) nela.`
+          : `A coordenação retirou você da escala "${schedule.title}" de ${when}. Você não está mais escalado(a) nela.`,
+        { kind: replaced ? 'assignment-replaced-out' : 'assignment-removed' },
+      );
+    } catch (error) {
+      this.logger.warn(`Aviso de saída da escala (${assignment.id}) falhou: ${(error as Error).message}`);
+    }
   }
 
   /**
@@ -1572,7 +1722,15 @@ export class SchedulesService {
   async createAssignmentsBulk(scheduleId: string, dto: BulkAssignmentsDto, currentUser?: CurrentUser) {
     const schedule = await this.prisma.schedule.findFirst({
       where: { id: scheduleId, deletedAt: null },
-      select: { id: true, status: true, date: true, pastorals: { select: { communityPastoralId: true } } },
+      select: {
+        id: true,
+        status: true,
+        date: true,
+        startTime: true,
+        endTime: true,
+        event: { select: { startDate: true, endDate: true } },
+        pastorals: { select: { communityPastoralId: true } },
+      },
     });
     if (!schedule) {
       throw new NotFoundException(`Escala com ID ${scheduleId} não encontrada`);
@@ -1582,7 +1740,9 @@ export class SchedulesService {
     if (schedule.status !== ScheduleStatus.OPEN) {
       throw new BadRequestException('Escala não está aberta para convocação');
     }
-    if (schedule.date.getTime() < Date.now()) {
+    // Início efetivo (como na convocação individual): a Missa fixa de hoje à
+    // noite grava 00:00Z e ainda aceita convocação pela manhã
+    if (scheduleStart(schedule).getTime() < Date.now()) {
       throw new BadRequestException('Não é possível convocar para uma escala com data/hora passada');
     }
     if (currentUser) {
@@ -1788,6 +1948,8 @@ export class SchedulesService {
       orderBy: {
         createdAt: 'desc',
       },
+      // Sem escala informada: as 500 mais recentes (a lista cresce sem fim)
+      ...(scheduleId ? {} : { take: 500 }),
     });
   }
 
@@ -1856,7 +2018,7 @@ export class SchedulesService {
     if (currentUser) {
       const hasAccess = await this.hierarchyService.hasAccessToAssignment(currentUser.id, id);
       if (!hasAccess) {
-        throw new ForbiddenException('Você não tem permissão para acessar esta atribuicao');
+        throw new ForbiddenException('Você não tem permissão para acessar esta atribuição');
       }
     }
 
@@ -1922,9 +2084,13 @@ export class SchedulesService {
       }
     }
 
-    return this.prisma.scheduleAssignment.delete({
+    const removed = await this.prisma.scheduleAssignment.delete({
       where: { id },
     });
+
+    await this.notifyAssignmentRemoved(assignment, assignment.schedule, false, currentUser);
+
+    return removed;
   }
 
   async replaceAssignment(
@@ -1937,11 +2103,11 @@ export class SchedulesService {
     const scopedPastoralIds = await this.requireCoordinatedPastoralIds(currentUser);
 
     if (assignment.checkedIn) {
-      throw new BadRequestException('Não e possível substituir um membro apos o check-in');
+      throw new BadRequestException('Não é possível substituir um membro após o check-in');
     }
 
     if (assignment.memberId === newMemberId) {
-      throw new BadRequestException('Selecione um membro diferente para a substituicao');
+      throw new BadRequestException('Selecione um membro diferente para a substituição');
     }
 
     const schedule = await this.prisma.schedule.findUnique({
@@ -1959,15 +2125,15 @@ export class SchedulesService {
     });
 
     if (!schedule) {
-      throw new NotFoundException(`Escala com ID ${assignment.scheduleId} nao encontrada`);
+      throw new NotFoundException('Escala não encontrada');
     }
 
     if (schedule.status !== ScheduleStatus.OPEN) {
-      throw new BadRequestException('Escala não está aberta para substituicao');
+      throw new BadRequestException('Escala não está aberta para substituição');
     }
 
     if (scheduleStart(schedule).getTime() < new Date().getTime()) {
-      throw new BadRequestException('Não e possível substituir membros em escalas com data/hora passada');
+      throw new BadRequestException('Não é possível substituir membros em escalas com data/hora passada');
     }
 
     if (currentUser) {
@@ -1982,7 +2148,7 @@ export class SchedulesService {
     });
 
     if (!member) {
-      throw new NotFoundException(`Membro com ID ${newMemberId} nao encontrado`);
+      throw new NotFoundException('Membro não encontrado');
     }
 
     if (member.status !== 'ACTIVE') {
@@ -2026,7 +2192,7 @@ export class SchedulesService {
         }
 
         throw new BadRequestException(
-          'Este evento possui mais de uma pastoral vinculada. Selecione a pastoral para esta atribuicao',
+          'Este evento possui mais de uma pastoral vinculada. Selecione a pastoral para esta atribuição',
         );
       }
 
@@ -2059,6 +2225,7 @@ export class SchedulesService {
           where: {
             scheduleId: assignment.scheduleId,
             communityPastoralId: resolvedCommunityPastoralId,
+            status: { in: SLOT_OCCUPYING_STATUSES },
             NOT: {
               id,
             },
@@ -2086,7 +2253,7 @@ export class SchedulesService {
 
     if (existingAssignment) {
       throw new BadRequestException(
-        `Membro ja esta atribuido a esta escala com a funcao ${assignment.role}`,
+        `Membro já está atribuído a esta escala com a função ${assignment.role}`,
       );
     }
 
@@ -2101,7 +2268,7 @@ export class SchedulesService {
     });
 
     if (existingForSchedule) {
-      throw new BadRequestException('Membro já foi adicionado nesta escala para outra funcao');
+      throw new BadRequestException('Membro já foi adicionado nesta escala para outra função');
     }
 
     // Conflito GLOBAL (qualquer comunidade) do substituto
@@ -2196,8 +2363,8 @@ export class SchedulesService {
     await this.notifyMember(
       newMemberId,
       NotificationType.ASSIGNMENT_REPLACED,
-      'Voce foi escalado(a)',
-      `Voce foi escalado(a) para "${newAssignment.schedule.title}"${replacedCommunity ? ` · ${replacedCommunity.name}` : ''} em ${this.formatDateLabel(newAssignment.schedule)} (substituicao).`,
+      'Você foi escalado(a)',
+      `Você foi escalado(a) para "${newAssignment.schedule.title}"${replacedCommunity ? ` · ${replacedCommunity.name}` : ''} em ${this.formatDateLabel(newAssignment.schedule)} (substituição).`,
       {
         kind: 'assignment-replaced',
         scheduleId: assignment.scheduleId,
@@ -2205,6 +2372,7 @@ export class SchedulesService {
         ...(replacedCommunity ? { communityId: replacedCommunity.id } : {}),
       },
     );
+    await this.notifyAssignmentRemoved(assignment, schedule, true, currentUser);
 
     return newAssignment;
   }
@@ -2227,7 +2395,7 @@ export class SchedulesService {
     }
 
     if (assignment.status !== 'CONFIRMED') {
-      throw new BadRequestException('A atribuicao precisa estar confirmada antes do check-in');
+      throw new BadRequestException('A atribuição precisa estar confirmada antes do check-in');
     }
 
     return this.prisma.scheduleAssignment.update({
@@ -2534,7 +2702,7 @@ export class SchedulesService {
     });
 
     if (!schedule) {
-      throw new NotFoundException(`Escala com ID ${scheduleId} nao encontrada`);
+      throw new NotFoundException('Escala não encontrada');
     }
 
     // Resumo do "evento" null-safe: usa o evento quando existe; senão, os dados
@@ -2558,7 +2726,9 @@ export class SchedulesService {
     const membersMap = new Map<string, any>();
     const pastoralSummaries = (schedule.pastorals || []).map((schedulePastoral) => {
       const assignedCount = schedule.assignments.filter(
-        (assignment) => assignment.communityPastoralId === schedulePastoral.communityPastoralId,
+        (assignment) =>
+          assignment.communityPastoralId === schedulePastoral.communityPastoralId &&
+          SLOT_OCCUPYING_STATUSES.includes(assignment.status),
       ).length;
       const requiredPeople = Number(schedulePastoral.requiredPeople || 0);
 
@@ -2700,12 +2870,16 @@ export class SchedulesService {
       event: schedule.event,
     });
     const currentDay = scheduleCivilDay(schedule);
+    // Histórico "recente" (faltas, presença, carga) e conflitos futuros: não
+    // precisa de todas as escalas desde sempre de cada candidato
+    const historyFrom = new Date(Date.now() - CANDIDATE_HISTORY_DAYS * 24 * 60 * 60 * 1000);
     const [relatedAssignments, availabilityRules, availabilityExceptions] = await Promise.all([
       this.prisma.scheduleAssignment.findMany({
         where: {
           memberId: {
             in: candidateIds,
           },
+          schedule: { deletedAt: null, date: { gte: historyFrom } },
         },
         include: {
           schedule: {
@@ -2935,12 +3109,20 @@ export class SchedulesService {
     const schedule = await this.prisma.schedule.findFirst({
       where: { id: dto.scheduleId, deletedAt: null },
       include: {
+        event: { select: { startDate: true, endDate: true } },
         pastorals: { select: { communityPastoralId: true, requiredPeople: true, role: true } },
         assignments: { select: { memberId: true, pastoralGroupId: true } },
       },
     });
     if (!schedule) {
       throw new NotFoundException('Escala não encontrada');
+    }
+    // Mesmas regras da convocação individual
+    if (schedule.status !== ScheduleStatus.OPEN) {
+      throw new BadRequestException('Escala não está aberta para atribuição');
+    }
+    if (scheduleStart(schedule).getTime() < Date.now()) {
+      throw new BadRequestException('Não é possível adicionar membros em escalas com data/hora passada');
     }
 
     const group = await this.prisma.pastoralGroup.findFirst({
@@ -3068,6 +3250,18 @@ export class SchedulesService {
       throw new ForbiddenException('Você não tem permissão para alterar esta escala');
     }
 
+    // Coordenador de pastoral: só grupos das pastorais que coordena
+    if (currentUser.role === UserRole.PASTORAL_COORDINATOR) {
+      const group = await this.prisma.pastoralGroup.findUnique({
+        where: { id: pastoralGroupId },
+        select: { communityPastoralId: true },
+      });
+      const scoped = await this.getScopedPastoralIds(currentUser);
+      if (!group || !scoped.includes(group.communityPastoralId)) {
+        throw new ForbiddenException('Você só pode remover grupos das suas pastorais');
+      }
+    }
+
     const result = await this.prisma.scheduleAssignment.deleteMany({
       where: { scheduleId, pastoralGroupId },
     });
@@ -3134,9 +3328,31 @@ export class SchedulesService {
     const dryRun = dto.dryRun !== false;
     const timesPicked = new Map<string, number>(); // memberId -> vezes escolhido no lote
 
-    // Vagas definidas na própria geração: scheduleId -> (communityPastoralId -> vagas)
+    if (!Array.isArray(dto.scheduleIds) || !dto.scheduleIds.length) {
+      throw new BadRequestException('Escolha ao menos uma escala para o rodízio');
+    }
+
+    // Vagas definidas na própria geração: scheduleId -> (communityPastoralId -> vagas).
+    // Só valem para as escalas do lote (o acesso a cada uma é conferido em
+    // findScheduleCandidates); vaga de outra escala é descartada, nunca gravada.
+    // Coordenador de pastoral só ajusta as pastorais que coordena (mesma regra
+    // de updateSchedulePastorals).
+    const selectedIds = new Set(dto.scheduleIds);
+    const coordinatedPastoralIds =
+      currentUser.role === UserRole.PASTORAL_COORDINATOR
+        ? await this.requireCoordinatedPastoralIds(currentUser)
+        : null;
     const overrideMap = new Map<string, Map<string, number>>();
     for (const override of dto.slotOverrides ?? []) {
+      if (!selectedIds.has(override.scheduleId)) {
+        continue;
+      }
+      if (
+        coordinatedPastoralIds &&
+        (override.settings ?? []).some((s) => !coordinatedPastoralIds.includes(s.communityPastoralId))
+      ) {
+        throw new ForbiddenException('Você só pode ajustar vagas das suas pastorais');
+      }
       overrideMap.set(
         override.scheduleId,
         new Map(
@@ -3183,12 +3399,13 @@ export class SchedulesService {
       // já ocupadas e nunca sugere quem já está escalado.
       const existingAssignments = await this.prisma.scheduleAssignment.findMany({
         where: { scheduleId },
-        select: { memberId: true, communityPastoralId: true },
+        select: { memberId: true, communityPastoralId: true, status: true },
       });
+      // Quem recusou continua fora das sugestões, mas não ocupa vaga
       const assignedMemberIds = new Set(existingAssignments.map((a) => a.memberId));
       const assignedByPastoral = new Map<string, number>();
       for (const assignment of existingAssignments) {
-        if (assignment.communityPastoralId) {
+        if (assignment.communityPastoralId && SLOT_OCCUPYING_STATUSES.includes(assignment.status)) {
           assignedByPastoral.set(
             assignment.communityPastoralId,
             (assignedByPastoral.get(assignment.communityPastoralId) ?? 0) + 1,
@@ -3573,6 +3790,7 @@ export class SchedulesService {
       include: {
         schedule: {
           include: {
+            community: { select: { id: true, name: true, parish: { select: { id: true, name: true } } } },
             event: {
               select: {
                 id: true,
@@ -3580,6 +3798,7 @@ export class SchedulesService {
                 type: true,
                 location: true,
                 communityId: true,
+                community: { select: { id: true, name: true, parish: { select: { id: true, name: true } } } },
               },
             },
           },
@@ -3636,6 +3855,15 @@ export class SchedulesService {
       }
     }
 
+    // Pedido de troca ainda aberto: a tela troca 'Pedir troca' por 'Troca pedida'
+    const pendingSwaps = upcomingAssignments.length
+      ? await this.prisma.assignmentSwapRequest.findMany({
+          where: { assignmentId: { in: upcomingAssignments.map((a) => a.id) }, status: 'PENDING' },
+          select: { id: true, assignmentId: true },
+        })
+      : [];
+    const pendingSwapByAssignment = new Map(pendingSwaps.map((swap) => [swap.assignmentId, swap.id]));
+
     return {
       memberId: member.id,
       memberName: member.fullName,
@@ -3646,6 +3874,8 @@ export class SchedulesService {
         checkedIn: a.checkedIn,
         checkedInAt: a.checkedInAt,
         coupleWith: coupleScheduleIds.has(a.scheduleId) ? spouseName : null,
+        hasPendingSwap: pendingSwapByAssignment.has(a.id),
+        pendingSwapId: pendingSwapByAssignment.get(a.id) ?? null,
         pastoralGroup: (a as any).pastoralGroup ?? null,
         isGroupLeader: Boolean(
           (a as any).pastoralGroupId && leaderGroupIds.has((a as any).pastoralGroupId),
@@ -3657,6 +3887,12 @@ export class SchedulesService {
           date: a.schedule.date,
           startTime: a.schedule.startTime,
           endTime: a.schedule.endTime,
+          // OPEN | CLOSED | CANCELLED | COMPLETED: escala cancelada não pede resposta
+          status: a.schedule.status,
+          // Sem evento: `date` só-dia + startTime; com evento: instante real
+          isStandalone: !a.schedule.eventId,
+          // Local da própria escala (agenda fixa/avulsa); com evento, ver event.location
+          location: a.schedule.location ?? null,
           // Comunidade da escala: do evento OU da própria (agenda fixa/avulsa)
           community: a.schedule.event?.community ?? (a.schedule as any).community ?? null,
           event: a.schedule.event,
@@ -3673,6 +3909,14 @@ export class SchedulesService {
           id: a.schedule.id,
           title: a.schedule.title,
           date: a.schedule.date,
+          // Escala sem evento grava `date` só-dia (00:00Z): a hora vem daqui
+          startTime: a.schedule.startTime,
+          endTime: a.schedule.endTime,
+          status: a.schedule.status,
+          isStandalone: !a.schedule.eventId,
+          location: a.schedule.location ?? null,
+          // Comunidade da escala: do evento OU da própria (agenda fixa/avulsa)
+          community: a.schedule.event?.community ?? a.schedule.community ?? null,
           event: a.schedule.event,
         },
       })),
@@ -3691,8 +3935,17 @@ export class SchedulesService {
       throw new BadRequestException('Informe a escala e o grupo');
     }
     if (dto.action !== 'confirm' && dto.action !== 'decline') {
-      throw new BadRequestException('Acao inválida (use confirm ou decline)');
+      throw new BadRequestException('Ação inválida (use confirm ou decline)');
     }
+
+    const schedule = await this.prisma.schedule.findFirst({
+      where: { id: dto.scheduleId, deletedAt: null },
+      select: { status: true, deletedAt: true },
+    });
+    if (!schedule) {
+      throw new NotFoundException('Escala não encontrada');
+    }
+    this.assertScheduleAcceptsResponse(schedule);
 
     // O grupo precisa pertencer a uma pastoral vinculada à escala (mesma regra
     // de createGroupAssignment) — senão não há equipe desta escala a responder.
@@ -3785,9 +4038,45 @@ export class SchedulesService {
     UserRole.PASTORAL_COORDINATOR,
   ];
 
-  private async assertCanRespondForMember(currentUser: CurrentUser, scheduleId: string) {
+  /**
+   * O próprio membro não responde escala de um dia que já passou: uma resposta
+   * antiga guardada offline no app não sobrescreve o que aconteceu. A
+   * coordenação continua podendo registrar (ex.: confirmar para dar presença).
+   */
+  /** Escala cancelada ou excluída não recebe confirmação nem recusa (de ninguém). */
+  private assertScheduleAcceptsResponse(schedule: { status: ScheduleStatus; deletedAt: Date | null }) {
+    if (schedule.deletedAt || schedule.status === ScheduleStatus.CANCELLED) {
+      throw new BadRequestException('Esta escala foi cancelada e não precisa mais de resposta.');
+    }
+  }
+
+  private assertOwnResponseNotPast(schedule: ScheduleTimeInput) {
+    if (scheduleCivilDay(schedule) < todayYmd()) {
+      throw new BadRequestException(
+        'Esta escala já passou. Se precisar corrigir a resposta, fale com a coordenação.',
+      );
+    }
+  }
+
+  /**
+   * Resposta assistida: papel de coordenação com escopo sobre a escala. Com a
+   * atribuição informada, o coordenador de pastoral só responde por quem está
+   * escalado numa pastoral que ele COORDENA.
+   */
+  private async assertCanRespondForMember(
+    currentUser: CurrentUser,
+    scheduleId: string,
+    assignment?: { communityPastoralId: string | null },
+  ) {
     if (!this.assistedResponseRoles.includes(currentUser.role)) {
       throw new ForbiddenException('Você não tem permissão para responder esta escala');
+    }
+
+    if (assignment && currentUser.role === UserRole.PASTORAL_COORDINATOR) {
+      const coordinated = await this.getScopedPastoralIds(currentUser);
+      if (!assignment.communityPastoralId || !coordinated.includes(assignment.communityPastoralId)) {
+        throw new ForbiddenException('Você só pode responder por membros das pastorais que coordena');
+      }
     }
 
     const hasAccess = await this.hierarchyService.hasAccessToSchedule(currentUser.id, scheduleId);
@@ -3808,6 +4097,7 @@ export class SchedulesService {
         member: {
           select: { id: true, userId: true, fullName: true },
         },
+        schedule: { select: OWN_RESPONSE_SCHEDULE_SELECT },
       },
     });
 
@@ -3815,9 +4105,12 @@ export class SchedulesService {
       throw new NotFoundException('Escala não encontrada');
     }
 
+    this.assertScheduleAcceptsResponse(assignment.schedule);
     const isOwner = !!assignment.member.userId && assignment.member.userId === currentUser.id;
-    if (!isOwner) {
-      await this.assertCanRespondForMember(currentUser, assignment.scheduleId);
+    if (isOwner) {
+      this.assertOwnResponseNotPast(assignment.schedule);
+    } else {
+      await this.assertCanRespondForMember(currentUser, assignment.scheduleId, assignment);
     }
 
     return this.prisma.scheduleAssignment.update({
@@ -3860,6 +4153,7 @@ export class SchedulesService {
           select: { id: true, userId: true, fullName: true, spouseId: true },
         },
         communityPastoral: { select: { scheduleCouplesTogether: true } },
+        schedule: { select: OWN_RESPONSE_SCHEDULE_SELECT },
       },
     });
 
@@ -3867,9 +4161,12 @@ export class SchedulesService {
       throw new NotFoundException('Escala não encontrada');
     }
 
+    this.assertScheduleAcceptsResponse(assignment.schedule);
     const isOwner = !!assignment.member.userId && assignment.member.userId === currentUser.id;
-    if (!isOwner) {
-      await this.assertCanRespondForMember(currentUser, assignment.scheduleId);
+    if (isOwner) {
+      this.assertOwnResponseNotPast(assignment.schedule);
+    } else {
+      await this.assertCanRespondForMember(currentUser, assignment.scheduleId, assignment);
     }
 
     const updatedAssignment = await this.prisma.scheduleAssignment.update({
@@ -3910,7 +4207,7 @@ export class SchedulesService {
         coordinatorUserIds,
         NotificationType.ASSIGNMENT_DECLINED,
         'Recusa em escala',
-        `${assignment.member.fullName} recusou a escala "${updatedAssignment.schedule.title}" (${this.formatDateLabel(updatedAssignment.schedule)}). Funcao: ${updatedAssignment.role}.`,
+        `${assignment.member.fullName} recusou a escala "${updatedAssignment.schedule.title}" (${this.formatDateLabel(updatedAssignment.schedule)}). Função: ${updatedAssignment.role}.`,
         {
           type: NotificationType.ASSIGNMENT_DECLINED,
           kind: 'assignment-declined',
@@ -4013,6 +4310,11 @@ export class SchedulesService {
       Object.assign(where, hierarchyFilter);
     }
     where.AND = overviewAndConditions;
+
+    // Sem período: todas as futuras e só os últimos meses do passado
+    if (!from && !to) {
+      from = addDaysYmd(todayYmd(), -DEFAULT_LIST_PAST_DAYS);
+    }
 
     if (from || to) {
       // Dia civil do filtro. Schedule.date tem duas semânticas (R3#48): sem
@@ -4158,6 +4460,11 @@ export class SchedulesService {
         startTime: (schedule as any).startTime ?? null,
         title: schedule.title,
         date: schedule.date,
+        // Situação da escala (OPEN | CLOSED | CANCELLED | COMPLETED): selo no painel do coordenador
+        status: schedule.status,
+        // Sem evento (agenda fixa/avulsa) `date` é só-dia e a hora vem em
+        // startTime; com evento é o instante real (21h em Brasília = 00:00Z)
+        isStandalone: !schedule.eventId,
         event: normalizedSchedule.event,
         counts: {
           total,
@@ -4199,7 +4506,8 @@ export class SchedulesService {
       DECLINED: 'Recusado',
     };
 
-    const sections = overview.map((schedule) => {
+    // Escala cancelada não vai para o mural: os nomes sairiam como se valesse
+    const sections = overview.filter((schedule) => schedule.status !== 'CANCELLED').map((schedule) => {
       const community = schedule.event?.community?.name;
       const location = schedule.event?.location;
       const subheadingParts = [community, location].filter(Boolean);
@@ -4252,14 +4560,14 @@ export class SchedulesService {
       });
 
       if (!member) {
-        throw new NotFoundException(`Membro com ID ${memberId} nao encontrado`);
+        throw new NotFoundException('Membro não encontrado');
       }
 
       const isSelf = !!member.userId && member.userId === currentUser.id;
       if (!isSelf) {
         const canManage = await this.hierarchyService.canManageMember(currentUser.id, memberId);
         if (!canManage) {
-          throw new ForbiddenException('Você não tem permissão para ver as estatisticas deste membro');
+          throw new ForbiddenException('Você não tem permissão para ver as estatísticas deste membro');
         }
       }
     }
@@ -4310,6 +4618,7 @@ export class SchedulesService {
       select: {
         id: true,
         title: true,
+        status: true,
         date: true,
         startTime: true,
         endTime: true,
@@ -4318,7 +4627,7 @@ export class SchedulesService {
     });
 
     if (!schedule) {
-      throw new NotFoundException(`Escala com ID ${scheduleId} nao encontrada`);
+      throw new NotFoundException('Escala não encontrada');
     }
 
     if (currentUser) {
@@ -4326,6 +4635,11 @@ export class SchedulesService {
       if (!hasAccess) {
         throw new ForbiddenException('Você não tem permissão para alterar esta escala');
       }
+      await this.assertCanManageWholeSchedule(
+        currentUser,
+        scheduleId,
+        'Esta escala tem outras pastorais. Peça à coordenação da comunidade para mudar a situação dela.',
+      );
     }
 
     const updatedSchedule = await this.prisma.schedule.update({
@@ -4333,16 +4647,29 @@ export class SchedulesService {
       data: { status },
     });
 
-    if (status === ScheduleStatus.CANCELLED) {
+    // Avisa só na MUDANÇA: cancelar de novo não repete o push, e desfazer um
+    // cancelamento avisa a equipe de que a escala continua de pé.
+    const wasCancelled = schedule.status === ScheduleStatus.CANCELLED;
+    if (status === ScheduleStatus.CANCELLED && !wasCancelled) {
       await this.notifyScheduleCancelled(schedule.id, schedule.title, schedule);
+    } else if (wasCancelled && status !== ScheduleStatus.CANCELLED) {
+      await this.notifyScheduleReopened(schedule.id, schedule.title, schedule);
     }
 
     return updatedSchedule;
   }
 
-  private async getAssignedUserIds(scheduleId: string): Promise<string[]> {
+  /**
+   * Contas de quem ainda vai servir na escala (quem recusou não recebe mais
+   * avisos dela). `pastoralIds`: só as atribuições dessas pastorais.
+   */
+  private async getAssignedUserIds(scheduleId: string, pastoralIds?: string[]): Promise<string[]> {
     const assignments = await this.prisma.scheduleAssignment.findMany({
-      where: { scheduleId },
+      where: {
+        scheduleId,
+        status: { in: SLOT_OCCUPYING_STATUSES },
+        ...(pastoralIds ? { communityPastoralId: { in: pastoralIds } } : {}),
+      },
       select: { member: { select: { userId: true } } },
     });
 
@@ -4369,6 +4696,22 @@ export class SchedulesService {
     );
   }
 
+  private async notifyScheduleReopened(scheduleId: string, title: string, schedule: ScheduleTimeInput) {
+    const userIds = await this.getAssignedUserIds(scheduleId);
+
+    if (userIds.length === 0) {
+      return;
+    }
+
+    await this.notificationsService.notifyUsers(
+      userIds,
+      NotificationType.TEAM_BROADCAST,
+      'Escala reaberta',
+      `A escala "${title}" em ${this.formatDateLabel(schedule)} foi reaberta. Desconsidere o aviso de cancelamento.`,
+      { type: NotificationType.TEAM_BROADCAST, kind: 'schedule-reopened', scheduleId },
+    );
+  }
+
   /**
    * Avisa todos os membros escalados de uma escala com uma mensagem livre do coordenador.
    */
@@ -4379,7 +4722,7 @@ export class SchedulesService {
     });
 
     if (!schedule) {
-      throw new NotFoundException(`Escala com ID ${scheduleId} nao encontrada`);
+      throw new NotFoundException('Escala não encontrada');
     }
 
     const hasAccess = await this.hierarchyService.hasAccessToSchedule(currentUser.id, scheduleId);
@@ -4387,11 +4730,26 @@ export class SchedulesService {
       throw new ForbiddenException('Você não tem permissão para avisar a equipe desta escala');
     }
 
-    const userIds = await this.getAssignedUserIds(scheduleId);
+    // Coordenador de pastoral avisa só quem está escalado nas pastorais dele
+    const pastoralIds =
+      currentUser.role === UserRole.PASTORAL_COORDINATOR
+        ? await this.requireCoordinatedPastoralIds(currentUser)
+        : undefined;
+    const userIds = await this.getAssignedUserIds(scheduleId, pastoralIds);
 
     if (userIds.length === 0) {
       return { notified: 0 };
     }
+
+    // Teto diário por escala e por autor (somado aos avisos de pastoral e
+    // catequese): a trilha reservada antes do envio é o próprio contador
+    const auditId = await reserveBroadcastQuota(this.prisma, {
+      entity: 'ScheduleBroadcast',
+      entityId: scheduleId,
+      actor: { id: currentUser.id, role: currentUser.role },
+      authorEntities: BROADCAST_AUTHOR_ENTITIES,
+      metadata: { length: message.length },
+    });
 
     await this.notificationsService.notifyUsers(
       userIds,
@@ -4399,7 +4757,10 @@ export class SchedulesService {
       `Aviso: ${schedule.title}`,
       message,
       { type: NotificationType.TEAM_BROADCAST, kind: 'team-broadcast', scheduleId },
+      // Aviso em massa: push → e-mail, sem SMS cobrado (B8)
+      { bulk: true },
     );
+    await finishBroadcast(this.prisma, auditId, { notified: userIds.length, length: message.length });
 
     return { notified: userIds.length };
   }

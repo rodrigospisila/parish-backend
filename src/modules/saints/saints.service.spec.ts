@@ -1,7 +1,8 @@
 import { Test, TestingModule } from '@nestjs/testing';
-import { BadRequestException, ForbiddenException } from '@nestjs/common';
+import { BadRequestException, ForbiddenException, ValidationPipe } from '@nestjs/common';
 import { UserRole } from '@prisma/client';
-import { SaintsService } from './saints.service';
+import { PATRONAGE_IDS_LIMIT, PATRONAGE_LEVEL_LIMIT, SaintsService } from './saints.service';
+import { AddPatronageDto, CreateSaintDto, UpdateSaintDto } from './dto/saint.dto';
 import { PrismaService } from '../../database/prisma.service';
 import { HierarchyService } from '../../common/hierarchy.service';
 import { AuditService } from '../../common/audit.service';
@@ -47,6 +48,57 @@ describe('SaintsService (catálogo global + padroeiros)', () => {
 
   it('FAITHFUL não cadastra santos no catálogo', async () => {
     await expect(service.create({ name: 'São José' }, faithful)).rejects.toBeInstanceOf(ForbiddenException);
+  });
+
+  it('BCAD-09: catálogo nacional (santo do dia) só pela plataforma; a diocese continua vinculando padroeiros', async () => {
+    prisma.saint.findFirst.mockResolvedValue({ id: 's1', feastMonth: 3, feastDay: 19 });
+    await expect(service.create({ name: 'São José' }, diocesanAdmin)).rejects.toBeInstanceOf(ForbiddenException);
+    await expect(service.update('s1', { biography: 'x' }, diocesanAdmin)).rejects.toBeInstanceOf(ForbiddenException);
+    expect(prisma.saint.create).not.toHaveBeenCalled();
+    expect(prisma.saint.update).not.toHaveBeenCalled();
+    await expect(service.create({ name: 'São José' }, systemAdmin)).resolves.toBeDefined();
+  });
+
+  it('BCAD-09: DTOs recusam nome ausente, mês inválido e imagem sem endereço completo (400 em português)', async () => {
+    const pipe = new ValidationPipe({ whitelist: true, forbidNonWhitelisted: true, transform: true });
+    const body = (value: object, metatype: any) => pipe.transform(value, { type: 'body', metatype });
+    await expect(body({}, CreateSaintDto)).rejects.toBeInstanceOf(BadRequestException);
+    await expect(body({ name: 'São José', feastMonth: '3' }, CreateSaintDto)).rejects.toBeInstanceOf(BadRequestException);
+    await expect(body({ name: 'São José', imageUrl: 'foto.png' }, CreateSaintDto)).rejects.toBeInstanceOf(
+      BadRequestException,
+    );
+    // Payload real do painel continua válido
+    await expect(
+      body(
+        { name: ' São José ', feastMonth: 3, feastDay: 19, patronOf: 'Igreja', imageUrl: 'https://upload.wikimedia.org/a.jpg' },
+        CreateSaintDto,
+      ),
+    ).resolves.toMatchObject({ name: 'São José' });
+    await expect(body({ biography: 'Esposo de Maria' }, UpdateSaintDto)).resolves.toBeDefined();
+    await expect(body({ parishId: 'p1', isPrimary: 'sim' }, AddPatronageDto)).rejects.toBeInstanceOf(
+      BadRequestException,
+    );
+  });
+
+  it('BCAD-09: padroeiros de um nível inteiro trazem o santo enxuto (sem biografia)', async () => {
+    await service.listByEntity({ level: 'community' });
+    const args = prisma.saintPatronage.findMany.mock.calls[0][0];
+    expect(args.include.saint.select).not.toHaveProperty('biography');
+    expect(args.include.saint.select).toHaveProperty('name', true);
+  });
+
+  it('WINI-12: nível sem ids tem teto; com ids traz só as entidades pedidas', async () => {
+    await service.listByEntity({ level: 'community' });
+    expect(prisma.saintPatronage.findMany.mock.calls[0][0].take).toBe(PATRONAGE_LEVEL_LIMIT);
+
+    await service.listByEntity({ level: 'community', ids: 'c1, c2,c1,' });
+    const args = prisma.saintPatronage.findMany.mock.calls[1][0];
+    expect(args.where.communityId).toEqual({ in: ['c1', 'c2'] });
+    expect(args).not.toHaveProperty('take');
+
+    await expect(service.listByEntity({ communityId: 'c1', ids: 'c2' })).rejects.toBeInstanceOf(BadRequestException);
+    const tooMany = Array.from({ length: PATRONAGE_IDS_LIMIT + 1 }, (_, i) => `c${i}`).join(',');
+    await expect(service.listByEntity({ level: 'community', ids: tooMany })).rejects.toBeInstanceOf(BadRequestException);
   });
 
   it('valida dia/mês da festa litúrgica', async () => {

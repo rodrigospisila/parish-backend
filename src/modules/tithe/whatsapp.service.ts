@@ -224,12 +224,14 @@ export class TitheWhatsAppService {
       return `Combinado, ${name}! Todo mês, no dia do seu lembrete, você recebe o Pix do dízimo por aqui. Responda SAIR quando quiser parar.`;
     }
     if (['PAGUEI', 'PAGO', 'FEITO', 'JA PAGUEI', 'JÁ PAGUEI'].includes(text)) {
-      // Só o Pix estático do mês enviado por aqui: cobrança do provedor confirma sozinha; cartão/boleto não é "PAGUEI"
-      const intent = await this.prisma.titheIntent.findFirst({
-        where: { memberId: member.id, status: 'CREATED', method: 'PIX_STATIC', createdAt: { gte: new Date(Date.now() - 45 * 24 * 60 * 60 * 1000) } },
-        orderBy: [{ note: 'desc' }, { createdAt: 'desc' }],
-        include: { member: { select: { fullName: true, communityId: true } } },
-      });
+      // Só Pix estático de dízimo: cobrança do provedor confirma sozinha; cartão/boleto não é "PAGUEI";
+      // oferta/campanha tem valor próprio e não é o Pix do mês. Primeiro o enviado
+      // por aqui (o que o fiel acabou de pagar), depois o mais recente gerado no app
+      const openPix = { memberId: member.id, status: 'CREATED' as const, method: 'PIX_STATIC' as const, kind: 'TITHE' as const, createdAt: { gte: new Date(Date.now() - 45 * 24 * 60 * 60 * 1000) } };
+      const include = { member: { select: { fullName: true, communityId: true } } };
+      const intent =
+        (await this.prisma.titheIntent.findFirst({ where: { ...openPix, note: 'Enviado pelo WhatsApp' }, orderBy: { createdAt: 'desc' }, include })) ??
+        (await this.prisma.titheIntent.findFirst({ where: openPix, orderBy: { createdAt: 'desc' }, include }));
       if (!intent) return `${name}, não achei um Pix em aberto seu. Se pagou pelo app, toque em "Já fiz o Pix" lá; se precisa de um novo, responda PIX.`;
       // Mesmos freios do app: no máximo 5 avisos por dia e um alerta à tesouraria a cada 10 min
       const since = new Date(Date.now() - 24 * 60 * 60 * 1000);
@@ -248,7 +250,7 @@ export class TitheWhatsAppService {
           { kind: 'tithe-declared', intentId: intent.id },
         );
       }
-      return `Obrigado, ${name}! Avisamos a tesouraria; assim que conferirem, você recebe a confirmação. Deus lhe pague! 🙏`;
+      return `Obrigado, ${name}! Avisamos a tesouraria do Pix de ${money(intent.amount)} (${monthLabel(intent.referenceMonth)}, id ${intent.txid}); assim que conferirem, você recebe a confirmação. Deus lhe pague! 🙏`;
     }
     if (['PIX', 'DIZIMO', 'DÍZIMO', 'CONTRIBUIR'].includes(text)) {
       // Paróquia sem o dízimo no plano: resposta curta, sem gastar o freio nem criar Pix

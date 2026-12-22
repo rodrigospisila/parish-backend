@@ -100,8 +100,8 @@ echo ====================================
 echo.
 echo Credenciais do SYSTEM_ADMIN:
 echo   Email: system@parish.app
-echo   Senha: System@Admin123
+echo   Senha: a impressa pelo seed acima (ou a de SEED_ADMIN_PASSWORD)
 echo.
-echo IMPORTANTE: Altere a senha apos o primeiro login!
+echo IMPORTANTE: a troca de senha e pedida no primeiro login.
 echo.
 pause

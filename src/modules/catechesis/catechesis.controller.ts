@@ -8,6 +8,10 @@ import { PlanResource, RequiresFeature, SkipPlanCheck } from '../plans/plan.deco
 import { RolesGuard } from '../auth/guards/roles.guard';
 import { Roles } from '../auth/decorators/roles.decorator';
 import { UserRole } from '@prisma/client';
+import { OptionalReasonDto } from './dto/reason.dto';
+import { UpdateFeeDto } from './dto/update-fee.dto';
+import { ConversationMuteDto } from './dto/conversation-mute.dto';
+import { AiDocCheckSettingDto } from './dto/ai-doc-check-setting.dto';
 
 // Recurso pago da comunidade (planos): o fiel/família não paga — vale o plano
 // da comunidade da turma
@@ -32,6 +36,22 @@ export class CatechesisController {
     return this.service.listStages(req.user);
   }
 
+  // Conferência de documentos por IA (provedor nos EUA): opção da paróquia,
+  // desligada por padrão. Opção de privacidade — fora do plano
+  @Get('settings/ai-doc-check')
+  @SkipPlanCheck()
+  @Roles(UserRole.PARISH_ADMIN)
+  getAiDocCheckSetting(@Request() req: any, @Query('parishId') parishId?: string) {
+    return this.service.getAiDocCheckSetting(req.user, parishId);
+  }
+
+  @Patch('settings/ai-doc-check')
+  @SkipPlanCheck()
+  @Roles(UserRole.PARISH_ADMIN)
+  setAiDocCheckSetting(@Body() dto: AiDocCheckSettingDto, @Request() req: any) {
+    return this.service.setAiDocCheckSetting(dto.enabled, req.user, dto.parishId);
+  }
+
   // Editar etapa: estrutura é PARISH_ADMIN+ (service valida); a COR pode ser
   // ajustada pela coordenação da própria paróquia (pastoral/comunidade)
   @Patch('stages/:id')
@@ -49,6 +69,15 @@ export class CatechesisController {
   @Get('my-classes')
   myClasses(@Request() req: any) {
     return this.service.getMyClasses(req.user);
+  }
+
+  // Menu/tela inicial: a conta é catequista? coordena a catequese? Só os
+  // próprios papéis — fora do plano, para a sondagem nunca disparar o aviso
+  // de "recurso do plano completo"
+  @Get('my-access')
+  @SkipPlanCheck()
+  myAccess(@Request() req: any) {
+    return this.service.getMyAccess(req.user);
   }
 
   // App da família: matrículas próprias e dos dependentes
@@ -74,6 +103,8 @@ export class CatechesisController {
       consentGiven: boolean;
       /** Uso de imagem: true autoriza, false nega (resposta explícita do responsável) */
       imageConsent?: boolean;
+      /** Autoriza a leitura dos documentos por IA (só vale com a opção da paróquia ligada) */
+      aiDocCheckConsent?: boolean;
     },
     @Request() req: any,
   ) {
@@ -88,10 +119,21 @@ export class CatechesisController {
   @SkipPlanCheck()
   recordConsent(
     @Param('id') id: string,
-    @Body() dto: { consentGiven?: boolean; imageConsent?: boolean; paperSignedAt?: string },
+    // birthDate: o próprio adulto sem nascimento no cadastro informa a data;
+    // aiDocCheckConsent: a família autoriza (true) ou retira (false) a leitura por IA
+    @Body()
+    dto: { consentGiven?: boolean; imageConsent?: boolean; paperSignedAt?: string; birthDate?: string; aiDocCheckConsent?: boolean },
     @Request() req: any,
   ) {
     return this.service.recordEnrollmentConsent(id, dto ?? {}, req.user);
+  }
+
+  // A família cancela a própria inscrição ainda pendente/na fila. Fora do
+  // plano (desistir nunca fica preso a cobrança); service confere a família
+  @Patch('enrollments/:id/cancel')
+  @SkipPlanCheck()
+  cancelApplication(@Param('id') id: string, @Body() body: OptionalReasonDto, @Request() req: any) {
+    return this.service.cancelApplication(id, body?.reason, req.user);
   }
 
   // Aprovação da inscrição (catequista da turma ou coordenação — service valida)
@@ -310,6 +352,22 @@ export class CatechesisController {
     return this.service.getClassFees(id, req.user);
   }
 
+  // Corrigir/excluir a taxa lançada errada — só enquanto ninguém pagou nem
+  // foi isento (service valida). Excluir não depende do plano
+  @Patch('fees/:id')
+  @PlanResource('catechesisFee')
+  @Roles(UserRole.PASTORAL_COORDINATOR)
+  updateFee(@Param('id') id: string, @Body() dto: UpdateFeeDto, @Request() req: any) {
+    return this.service.updateFee(id, dto, req.user);
+  }
+
+  @Delete('fees/:id')
+  @SkipPlanCheck()
+  @Roles(UserRole.PASTORAL_COORDINATOR)
+  deleteFee(@Param('id') id: string, @Request() req: any) {
+    return this.service.deleteFee(id, req.user);
+  }
+
   @Post('fees/:id/payments')
   @PlanResource('catechesisFee')
   @Roles(UserRole.PASTORAL_COORDINATOR)
@@ -319,6 +377,15 @@ export class CatechesisController {
     @Request() req: any,
   ) {
     return this.service.recordFeePayment(id, dto, req.user);
+  }
+
+  // Desfaz pagamento/isenção lançado por engano (coordenação da catequese;
+  // estorna no financeiro). Correção de dinheiro não depende do plano
+  @Delete('fees/payments/:id')
+  @SkipPlanCheck()
+  @Roles(UserRole.PASTORAL_COORDINATOR)
+  removeFeePayment(@Param('id') id: string, @Request() req: any) {
+    return this.service.removeFeePayment(id, req.user);
   }
 
   // Conversa família ↔ equipe por matrícula (Onda 4) — service decide o lado
@@ -332,6 +399,22 @@ export class CatechesisController {
   @PlanResource('catechesisEnrollment')
   sendMessage(@Param('id') id: string, @Body() body: { body: string }, @Request() req: any) {
     return this.service.sendMessage(id, body?.body, req.user);
+  }
+
+  // Denúncia de mensagem recebida (família ou equipe — mesmo acesso da
+  // conversa). Proteção ao menor não depende do plano da comunidade
+  @Post('messages/:id/report')
+  @SkipPlanCheck()
+  reportMessage(@Param('id') id: string, @Body() body: OptionalReasonDto, @Request() req: any) {
+    return this.service.reportMessage(id, body?.reason, req.user);
+  }
+
+  // Família silencia (ou volta a receber) os avisos da conversa da matrícula.
+  // Só desliga aviso, nunca cria nada: fora do plano, como a denúncia
+  @Put('enrollments/:id/messages/mute')
+  @SkipPlanCheck()
+  muteConversation(@Param('id') id: string, @Body() body: ConversationMuteDto, @Request() req: any) {
+    return this.service.setConversationMute(id, body.muted, req.user);
   }
 
   @Get('classes/:id/conversations')
@@ -441,9 +524,14 @@ export class CatechesisController {
     return this.service.createClass(dto, req.user);
   }
 
+  // Turmas encerradas só com ?includeClosed=true ("ver encerradas")
   @Get('classes')
-  listClasses(@Request() req: any, @Query('communityId') communityId?: string) {
-    return this.service.listClasses(req.user, communityId);
+  listClasses(
+    @Request() req: any,
+    @Query('communityId') communityId?: string,
+    @Query('includeClosed') includeClosed?: string,
+  ) {
+    return this.service.listClasses(req.user, communityId, includeClosed === 'true' || includeClosed === '1');
   }
 
   // Virada de ano: cria a turma sucessora (mesma etapa, ano seguinte),
@@ -543,6 +631,32 @@ export class CatechesisController {
     return this.service.updateClass(id, dto, req.user);
   }
 
+  // Encerrar / reabrir a turma (coordenação da catequese — service valida).
+  // Encerrar exige a turma sem ativos, pendentes e fila e, como a exclusão,
+  // não depende do plano (arrumar a casa nunca fica preso)
+  @Patch('classes/:id/close')
+  @SkipPlanCheck()
+  @Roles(UserRole.PASTORAL_COORDINATOR)
+  closeClass(@Param('id') id: string, @Request() req: any) {
+    return this.service.closeClass(id, req.user);
+  }
+
+  @Patch('classes/:id/reopen')
+  @PlanResource('catechesisClass')
+  @Roles(UserRole.PASTORAL_COORDINATOR)
+  reopenClass(@Param('id') id: string, @Request() req: any) {
+    return this.service.reopenClass(id, req.user);
+  }
+
+  // Excluir turma criada por engano: só sem nenhuma matrícula. Limpeza não
+  // depende do plano
+  @Delete('classes/:id')
+  @SkipPlanCheck()
+  @Roles(UserRole.PASTORAL_COORDINATOR)
+  deleteClass(@Param('id') id: string, @Request() req: any) {
+    return this.service.deleteClass(id, req.user);
+  }
+
   // Painel da turma: catequista vinculado OU escopo de gestão (service valida)
   @Get('classes/:id/report')
   @PlanResource('catechesisClass')
@@ -631,6 +745,23 @@ export class CatechesisController {
   @Roles(UserRole.PASTORAL_COORDINATOR)
   complete(@Param('id') id: string, @Body() dto: { date?: string; minister?: string }, @Request() req: any) {
     return this.service.completeEnrollment(id, dto, req.user);
+  }
+
+  // Desistência (coordenação da catequese): ativa/pendente/fila → desistente
+  @Patch('enrollments/:id/drop-out')
+  @PlanResource('catechesisEnrollment')
+  @Roles(UserRole.PASTORAL_COORDINATOR)
+  dropOut(@Param('id') id: string, @Body() body: OptionalReasonDto, @Request() req: any) {
+    return this.service.dropOutEnrollment(id, body?.reason, req.user);
+  }
+
+  // Reabre conclusão feita por engano (coordenação): volta a ativa e apaga o
+  // sacramento INFORMADO gerado por ela (assento nunca)
+  @Patch('enrollments/:id/reopen')
+  @PlanResource('catechesisEnrollment')
+  @Roles(UserRole.PASTORAL_COORDINATOR)
+  reopen(@Param('id') id: string, @Request() req: any) {
+    return this.service.reopenEnrollment(id, req.user);
   }
 
   // Encontros e chamada — catequista da turma OU escopo de gestão (service valida)

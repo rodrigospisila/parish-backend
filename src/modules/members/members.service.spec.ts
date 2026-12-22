@@ -16,6 +16,7 @@ describe('MembersService', () => {
       update: jest.Mock;
       create: jest.Mock;
     };
+    $queryRaw?: jest.Mock;
     memberCommunity: {
       updateMany: jest.Mock;
       upsert: jest.Mock;
@@ -139,6 +140,8 @@ describe('MembersService', () => {
       consent: { deleteMany: jest.fn() },
       memberProviderCustomer: { deleteMany: jest.fn() },
       catechesisDocument: { updateMany: jest.fn() },
+      catechesisAttendance: { updateMany: jest.fn() },
+      catechesisMessage: { updateMany: jest.fn() },
       visit: { updateMany: jest.fn() },
       visitRequest: { updateMany: jest.fn() },
       prayerRequest: { updateMany: jest.fn() },
@@ -213,7 +216,14 @@ describe('MembersService', () => {
       expect(tx.memberProviderCustomer.deleteMany).toHaveBeenCalledWith({ where: { memberId: 'member-1' } });
       expect(tx.catechesisDocument.updateMany).toHaveBeenCalledWith({
         where: { enrollment: { memberId: 'member-1' } },
-        data: { data: null, extractedName: null, extractedBirthDate: null },
+        data: {
+          data: null,
+          extractedName: null,
+          extractedBirthDate: null,
+          autoCheckNotes: null,
+          reviewNotes: null,
+          fileName: '[removido]',
+        },
       });
       // Auditoria anterior sobre o membro é pseudonimizada (M49)
       expect((audit as any).pseudonymizeSubject).toHaveBeenCalledWith({ memberId: 'member-1' });
@@ -272,6 +282,46 @@ describe('MembersService', () => {
       expect(tx.sacrament.updateMany).not.toHaveBeenCalled();
     });
 
+    it('BCAT-02/LGPD-05: apaga atestados e justificativas das faltas e o texto das mensagens da família', async () => {
+      prisma.member.findFirst.mockResolvedValue({ id: 'member-1', status: MemberStatus.ACTIVE });
+      await service.anonymizeMember('member-1');
+
+      expect(tx.catechesisAttendance.updateMany).toHaveBeenCalledWith({
+        where: { enrollment: { memberId: 'member-1' } },
+        data: {
+          justification: null,
+          certificateData: null,
+          certificateName: null,
+          certificateMime: null,
+          certificateSize: null,
+        },
+      });
+      // Mensagens da equipe ficam; as da família perdem o texto
+      expect(tx.catechesisMessage.updateMany).toHaveBeenCalledWith({
+        where: { enrollment: { memberId: 'member-1' }, fromTeam: false },
+        data: { body: '[removido]' },
+      });
+    });
+
+    it('LGPD-04: cadastro já EXCLUÍDO (soft delete) também pode ser anonimizado', async () => {
+      hierarchy.canManageMember.mockResolvedValue(true);
+      prisma.member.findFirst
+        .mockResolvedValueOnce(null) // ficha ativa: não há
+        .mockResolvedValueOnce({ id: 'member-1', status: MemberStatus.ACTIVE });
+      const coordinator = { id: 'coord-1', role: UserRole.COMMUNITY_COORDINATOR } as any;
+
+      await expect(service.anonymizeMember('member-1', coordinator)).resolves.toBeDefined();
+      expect(prisma.member.findFirst.mock.calls[1][0].where).toEqual({ id: 'member-1', deletedAt: { not: null } });
+      expect(hierarchy.canManageMember).toHaveBeenCalledWith('coord-1', 'member-1');
+      expect(tx.member.update).toHaveBeenCalled();
+    });
+
+    it('LGPD-04: id que não existe (nem excluído) continua 404', async () => {
+      prisma.member.findFirst.mockResolvedValue(null);
+      await expect(service.anonymizeMember('nao-existe')).rejects.toThrow('não encontrado');
+      expect(tx.member.update).not.toHaveBeenCalled();
+    });
+
     it('rejeita anonimizar membro ja anonimizado', async () => {
       prisma.member.findFirst.mockResolvedValue({
         id: 'member-1',
@@ -285,6 +335,8 @@ describe('MembersService', () => {
   describe('findPotentialDuplicates (2.5)', () => {
     it('detecta mesmo nome + data de nascimento (sem depender de CPF)', async () => {
       hierarchy.applyMemberFilter.mockReturnValue({ communityId: 'c1' });
+      (hierarchy as any).getCommunityScopeIds = jest.fn().mockResolvedValue(['c1']);
+      prisma.$queryRaw = jest.fn().mockResolvedValue([{ id: 'm-existente' }, { id: 'm-outro' }]);
       prisma.member.findMany.mockResolvedValue([
         {
           id: 'm-existente',
@@ -316,6 +368,7 @@ describe('MembersService', () => {
 
     it('ignora acentuação/caixa ao comparar nomes', async () => {
       hierarchy.applyMemberFilter.mockReturnValue({});
+      prisma.$queryRaw = jest.fn().mockResolvedValue([{ id: 'm1' }]);
       prisma.member.findMany.mockResolvedValue([
         {
           id: 'm1',
@@ -471,6 +524,22 @@ describe('MembersService', () => {
       });
     });
 
+    it('em Member ja existente com aceite, nao regrava consentDate na troca de comunidade (AACE-12)', async () => {
+      prisma.member.findUnique.mockResolvedValue({ consentGiven: true });
+      prisma.member.update.mockResolvedValue({ id: 'member-1' });
+
+      await service.ensureProfileForUser(
+        prisma as any,
+        { ...baseParams, role: UserRole.FAITHFUL, consentGiven: true },
+        'member-1',
+      );
+
+      expect(prisma.member.update).toHaveBeenCalledWith({
+        where: { id: 'member-1' },
+        data: { communityId: 'community-1', status: 'ACTIVE' },
+      });
+    });
+
     it('em Member ja existente, NUNCA revoga consentimento quando consentGiven nao e true', async () => {
       prisma.member.update.mockResolvedValue({ id: 'member-1' });
 
@@ -500,6 +569,150 @@ describe('MembersService', () => {
         },
       });
       expect(prisma.member.create).not.toHaveBeenCalled();
+    });
+
+    it('BCAD-04: cadastro da conta EXCLUÍDO pela secretaria → solta o vínculo e cria um cadastro novo', async () => {
+      prisma.member.findUnique.mockResolvedValue({ id: 'member-old', deletedAt: new Date() });
+      prisma.member.update.mockResolvedValue({ id: 'member-old' });
+      prisma.member.create.mockResolvedValue({ id: 'member-new' });
+
+      const result = await service.ensureProfileForUser(prisma as any, { ...baseParams, role: UserRole.FAITHFUL });
+
+      expect(prisma.member.update).toHaveBeenCalledWith({ where: { id: 'member-old' }, data: { userId: null } });
+      expect(prisma.member.create).toHaveBeenCalledWith({
+        data: expect.objectContaining({ userId: 'user-1', communityId: 'community-1' }),
+      });
+      expect(result).toEqual({ id: 'member-new' });
+    });
+  });
+
+  describe('assertTitheAllowsParishChange (BAUT-01)', () => {
+    const makeDb = (fromParish: string, toParish: string) => ({
+      member: { findUnique: jest.fn().mockResolvedValue({ community: { parishId: fromParish } }) },
+      community: { findUnique: jest.fn().mockResolvedValue({ parishId: toParish }) },
+      titheContribution: { findFirst: jest.fn().mockResolvedValue(null) },
+      titheSchedule: { findFirst: jest.fn().mockResolvedValue(null) },
+    });
+
+    it('mesma paróquia: livre, nem consulta o dízimo', async () => {
+      const db = makeDb('p1', 'p1');
+      await expect(service.assertTitheAllowsParishChange('m1', 'c2', db as any)).resolves.toBeUndefined();
+      expect(db.titheContribution.findFirst).not.toHaveBeenCalled();
+    });
+
+    it('outra paróquia sem dízimo: livre', async () => {
+      const db = makeDb('p1', 'p2');
+      await expect(service.assertTitheAllowsParishChange('m1', 'c9', db as any)).resolves.toBeUndefined();
+    });
+
+    it('outra paróquia com dízimo automático aberto: 409', async () => {
+      const db = makeDb('p1', 'p2');
+      db.titheSchedule.findFirst.mockResolvedValue({ id: 's1' });
+      await expect(service.assertTitheAllowsParishChange('m1', 'c9', db as any)).rejects.toThrow('fale com a secretaria');
+      expect(db.titheSchedule.findFirst.mock.calls[0][0].where).toEqual({
+        memberId: 'm1',
+        status: { in: ['PENDING_AUTHORIZATION', 'ACTIVE', 'PAUSED'] },
+      });
+    });
+  });
+
+  describe('remove (soft delete)', () => {
+    const coordinator = { id: 'coord-1', role: UserRole.COMMUNITY_COORDINATOR } as any;
+    let tx: any;
+
+    beforeEach(() => {
+      prisma.member.findFirst.mockResolvedValue({ id: 'member-1', status: MemberStatus.ACTIVE });
+      hierarchy.canManageMember.mockResolvedValue(true);
+      (prisma as any).titheSchedule = { findFirst: jest.fn().mockResolvedValue(null) };
+      tx = {
+        member: {
+          update: jest.fn().mockResolvedValue({ id: 'member-1', status: MemberStatus.ACTIVE }),
+          updateMany: jest.fn(),
+        },
+        pastoralMember: { updateMany: jest.fn() },
+        pastoralCoordinator: { updateMany: jest.fn() },
+        memberCommunity: { updateMany: jest.fn() },
+        scheduleAssignment: { updateMany: jest.fn() },
+        catechesisDocument: { updateMany: jest.fn() },
+        catechesisAttendance: { updateMany: jest.fn() },
+        catechesisEnrollment: { updateMany: jest.fn() },
+        $queryRaw: jest.fn().mockResolvedValue([]),
+      };
+      (prisma as any).$transaction = jest.fn(async (cb: any) => cb(tx));
+    });
+
+    it('BCAD-02: com dízimo automático aberto → 409 e nada é excluído', async () => {
+      (prisma as any).titheSchedule.findFirst.mockResolvedValue({ id: 's1' });
+      await expect(service.remove('member-1', coordinator)).rejects.toThrow('dízimo automático ativo');
+      expect((prisma as any).$transaction).not.toHaveBeenCalled();
+    });
+
+    it('BCAD-04/BCAT-02: exclui, desfaz o cônjuge, encerra vínculos e escalas futuras, apaga atestados e dados lidos', async () => {
+      await service.remove('member-1', coordinator);
+
+      expect(tx.member.update).toHaveBeenCalledWith({
+        where: { id: 'member-1' },
+        data: { deletedAt: expect.any(Date), spouseId: null, cpf: null },
+      });
+      expect(tx.member.updateMany).toHaveBeenCalledWith({ where: { spouseId: 'member-1' }, data: { spouseId: null } });
+      expect(tx.memberCommunity.updateMany.mock.calls[0][0].where).toEqual({
+        memberId: 'member-1',
+        isActive: true,
+        isPrimary: false,
+      });
+      expect(tx.scheduleAssignment.updateMany.mock.calls[0][0].data.status).toBe('DECLINED');
+      expect(tx.catechesisDocument.updateMany).toHaveBeenCalledWith({
+        where: { enrollment: { memberId: 'member-1' } },
+        data: { data: null, autoCheckNotes: null, extractedName: null, extractedBirthDate: null },
+      });
+      expect(tx.catechesisAttendance.updateMany.mock.calls[0][0].data).toEqual({
+        certificateData: null,
+        certificateName: null,
+        certificateMime: null,
+        certificateSize: null,
+      });
+      expect(audit.log).toHaveBeenCalledWith(expect.objectContaining({ action: 'SOFT_DELETE', entityId: 'member-1' }));
+    });
+
+    it('BCAT-05: matrícula ativa/pendente/na fila vira desistência sob o lock do membro (avisos da turma param)', async () => {
+      await service.remove('member-1', coordinator);
+
+      const lock = tx.$queryRaw.mock.calls[0];
+      expect(lock[0].join('?')).toContain('pg_advisory_xact_lock');
+      expect(lock[1]).toBe('parish:member:member-1');
+      expect(tx.catechesisEnrollment.updateMany).toHaveBeenCalledWith({
+        where: { memberId: 'member-1', status: { in: ['ACTIVE', 'PENDING_APPROVAL', 'WAITLISTED'] } },
+        data: { status: 'DROPPED_OUT', waitlistedAt: null, rejectionReason: 'Cadastro excluído' },
+      });
+      expect(tx.$queryRaw.mock.invocationCallOrder[0]).toBeLessThan(
+        tx.catechesisEnrollment.updateMany.mock.invocationCallOrder[0],
+      );
+    });
+  });
+
+  describe('restore (BCAD-04)', () => {
+    const coordinator = { id: 'coord-1', role: UserRole.COMMUNITY_COORDINATOR } as any;
+
+    it('restaura cadastro excluído no escopo e audita', async () => {
+      prisma.member.findFirst.mockResolvedValue({ id: 'member-1', status: MemberStatus.ACTIVE, community: { deletedAt: null } });
+      prisma.member.update.mockResolvedValue({ id: 'member-1', status: MemberStatus.ACTIVE });
+      hierarchy.canManageMember.mockResolvedValue(true);
+
+      await service.restore('member-1', coordinator);
+      expect(prisma.member.findFirst.mock.calls[0][0].where).toEqual({ id: 'member-1', deletedAt: { not: null } });
+      expect(prisma.member.update).toHaveBeenCalledWith({ where: { id: 'member-1' }, data: { deletedAt: null } });
+      expect(audit.log).toHaveBeenCalledWith(expect.objectContaining({ metadata: { restored: true } }));
+    });
+
+    it('fora do escopo → 403; anonimizado → 400', async () => {
+      prisma.member.findFirst.mockResolvedValue({ id: 'member-1', status: MemberStatus.ACTIVE, community: { deletedAt: null } });
+      hierarchy.canManageMember.mockResolvedValue(false);
+      await expect(service.restore('member-1', coordinator)).rejects.toBeInstanceOf(ForbiddenException);
+
+      prisma.member.findFirst.mockResolvedValue({ id: 'member-1', status: MemberStatus.ANONYMIZED, community: { deletedAt: null } });
+      hierarchy.canManageMember.mockResolvedValue(true);
+      await expect(service.restore('member-1', coordinator)).rejects.toThrow('anonimizado');
+      expect(prisma.member.update).not.toHaveBeenCalled();
     });
   });
 });

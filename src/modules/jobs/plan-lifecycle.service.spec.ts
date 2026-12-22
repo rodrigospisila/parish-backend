@@ -163,6 +163,8 @@ describe('PlanLifecycleService', () => {
       /** Planos TRIAL vigentes com teste PEDIDO (fonte do teste herdado) */
       sources?: any[];
       enforcement?: 'off' | 'log' | 'on';
+      /** O que EmailService.trySend devolve (false = sem SMTP) */
+      emailDelivered?: boolean;
     } = {},
   ) {
     const claimed = opts.claimed ?? new Set<string>();
@@ -193,6 +195,10 @@ describe('PlanLifecycleService', () => {
           return Promise.resolve({});
         }),
         findFirst: jest.fn(async ({ where }: any) => (claimed.has(`${where.kind}|${where.refKey}`) ? { id: 'n1' } : null)),
+        deleteMany: jest.fn(async ({ where }: any) => {
+          for (const item of where.OR) claimed.delete(`${item.kind}|${item.refKey}`);
+          return { count: where.OR.length };
+        }),
       },
       // runExclusiveJob pode registrar a execução (JobRun) — C6
       jobRun: { create: jest.fn().mockResolvedValue({ id: 'run1' }), update: jest.fn().mockResolvedValue({}) },
@@ -200,7 +206,7 @@ describe('PlanLifecycleService', () => {
     };
     const config: any = { get: (key: string) => ({ PUBLIC_WEB_URL: 'https://painel.exemplo/', SUPPORT_EMAIL: 'suporte@exemplo' } as any)[key] };
     const access: any = { invalidate: jest.fn(), enforcement: jest.fn().mockReturnValue(opts.enforcement ?? 'log') };
-    const email: any = { trySend: jest.fn().mockResolvedValue(false) };
+    const email: any = { trySend: jest.fn().mockResolvedValue(opts.emailDelivered ?? true) };
     const notifications: any = { notifyUsers: jest.fn().mockResolvedValue(undefined) };
     const service = new PlanLifecycleService(prisma, config, access, email, notifications);
     return { service, prisma, tx, email, notifications, access, claimed };
@@ -352,8 +358,8 @@ describe('PlanLifecycleService', () => {
         expiringRow('c1', 1, { billingAccount: { status: 'ACTIVE' } }),
         expiringRow('c2', 30),
         expiringRow('c3', null),
-        // Checkout em aberto, mas a janela de 7 dias já fechou
-        expiringRow('c4', 8, { billingAccount: { status: 'PENDING' } }),
+        // Checkout em aberto, mas a janela de 7 dias e a carência (15 dias) já fecharam
+        expiringRow('c4', 16, { billingAccount: { status: 'PENDING' } }),
       ],
     });
     expect(await ctx.service.expireTrials(now)).toBe(4);
@@ -372,6 +378,30 @@ describe('PlanLifecycleService', () => {
     const result = await later.service.execute(now);
     expect(result).toMatchObject({ notices: 1, expiredTrials: 1 });
     expect(later.prisma.planNotice.create.mock.calls[0][0].data.kind).toBe('TRIAL_ENDED');
+  });
+
+  it('BPLA-03: checkout PENDING continua no teste durante a carência do pagamento compensando', async () => {
+    const ctx = setup({ expiring: [expiringRow('c1', 8, { billingAccount: { status: 'PENDING' } })] });
+    expect(await ctx.service.expireTrials(now)).toBe(0);
+    expect(ctx.tx.communityPlan.updateMany).not.toHaveBeenCalled();
+  });
+
+  it('BCON-09: sem canal que entregue (sem SMTP e nenhum admin com o app), desfaz a marca e tenta amanhã', async () => {
+    const ctx = setup({ plans: [planRow('c1', 'Matriz', 3)], emailDelivered: false });
+    expect(await ctx.service.sendNotices(now)).toEqual({ notices: 0, messages: 0 });
+    expect(ctx.prisma.planNotice.deleteMany).toHaveBeenCalledTimes(1);
+    expect(ctx.claimed.size).toBe(0);
+    expect(ctx.notifications.notifyUsers).not.toHaveBeenCalled();
+
+    // Admin com o app (token de push): o aviso vale mesmo sem e-mail
+    const withApp = setup({
+      plans: [planRow('c1', 'Matriz', 3)],
+      emailDelivered: false,
+      admins: [{ id: 'a1', email: null, pushToken: 'ExponentPushToken[x]' }],
+    });
+    expect(await withApp.service.sendNotices(now)).toEqual({ notices: 1, messages: 1 });
+    expect(withApp.prisma.planNotice.deleteMany).not.toHaveBeenCalled();
+    expect(withApp.notifications.notifyUsers).toHaveBeenCalledTimes(1);
   });
 
   it('régua: o texto só afirma "ficaram indisponíveis" com PLAN_ENFORCEMENT=on', async () => {
@@ -407,8 +437,8 @@ describe('PlanLifecycleService', () => {
       'o teste termina em 3 dias',
       expect.stringContaining('Capela, Matriz'),
       expect.objectContaining({ kind: 'PLAN_NOTICE', notice: 'TRIAL_D3', url: '/admin/meu-plano' }),
-      // S2: o e-mail já saiu acima — a notificação não manda outro (nem SMS)
-      { skipFallback: true },
+      // S2: o e-mail já saiu acima — a notificação não manda outro (nem SMS); essencial (LGPD-08)
+      { skipFallback: true, essential: true },
     );
     // Um e-mail por endereço e por aviso: admin + cobrança de p1, admin + cobrança de p2
     const p1Admin = ctx.email.trySend.mock.calls.filter((c: any[]) => c[0] === 'padre@paroquia.org' && c[1].includes('3 dias'));

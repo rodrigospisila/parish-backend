@@ -9,6 +9,7 @@ import { civilDayOrNull, todayCivil } from '../catechesis/civil-date';
 import { PlanAccessService } from '../plans/plan-access.service';
 import { planMark } from '../../common/plan-list';
 import { NotificationsService } from '../notifications/notifications.service';
+import { UpdateRoomDto } from './dto/update-room.dto';
 
 /** Status que contam como "sala ocupada" no horário. */
 const ACTIVE_RESERVATION: ReservationStatus[] = [ReservationStatus.PENDING, ReservationStatus.APPROVED];
@@ -64,6 +65,67 @@ export class RoomsService {
     });
   }
 
+  /** Sala ativa do escopo de gestão de quem pede (404 / 403). */
+  private async loadManagedRoom(id: string, user: CurrentUser) {
+    if (!this.canManage(user.role)) throw new ForbiddenException('Sem permissão');
+    const room = await this.prisma.room.findFirst({ where: { id, deletedAt: null } });
+    if (!room) throw new NotFoundException('Sala não encontrada');
+    const inScope = await this.hierarchyService.isCommunityInScope(user, room.communityId);
+    if (!inScope) throw new ForbiddenException('Sala fora do seu escopo');
+    return room;
+  }
+
+  /** Corrige nome, capacidade ou recursos do espaço (antes não havia como). */
+  async updateRoom(id: string, dto: UpdateRoomDto, user: CurrentUser) {
+    const room = await this.loadManagedRoom(id, user);
+    const data: { name?: string; capacity?: number | null; resources?: string | null } = {};
+    if (dto.name !== undefined) {
+      const name = String(dto.name).trim().slice(0, 120);
+      if (!name) throw new BadRequestException('Informe o nome do espaço');
+      data.name = name;
+    }
+    if (dto.capacity !== undefined) data.capacity = dto.capacity;
+    if (dto.resources !== undefined) data.resources = dto.resources?.trim().slice(0, 500) || null;
+
+    const updated = await this.prisma.room.update({ where: { id }, data });
+    await this.auditService.log({
+      actor: { id: user.id, email: user.email, role: user.role },
+      action: 'UPDATE',
+      entity: 'Room',
+      entityId: id,
+      before: { name: room.name, capacity: room.capacity, resources: room.resources },
+      after: { name: updated.name, capacity: updated.capacity, resources: updated.resources },
+      metadata: { communityId: room.communityId },
+    });
+    return updated;
+  }
+
+  /**
+   * Desativa o espaço (exclusão lógica): some da lista e não aceita reserva.
+   * Com reserva futura ativa, recusa — quem pediu precisa saber do cancelamento.
+   */
+  async removeRoom(id: string, user: CurrentUser) {
+    const room = await this.loadManagedRoom(id, user);
+    const upcoming = await this.prisma.roomReservation.count({
+      where: { roomId: id, status: { in: ACTIVE_RESERVATION }, endTime: { gt: new Date() } },
+    });
+    if (upcoming > 0) {
+      throw new ConflictException(
+        `Este espaço tem ${upcoming} reserva(s) futura(s). Cancele ou recuse essas reservas antes de desativá-lo.`,
+      );
+    }
+    const removed = await this.prisma.room.update({ where: { id }, data: { deletedAt: new Date() } });
+    await this.auditService.log({
+      actor: { id: user.id, email: user.email, role: user.role },
+      action: 'SOFT_DELETE',
+      entity: 'Room',
+      entityId: id,
+      before: { name: room.name, capacity: room.capacity, resources: room.resources },
+      metadata: { communityId: room.communityId },
+    });
+    return removed;
+  }
+
   async listRooms(user: CurrentUser, communityId?: string) {
     const where: any = { deletedAt: null };
     if (communityId) {
@@ -78,7 +140,11 @@ export class RoomsService {
       if (!scope) return [];
       if (Object.keys(scope).length) where.community = scope;
     }
-    const rooms = await this.prisma.room.findMany({ where, orderBy: { name: 'asc' } });
+    const rooms = await this.prisma.room.findMany({
+      where,
+      include: { community: { select: { id: true, name: true } } },
+      orderBy: { name: 'asc' },
+    });
     // Sala de comunidade sem o plano vem com o cadeado (M35)
     return planMark(this.planAccess, user, rooms, (room) => room.communityId);
   }
@@ -348,19 +414,70 @@ export class RoomsService {
     // Voltar a ocupar a sala (aprovar, ou reabrir como PENDING uma recusada/
     // cancelada) revalida o conflito com a sala travada — reabrir sem checar
     // deixava duas reservas ativas no mesmo horário
-    if (ACTIVE_RESERVATION.includes(status)) {
-      return this.prisma.$transaction(async (tx) => {
-        await this.lockRoom(tx, reservation.roomId);
-        const conflict = await this.hasConflict(reservation.roomId, reservation.startTime, reservation.endTime, id, tx);
-        if (conflict) {
-          throw new ConflictException(
-            status === ReservationStatus.APPROVED ? 'Conflito de horário ao aprovar' : 'Conflito de horário ao reabrir a reserva',
-          );
-        }
-        return tx.roomReservation.update({ where: { id }, data: { status } });
-      });
+    const updated = ACTIVE_RESERVATION.includes(status)
+      ? await this.prisma.$transaction(async (tx) => {
+          await this.lockRoom(tx, reservation.roomId);
+          const conflict = await this.hasConflict(reservation.roomId, reservation.startTime, reservation.endTime, id, tx);
+          if (conflict) {
+            throw new ConflictException(
+              status === ReservationStatus.APPROVED ? 'Conflito de horário ao aprovar' : 'Conflito de horário ao reabrir a reserva',
+            );
+          }
+          return tx.roomReservation.update({ where: { id }, data: { status } });
+        })
+      : await this.prisma.roomReservation.update({ where: { id }, data: { status } });
+
+    // Quem aprovou/recusou fica registrado; quem pediu fica sabendo da decisão
+    await this.auditService.log({
+      actor: { id: user.id, email: user.email, role: user.role },
+      action: 'UPDATE',
+      entity: 'RoomReservation',
+      entityId: id,
+      before: { status: reservation.status },
+      after: { status },
+      metadata: { communityId: reservation.room.communityId, roomId: reservation.roomId },
+    });
+    if (status !== reservation.status) {
+      await this.notifyRequesterOfDecision(reservation, status, user);
     }
-    return this.prisma.roomReservation.update({ where: { id }, data: { status } });
+    return updated;
+  }
+
+  /** Avisa quem pediu a reserva quando a coordenação aprova, recusa ou cancela. Best-effort. */
+  private async notifyRequesterOfDecision(
+    reservation: { id: string; title: string; startTime: Date; requesterUserId: string | null; room: { id: string; name: string } },
+    status: ReservationStatus,
+    user: CurrentUser,
+  ) {
+    const verb: Partial<Record<ReservationStatus, string>> = {
+      [ReservationStatus.APPROVED]: 'aprovada',
+      [ReservationStatus.REJECTED]: 'recusada',
+      [ReservationStatus.CANCELLED]: 'cancelada',
+    };
+    const label = verb[status];
+    if (!this.notificationsService || !label || !reservation.requesterUserId || reservation.requesterUserId === user.id) {
+      return;
+    }
+    try {
+      const when = reservation.startTime.toLocaleString('pt-BR', {
+        timeZone: 'America/Sao_Paulo',
+        day: '2-digit',
+        month: '2-digit',
+        hour: '2-digit',
+        minute: '2-digit',
+      });
+      await this.notificationsService.notifyUsers(
+        [reservation.requesterUserId],
+        NotificationType.TEAM_BROADCAST,
+        `Reserva ${label} — ${reservation.room.name}`,
+        `"${reservation.title}" em ${when}.`,
+        { kind: 'room-reservation', roomId: reservation.room.id, reservationId: reservation.id, status },
+        // Aviso operacional: push → e-mail, sem SMS cobrado
+        { bulk: true },
+      );
+    } catch {
+      // sem aviso, a decisão continua visível em Reserva de Espaços
+    }
   }
 
   async weeklyAgenda(roomId: string, from: string, user: CurrentUser) {

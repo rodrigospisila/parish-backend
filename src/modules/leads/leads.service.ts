@@ -1,7 +1,8 @@
-import { BadRequestException, Injectable, Logger, NotFoundException } from '@nestjs/common';
+import { BadRequestException, Injectable, Logger, NotFoundException, Optional } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { LeadStatus, NotificationType, Prisma, UserRole } from '@prisma/client';
 import { PrismaService } from '../../database/prisma.service';
+import { AuditService } from '../../common/audit.service';
 import { NotificationsService } from '../notifications/notifications.service';
 import { EmailService } from '../messaging/email.service';
 import { CreateLeadDto } from './dto/create-lead.dto';
@@ -16,6 +17,8 @@ import { PUBLIC_LEAD_SOURCES } from './dto/create-lead.dto';
  */
 export const LEAD_SPAM_WINDOW_MINUTES = 10;
 export const LEADS_PAGE_MAX = 200;
+/** O que fica no lugar do nome depois de apagar os dados do contato (LGPD). */
+export const LEAD_REMOVED_NAME = 'Dados removidos';
 
 /** Id do banco (cuid/cuid2 ou uuid). */
 const ID_FORMAT = /^(?:[a-z0-9]{20,40}|[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$/i;
@@ -64,6 +67,8 @@ export class LeadsService {
     private readonly notifications: NotificationsService,
     private readonly email: EmailService,
     private readonly config: ConfigService,
+    // Global (CommonModule); opcional para as specs antigas
+    @Optional() private readonly audit?: AuditService,
   ) {}
 
   /**
@@ -111,7 +116,7 @@ export class LeadsService {
 
     const lead = await this.prisma.lead.create({
       data: { ...data, source: dto.source ?? 'SITE', status: LeadStatus.NEW, consentAt: new Date() },
-      select: { id: true, name: true, parishName: true, city: true, state: true },
+      select: { id: true, source: true, name: true, parishName: true, city: true, state: true },
     });
 
     // Aviso ao SYSTEM_ADMIN depois da resposta (best-effort, nunca falha o pedido)
@@ -124,9 +129,16 @@ export class LeadsService {
    * ativos e e-mail best-effort para a caixa de SUPPORT_EMAIL (se definida e
    * com SMTP configurado). Também usado por outros fluxos que criem Lead.
    */
-  async notifyNewLead(lead: { id: string; name: string; parishName?: string | null; city?: string | null; state?: string | null }) {
+  async notifyNewLead(lead: {
+    id: string;
+    source?: string | null;
+    name: string;
+    parishName?: string | null;
+    city?: string | null;
+    state?: string | null;
+  }) {
     const where = [lead.parishName, [lead.city, lead.state].filter(Boolean).join('/')].filter(Boolean).join(' — ');
-    const title = 'Novo contato comercial';
+    const title = lead.source === 'PLAN_REQUEST' ? 'Pedido de contratação do plano' : 'Novo contato comercial';
     const body = `${lead.name}${where ? ` · ${where}` : ''}`.slice(0, 200);
 
     const admins = await this.prisma.user.findMany({
@@ -217,6 +229,29 @@ export class LeadsService {
     if (dto.notes !== undefined) data.notes = typeof dto.notes === 'string' ? dto.notes.trim().slice(0, 4000) || null : null;
     if (!Object.keys(data).length) throw new BadRequestException('Nada para alterar');
     return this.prisma.lead.update({ where: { id }, data, select: LEAD_SELECT });
+  }
+
+  /**
+   * DELETE /platform/leads/:id — apaga os dados pessoais do contato (LGPD art.
+   * 18, VI). Anonimiza, não exclui: origem, status, paróquia/cidade e datas
+   * ficam para os números do funil. Repetir é inofensivo.
+   */
+  async anonymize(id: string, actor: { id: string; email?: string; role?: string }) {
+    const lead = await this.prisma.lead.findUnique({ where: { id }, select: { id: true, source: true, status: true } });
+    if (!lead) throw new NotFoundException('Contato não encontrado');
+    await this.prisma.lead.update({
+      where: { id },
+      data: { name: LEAD_REMOVED_NAME, email: null, phone: null, role: null, message: null, notes: null },
+      select: { id: true },
+    });
+    await this.audit?.log({
+      actor: { id: actor.id, email: actor.email, role: actor.role },
+      action: 'ANONYMIZE',
+      entity: 'Lead',
+      entityId: id,
+      metadata: { source: lead.source, status: lead.status },
+    });
+    return { anonymized: true };
   }
 
   /**

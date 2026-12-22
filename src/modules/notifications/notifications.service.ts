@@ -1,5 +1,5 @@
 import { Injectable, Logger } from '@nestjs/common';
-import { NotificationType } from '@prisma/client';
+import { NotificationType, UserRole } from '@prisma/client';
 import { PrismaService } from '../../database/prisma.service';
 import { buildOutboxData } from './push-outbox.data';
 import { MessagingService } from '../messaging/messaging.service';
@@ -16,14 +16,47 @@ import { isOptOutable } from '../consents/consent.constants';
  * token) nem depois (push que falhou de vez, no worker). Para fluxos que já
  * mandam o próprio e-mail ao mesmo destinatário (régua de planos, alertas da
  * plataforma): sem isto o admin recebia o aviso duas vezes por e-mail (S2).
+ *
+ * `essential`: aviso operacional ou de segurança que o opt-out de
+ * comunicações (LGPD) não corta — aparelho novo na conta, plano/cobrança aos
+ * administradores, falta/termo/documento da catequese à família. Use só nesses
+ * casos; comunicado e campanha nunca são essenciais.
  */
 export interface NotifyOptions {
   bulk?: boolean;
   skipFallback?: boolean;
+  essential?: boolean;
 }
+
+/** Sistemas de aparelho aceitos no registro do token de push. */
+const PUSH_PLATFORMS = new Set(['ios', 'android']);
+
+/**
+ * Push de dízimo para iPhone: desligado por padrão, porque o app esconde o
+ * dízimo no iOS nesta submissão à App Store (TITHE_HIDDEN no app). O aviso
+ * continua gravado e segue por e-mail/SMS. `TITHE_PUSH_IOS=on` religa.
+ */
+const tithePushToIos = () => (process.env.TITHE_PUSH_IOS ?? '').trim().toLowerCase() === 'on';
 
 /** Destinatários processados ao mesmo tempo em notifyUsers. */
 export const NOTIFY_USERS_CONCURRENCY = 10;
+
+/**
+ * Acima deste número de destinatários, notifyUsers trata como difusão (`bulk`,
+ * sem SMS pago — B8) o aviso de um tipo de DIFUSÃO quando quem chama não disse
+ * nada. Aviso operacional (escala cancelada, encontro remarcado, taxa da turma)
+ * nunca entra nesse corte: o responsável sem app depende do SMS. Quem precisa
+ * do SMS numa difusão maior passa `bulk: false` de propósito.
+ */
+export const NOTIFY_BULK_MIN_RECIPIENTS = 5;
+
+/** Tipos de difusão a que o corte implícito de SMS (NOTIFY_BULK_MIN_RECIPIENTS) se aplica. */
+const BROADCAST_TYPES = new Set<NotificationType>([
+  NotificationType.NEWS,
+  NotificationType.TEAM_BROADCAST,
+  NotificationType.PRAYER_REQUEST,
+  NotificationType.CLERGY_MESSAGE,
+]);
 
 @Injectable()
 export class NotificationsService {
@@ -41,8 +74,10 @@ export class NotificationsService {
    * Um aparelho = uma conta (M42): o mesmo token sai de qualquer outra conta
    * — senão, em celular compartilhado, os avisos da conta anterior (catequese
    * dos filhos, dízimo) continuariam chegando a quem entrou depois.
+   * `platform` ('ios' | 'android') vem do app novo; o app 1.2.0 não manda
+   * (fica null e o push segue como sempre).
    */
-  async registerPushToken(userId: string, pushToken: string | null) {
+  async registerPushToken(userId: string, pushToken: string | null, platform?: unknown) {
     const token = typeof pushToken === 'string' && pushToken.trim() ? pushToken.trim() : null;
     if (token) {
       await this.prisma.user.updateMany({
@@ -50,11 +85,13 @@ export class NotificationsService {
         data: { pushToken: null, pushTokenUpdatedAt: new Date() },
       });
     }
+    const pushPlatform = typeof platform === 'string' && PUSH_PLATFORMS.has(platform.trim().toLowerCase()) ? platform.trim().toLowerCase() : null;
     await this.prisma.user.update({
       where: { id: userId },
       data: {
         pushToken: token,
         pushTokenUpdatedAt: new Date(),
+        pushPlatform: token ? pushPlatform : null,
       },
     });
   }
@@ -74,8 +111,9 @@ export class NotificationsService {
   ) {
     try {
       // Opt-out LGPD: notificações não essenciais respeitam o consentimento
-      // de comunicações do titular. Essenciais (escala/segurança) sempre passam.
-      if (isOptOutable(type)) {
+      // de comunicações do titular. Essenciais (escala/dízimo pelo tipo, ou
+      // marcadas com `essential`) sempre passam.
+      if (isOptOutable(type) && !options.essential) {
         const allowed = await this.consentsService.allowsNonEssentialComms(userId);
         if (!allowed) {
           this.logger.log(`Notificação ${type} suprimida por opt-out do usuário ${userId}`);
@@ -87,6 +125,8 @@ export class NotificationsService {
         where: { id: userId },
         select: {
           pushToken: true,
+          pushPlatform: true,
+          role: true,
           phone: true,
           email: true,
           member: {
@@ -107,15 +147,20 @@ export class NotificationsService {
           title,
           body,
           data: data ? JSON.parse(JSON.stringify(data)) : undefined,
+          // Coluna indexada para o histórico de avisos da turma (catequese)
+          classId: typeof data?.classId === 'string' ? data.classId : undefined,
         },
       });
+
+      // Dízimo escondido no iOS (loja): sem push para iPhone; segue e-mail/SMS
+      const pushAllowed = !(type === NotificationType.TITHE && user?.pushPlatform === 'ios' && !tithePushToIos());
 
       // Cadeia de entrega: push → e-mail → SMS (o primeiro que funcionar encerra);
       // aviso em massa (`bulk`) não chega ao SMS.
       // O push NÃO sai daqui (eng-qualidade-02): vai para a outbox e o worker
       // (PushOutboxService) envia em lote, marca isSent e, se o push falhar de
       // vez, segue a cadeia (e-mail → SMS) pelo deliverFallback.
-      if (user?.pushToken) {
+      if (user?.pushToken && pushAllowed) {
         const queued = await this.prisma.notificationOutbox
           .create({
             data: {
@@ -160,6 +205,7 @@ export class NotificationsService {
     user: {
       email?: string | null;
       phone?: string | null;
+      role?: UserRole | null;
       member?: { phone: string | null; community: { smsEnabled: boolean } } | null;
     },
     title: string,
@@ -172,7 +218,7 @@ export class NotificationsService {
     }
     if (!sent && !options.bulk) {
       // Fallback SMS: comunidade com smsEnabled e Twilio configurado
-      sent = await this.trySmsFallback({ phone: user.phone ?? null, member: user.member ?? null }, title, body);
+      sent = await this.trySmsFallback({ phone: user.phone ?? null, role: user.role ?? null, member: user.member ?? null }, title, body);
     }
     return sent;
   }
@@ -196,6 +242,7 @@ export class NotificationsService {
         select: {
           phone: true,
           email: true,
+          role: true,
           member: { select: { phone: true, community: { select: { smsEnabled: true } } } },
         },
       });
@@ -217,20 +264,25 @@ export class NotificationsService {
   /**
    * Fallback por SMS para usuários sem push token (membro sem smartphone/app).
    * Só envia quando a comunidade do membro habilitou SMS (controle de custo).
+   * A plataforma (SYSTEM_ADMIN) não depende de comunidade: o aviso de
+   * reivindicação/lead/cobrança precisa chegar ao dono mesmo sem app e sem
+   * SMTP (JORN-10); o custo é da plataforma e esses avisos já são espaçados.
    */
   private async trySmsFallback(
     user: {
       phone: string | null;
+      role?: UserRole | null;
       member: { phone: string | null; community: { smsEnabled: boolean } } | null;
     },
     title: string,
     body: string,
   ): Promise<boolean> {
-    if (!user.member?.community.smsEnabled || !this.messagingService.smsConfigured) {
+    const platformAdmin = user.role === UserRole.SYSTEM_ADMIN;
+    if ((!platformAdmin && !user.member?.community.smsEnabled) || !this.messagingService.smsConfigured) {
       return false;
     }
 
-    const rawPhone = user.phone || user.member.phone;
+    const rawPhone = user.phone || user.member?.phone;
     if (!rawPhone) {
       return false;
     }
@@ -256,9 +308,13 @@ export class NotificationsService {
     // fiéis não abre milhares de consultas ao mesmo tempo (pool do Prisma).
     // Cada notifyUser só grava (o push vai para a outbox), então o lote anda rápido.
     const uniqueUserIds = [...new Set(userIds)];
+    const effective: NotifyOptions = {
+      ...options,
+      bulk: options.bulk ?? (BROADCAST_TYPES.has(type) && uniqueUserIds.length > NOTIFY_BULK_MIN_RECIPIENTS),
+    };
     for (let index = 0; index < uniqueUserIds.length; index += NOTIFY_USERS_CONCURRENCY) {
       const chunk = uniqueUserIds.slice(index, index + NOTIFY_USERS_CONCURRENCY);
-      await Promise.all(chunk.map((userId) => this.notifyUser(userId, type, title, body, data, options)));
+      await Promise.all(chunk.map((userId) => this.notifyUser(userId, type, title, body, data, effective)));
     }
   }
 

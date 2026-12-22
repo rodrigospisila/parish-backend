@@ -114,10 +114,12 @@ describe('TitheExpiryService — trava dos crons (M45)', () => {
       $transaction: jest.fn(async (fn: any) => fn({ $queryRaw: jest.fn().mockResolvedValue([{ locked: false }]) })),
     };
     const tithe: any = { expireGatewayIntents: jest.fn(), failExpiredAuthorizations: jest.fn(), reprocessFailedWebhooks: jest.fn() };
-    const service = new TitheExpiryService(prisma, tithe);
+    const guests: any = { expireStale: jest.fn().mockResolvedValue(0) };
+    const service = new TitheExpiryService(prisma, tithe, guests);
     await service.handleCron();
     await service.retryWebhooks();
     expect(prisma.titheIntent.updateMany).not.toHaveBeenCalled();
+    expect(guests.expireStale).not.toHaveBeenCalled();
     expect(tithe.reprocessFailedWebhooks).not.toHaveBeenCalled();
 
     prisma.$transaction.mockImplementation(async (fn: any) => fn({ $queryRaw: jest.fn().mockResolvedValue([{ locked: true }]) }));
@@ -127,6 +129,7 @@ describe('TitheExpiryService — trava dos crons (M45)', () => {
     await service.handleCron();
     await service.retryWebhooks();
     expect(prisma.titheIntent.updateMany).toHaveBeenCalledTimes(1);
+    expect(guests.expireStale).toHaveBeenCalledTimes(1);
     expect(tithe.reprocessFailedWebhooks).toHaveBeenCalledTimes(1);
   });
 });

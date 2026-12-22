@@ -1,4 +1,11 @@
-import { Injectable, NotFoundException, ForbiddenException, Logger, Optional } from '@nestjs/common';
+import {
+  BadRequestException,
+  Injectable,
+  NotFoundException,
+  ForbiddenException,
+  Logger,
+  Optional,
+} from '@nestjs/common';
 import { NotificationType, UserRole } from '@prisma/client';
 import { PrismaService } from '../../database/prisma.service';
 import { CreateNewsDto } from './dto/create-news.dto';
@@ -9,6 +16,26 @@ import { PlanAccessService } from '../plans/plan-access.service';
 
 /** As leituras de avisos são públicas (sem login): o plano é conferido como um visitante. */
 const PUBLIC_READER = { role: UserRole.FAITHFUL } as const;
+
+/** Teto das listas públicas (antes, sem comunidade e sem take, saíam os avisos do país inteiro). */
+export const NEWS_LIST_MAX = 100;
+export const NEWS_RECENT_DEFAULT = 10;
+export const NEWS_RECENT_MAX = 50;
+
+/** Leitura pública é sempre de uma comunidade (como a agenda fixa). */
+function requireCommunityId(communityId?: string): string {
+  const id = typeof communityId === 'string' ? communityId.trim() : '';
+  if (!id) {
+    throw new BadRequestException('Informe a comunidade (communityId)');
+  }
+  return id;
+}
+
+/** `?limit` de /news/recent: padrão 10, máximo 50; inválido cai no padrão. */
+function clampRecentLimit(limit?: number): number {
+  if (limit == null || !Number.isFinite(limit) || limit < 1) return NEWS_RECENT_DEFAULT;
+  return Math.min(Math.floor(limit), NEWS_RECENT_MAX);
+}
 
 @Injectable()
 export class NewsService {
@@ -121,15 +148,13 @@ export class NewsService {
       news.isUrgent ? 'Aviso urgente' : 'Novo comunicado',
       news.title,
       { newsId: news.id },
+      // Difusão: quem não tem o app não recebe SMS pago por comunicado (regra B8)
+      { bulk: true },
     );
   }
 
   async findAll(communityId?: string, category?: string, isUrgent?: boolean) {
-    const where: any = {};
-
-    if (communityId) {
-      where.communityId = communityId;
-    }
+    const where: any = { communityId: requireCommunityId(communityId) };
 
     if (category) {
       where.category = category;
@@ -156,6 +181,7 @@ export class NewsService {
         { isUrgent: 'desc' },
         { publishedAt: 'desc' },
       ],
+      take: NEWS_LIST_MAX,
     });
   }
 
@@ -251,12 +277,8 @@ export class NewsService {
   }
 
   // Obter notícias recentes
-  async findRecent(communityId?: string, limit: number = 10) {
-    const where: any = {};
-
-    if (communityId) {
-      where.communityId = communityId;
-    }
+  async findRecent(communityId?: string, limit?: number) {
+    const where: any = { communityId: requireCommunityId(communityId) };
 
     const planned = await this.planWhere(where);
     if (!planned) return [];
@@ -274,17 +296,13 @@ export class NewsService {
       orderBy: {
         publishedAt: 'desc',
       },
-      take: limit,
+      take: clampRecentLimit(limit),
     });
   }
 
   // Obter avisos urgentes
   async findUrgent(communityId?: string) {
-    const where: any = { isUrgent: true };
-
-    if (communityId) {
-      where.communityId = communityId;
-    }
+    const where: any = { isUrgent: true, communityId: requireCommunityId(communityId) };
 
     const planned = await this.planWhere(where);
     if (!planned) return [];
@@ -302,6 +320,7 @@ export class NewsService {
       orderBy: {
         publishedAt: 'desc',
       },
+      take: NEWS_LIST_MAX,
     });
   }
 }
