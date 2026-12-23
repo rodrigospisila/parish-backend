@@ -1,4 +1,4 @@
-import { BadRequestException, ForbiddenException, ServiceUnavailableException, UnauthorizedException } from '@nestjs/common';
+import { BadRequestException, ConflictException, ForbiddenException, ServiceUnavailableException, UnauthorizedException } from '@nestjs/common';
 import { createHmac } from 'crypto';
 import * as bcrypt from 'bcrypt';
 import { UserRole } from '@prisma/client';
@@ -181,6 +181,8 @@ describe('OtpService — código com hash, contador atômico e uso único (B13/B
         findFirst: jest.fn(),
         updateMany: jest.fn().mockResolvedValue({ count: 1 }),
       },
+      // Busca por dígitos (cadastro antigo com o telefone formatado)
+      $queryRaw: jest.fn().mockResolvedValue([]),
     };
     const messaging = {
       normalizePhone: (raw: string) => MessagingService.prototype.normalizePhone.call(null, raw),
@@ -207,6 +209,14 @@ describe('OtpService — código com hash, contador atômico e uso único (B13/B
     messaging.sendSms.mockRejectedValue(new ServiceUnavailableException());
     await expect(service.sendOtp(phone)).rejects.toBeInstanceOf(ServiceUnavailableException);
     expect(prisma.phoneOtp.deleteMany).toHaveBeenLastCalledWith({ where: { phone } });
+  });
+
+  it('celular de cadastro antigo gravado formatado (mesmos dígitos): 409 sem gastar SMS', async () => {
+    const { service, prisma, messaging } = build();
+    prisma.$queryRaw.mockResolvedValue([{ id: 'antiga' }]);
+    await expect(service.sendOtp(phone)).rejects.toBeInstanceOf(ConflictException);
+    expect(messaging.sendSms).not.toHaveBeenCalled();
+    expect(prisma.phoneOtp.create).not.toHaveBeenCalled();
   });
 
   it('código certo: incrementa de forma atômica, apaga as linhas do telefone e emite o token', async () => {
@@ -329,6 +339,17 @@ describe('SessionSecurityService.assertRecentAuth — ativar o 2FA (M5)', () => 
     expect(error.getStatus()).toBe(429);
     // de outro IP o titular continua conferindo normalmente
     await expect(service.assertPassword('u1', 'SenhaCerta@1', { ip: '8.8.8.8' })).resolves.toBeUndefined();
+  });
+
+  it('BAUT-15: desativar o 2FA confere a senha no freio da conta, antes do código', async () => {
+    const service = build(hash);
+    (service as any).prisma.user.findUnique.mockResolvedValue({ password: hash, email: 'a@b.com', twoFactorEnabled: true });
+    const attempts = { assertCanTry: jest.fn(), recordFailure: jest.fn(), recordSuccess: jest.fn() };
+    (service as any).loginAttempts = attempts;
+    const verifySecondFactor = jest.spyOn(service, 'verifySecondFactor').mockResolvedValue(false);
+    await expect(service.disable('u1', 'errada', '123456', { ip: '1.2.3.4' })).rejects.toThrow('Senha atual incorreta');
+    expect(attempts.recordFailure).toHaveBeenCalledWith('email:a@b.com', '1.2.3.4');
+    expect(verifySecondFactor).not.toHaveBeenCalled();
   });
 });
 

@@ -78,9 +78,34 @@ function later(a: Date | null, b: Date): Date {
   return a && a.getTime() > b.getTime() ? a : b;
 }
 
+/** Nomes da tela Plataforma > Planos, para as mensagens de erro saírem sem código interno. */
+const ACTION_LABEL: Record<PlanAction | SystemPlanAction, string> = {
+  START_TRIAL: 'Iniciar teste',
+  ACTIVATE: 'Ativar',
+  SUSPEND: 'Suspender',
+  REACTIVATE: 'Reativar',
+  CANCEL: 'Cancelar',
+  SET_FREE: 'Voltar ao grátis',
+  EXTEND: 'Estender',
+  MARK_PAST_DUE: 'Marcar em atraso',
+  EXPIRE_TRIAL: 'Encerrar teste',
+};
+
+const STATUS_LABEL: Record<CommunityPlanStatus, string> = {
+  FREE: 'grátis',
+  TRIAL: 'em teste',
+  ACTIVE: 'ativo',
+  PAST_DUE: 'em atraso',
+  SUSPENDED: 'suspenso',
+  CANCELED: 'cancelado',
+};
+
 function requireFrom(action: PlanAction | SystemPlanAction, from: CommunityPlanStatus, allowed: CommunityPlanStatus[]) {
   if (!allowed.includes(from)) {
-    throw new BadRequestException(`${action} não se aplica a um plano ${from} (aceito: ${allowed.join(', ')})`);
+    throw new BadRequestException(
+      `"${ACTION_LABEL[action]}" não vale para um plano ${STATUS_LABEL[from]} ` +
+        `(só para plano ${allowed.map((status) => STATUS_LABEL[status]).join(', ')})`,
+    );
   }
 }
 
@@ -116,7 +141,7 @@ export function planTransition(
 
     case 'ACTIVATE': {
       if (!tier || !input.billingCycle) {
-        throw new BadRequestException('ACTIVATE exige tierKey e billingCycle');
+        throw new BadRequestException('Para ativar, escolha a faixa e o ciclo de cobrança (mensal ou anual)');
       }
       if (!tier.isActive) throw new BadRequestException(`A faixa ${tier.key} está inativa`);
       const cycle = input.billingCycle;
@@ -147,7 +172,11 @@ export function planTransition(
       const useTier = tier ?? current?.tier ?? null;
       const cycle = input.billingCycle ?? current?.billingCycle ?? null;
       if (!useTier || !cycle) {
-        throw new BadRequestException('REACTIVATE precisa de faixa e ciclo (informe tierKey e billingCycle)');
+        // Ex.: teste pedido pela paróquia (nasce sem faixa nem ciclo) e depois suspenso
+        throw new BadRequestException(
+          'Este plano não tem faixa nem ciclo de cobrança gravados. Escolha a faixa e o ciclo para reativar, ' +
+            'ou use "Voltar ao grátis" e depois "Iniciar teste" ou "Ativar".',
+        );
       }
       // Preço combinado antes vale se a faixa e o ciclo não mudaram
       const keepsPrice = !tier && !input.billingCycle && current?.priceCents != null;
@@ -201,7 +230,9 @@ export function planTransition(
           },
         };
       }
-      throw new BadRequestException(`EXTEND não se aplica a um plano ${from} (aceito: TRIAL, ACTIVE, PAST_DUE)`);
+      throw new BadRequestException(
+        `"${ACTION_LABEL.EXTEND}" não vale para um plano ${STATUS_LABEL[from]} (só para plano em teste, ativo ou em atraso)`,
+      );
     }
 
     case 'MARK_PAST_DUE': {

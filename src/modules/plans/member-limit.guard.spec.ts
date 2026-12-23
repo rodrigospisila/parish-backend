@@ -68,6 +68,17 @@ describe('MemberLimitGuard — limite de membros da faixa (B32)', () => {
     expect(warn.mock.calls[0][0]).toContain('limite=300');
   });
 
+  it('BCAD-11 — importação (rows[]) no teto: não bloqueia (prévia e só-atualizações); o service decide pelo total a criar', async () => {
+    const hits = { record: jest.fn() };
+    guard = new MemberLimitGuard(access, hierarchy as any, hits as any);
+    await expect(
+      guard.canActivate(ctx({ body: { communityId: 'capela', rows: [{ fullName: 'Fulano' }], dryRun: true }, user: coord })),
+    ).resolves.toBe(true);
+    await expect(guard.canActivate(ctx({ body: { communityId: 'capela', rows: [] }, user: coord }))).resolves.toBe(true);
+    // Continua contando para o painel da Plataforma
+    expect(hits.record).toHaveBeenLastCalledWith({ kind: 'PLAN_MEMBER_LIMIT', communityId: 'capela', userId: 'u1', mode: 'on' });
+  });
+
   it('off e SYSTEM_ADMIN: não consulta nada', async () => {
     mode = 'off';
     await expect(guard.canActivate(ctx({ body: { communityId: 'capela' }, user: coord }))).resolves.toBe(true);

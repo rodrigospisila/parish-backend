@@ -166,8 +166,13 @@ describe('CommunitiesService — localização da própria comunidade (contrato 
       });
     });
 
-    it('UF (fuso dos horários): o coordenador não altera — campo ignorado; PARISH_ADMIN ou acima altera', async () => {
-      await service.updateLocation('com-1', { latitude: -25.09, longitude: -50.16, state: 'AC', zipCode: '84010-000' } as any, coordinator);
+    it('UF (fuso dos horários): coordenador com UF diferente → 403 sem gravar (WINI-16); mesma UF é ignorada; PARISH_ADMIN altera', async () => {
+      await expect(
+        service.updateLocation('com-1', { latitude: -25.09, longitude: -50.16, state: 'AC', zipCode: '84010-000' } as any, coordinator),
+      ).rejects.toThrow('só a administração da paróquia pode alterá-lo');
+      expect(prisma.community.update).not.toHaveBeenCalled();
+
+      await service.updateLocation('com-1', { latitude: -25.09, longitude: -50.16, state: 'PR', zipCode: '84010-000' } as any, coordinator);
       expect(prisma.community.update.mock.calls[0][0].data).toEqual({ zipCode: '84010-000' });
       await service.updateLocation('com-1', { latitude: -25.09, longitude: -50.16, state: 'AC' } as any, parishAdmin);
       expect(prisma.community.update.mock.calls[1][0].data).toEqual({ state: 'AC' });

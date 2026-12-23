@@ -1,4 +1,4 @@
-import { Injectable, NotFoundException, ForbiddenException, BadRequestException } from '@nestjs/common';
+import { Injectable, NotFoundException, ForbiddenException, BadRequestException, ConflictException } from '@nestjs/common';
 import { ActionStatus, PlanStatus, UserRole } from '@prisma/client';
 import { PrismaService } from '../../database/prisma.service';
 import { HierarchyService, CurrentUser } from '../../common/hierarchy.service';
@@ -43,10 +43,16 @@ export class PlanningService {
     if (!this.canManagePlan(user.role)) {
       throw new ForbiddenException('Você não tem permissão para criar planos pastorais');
     }
-    if (!user.parishId && user.role !== UserRole.SYSTEM_ADMIN) {
+    const isSystemAdmin = user.role === UserRole.SYSTEM_ADMIN;
+    if (!user.parishId && !isSystemAdmin) {
       throw new BadRequestException('Usuário sem paróquia vinculada');
     }
-    const parishId = user.parishId!;
+    // A plataforma não tem paróquia própria: o plano vai para a paróquia da
+    // comunidade escolhida (antes caía em parishId indefinido → 500)
+    if (isSystemAdmin && !dto.communityId) {
+      throw new BadRequestException('Escolha a comunidade do plano');
+    }
+    let parishId = user.parishId;
     if (dto.communityId) {
       const inScope = await this.hierarchyService.isCommunityInScope(user, dto.communityId);
       if (!inScope) throw new ForbiddenException('Comunidade fora do seu escopo');
@@ -55,13 +61,15 @@ export class PlanningService {
         where: { id: dto.communityId },
         select: { parishId: true },
       });
-      if (!community || community.parishId !== parishId) {
+      if (!community) throw new NotFoundException('Comunidade não encontrada');
+      if (isSystemAdmin) parishId = community.parishId;
+      if (community.parishId !== parishId) {
         throw new ForbiddenException('Comunidade fora da sua paróquia');
       }
     }
 
     const plan = await this.prisma.pastoralPlan.create({
-      data: { title: dto.title, year: dto.year, parishId, communityId: dto.communityId ?? null },
+      data: { title: dto.title, year: dto.year, parishId: parishId!, communityId: dto.communityId ?? null },
     });
     await this.auditService.log({ actor: this.auditActor(user), action: 'CREATE', entity: 'PastoralPlan', entityId: plan.id });
     return plan;
@@ -95,6 +103,30 @@ export class PlanningService {
     return plan;
   }
 
+  /**
+   * Corrigir e excluir (plano, objetivo, meta) é da administração da paróquia
+   * ou da coordenação da comunidade dona do plano. A coordenação de pastoral,
+   * e a de outra comunidade, continuam acrescentando itens e atualizando o
+   * andamento, mas não apagam nem reescrevem o plano dos outros.
+   */
+  private async assertCanEditPlan(plan: { communityId: string | null }, user: CurrentUser) {
+    if (
+      user.role === UserRole.SYSTEM_ADMIN ||
+      user.role === UserRole.DIOCESAN_ADMIN ||
+      user.role === UserRole.PARISH_ADMIN
+    ) {
+      return;
+    }
+    if (
+      user.role === UserRole.COMMUNITY_COORDINATOR &&
+      plan.communityId &&
+      (await this.hierarchyService.isCommunityInScope(user, plan.communityId))
+    ) {
+      return;
+    }
+    throw new ForbiddenException('Só a coordenação da comunidade ou a administração da paróquia altera este plano');
+  }
+
   async getPlan(planId: string, user: CurrentUser) {
     await this.loadPlanInScope(planId, user);
     return this.prisma.pastoralPlan.findUnique({
@@ -118,6 +150,28 @@ export class PlanningService {
     return this.prisma.pastoralPlan.update({ where: { id: planId }, data: { status } });
   }
 
+  /** Corrige título e ano do plano (campo ausente fica como está). */
+  async updatePlan(planId: string, dto: { title?: string; year?: number }, user: CurrentUser) {
+    const before = await this.loadPlanInScope(planId, user);
+    await this.assertCanEditPlan(before, user);
+    const updated = await this.prisma.pastoralPlan.update({
+      where: { id: planId },
+      data: {
+        ...(dto.title != null ? { title: dto.title } : {}),
+        ...(dto.year != null ? { year: dto.year } : {}),
+      },
+    });
+    await this.auditService.log({
+      actor: this.auditActor(user),
+      action: 'UPDATE',
+      entity: 'PastoralPlan',
+      entityId: planId,
+      before: { title: before.title, year: before.year },
+      after: { title: updated.title, year: updated.year },
+    });
+    return updated;
+  }
+
   async addObjective(planId: string, description: string, user: CurrentUser) {
     await this.loadPlanInScope(planId, user);
     const objective = await this.prisma.pastoralObjective.create({ data: { planId, description } });
@@ -137,6 +191,50 @@ export class PlanningService {
     return objective;
   }
 
+  /** Corrige o texto do objetivo. */
+  async updateObjective(objectiveId: string, description: string, user: CurrentUser) {
+    const before = await this.loadObjectiveInScope(objectiveId, user);
+    await this.assertCanEditPlan(before.plan, user);
+    const updated = await this.prisma.pastoralObjective.update({
+      where: { id: objectiveId },
+      data: { description },
+    });
+    await this.auditService.log({
+      actor: this.auditActor(user),
+      action: 'UPDATE',
+      entity: 'PastoralObjective',
+      entityId: objectiveId,
+      before: { description: before.description },
+      after: { description },
+    });
+    return updated;
+  }
+
+  /**
+   * Exclui o objetivo digitado errado. Com ação cadastrada, não: a ação guarda
+   * responsável, prazo e resultados (cancele a ação em vez de apagar o
+   * objetivo). As metas saem junto; atividades vinculadas só perdem o vínculo.
+   */
+  async removeObjective(objectiveId: string, user: CurrentUser) {
+    const objective = await this.loadObjectiveInScope(objectiveId, user);
+    await this.assertCanEditPlan(objective.plan, user);
+    const actions =await this.prisma.pastoralAction.count({ where: { objectiveId } });
+    if (actions > 0) {
+      throw new ConflictException(
+        `Este objetivo tem ${actions} ação(ões) cadastrada(s) e não pode ser excluído. Corrija o texto ou cancele as ações.`,
+      );
+    }
+    await this.prisma.pastoralObjective.delete({ where: { id: objectiveId } });
+    await this.auditService.log({
+      actor: this.auditActor(user),
+      action: 'DELETE',
+      entity: 'PastoralObjective',
+      entityId: objectiveId,
+      before: { planId: objective.planId, description: objective.description },
+    });
+    return { id: objectiveId, deleted: true };
+  }
+
   async addGoal(
     objectiveId: string,
     dto: { description: string; indicator?: string; targetValue?: string },
@@ -153,7 +251,7 @@ export class PlanningService {
     });
   }
 
-  async updateGoalProgress(goalId: string, currentValue: string, user: CurrentUser) {
+  private async loadGoalInScope(goalId: string, user: CurrentUser) {
     const goal = await this.prisma.pastoralGoal.findUnique({
       where: { id: goalId },
       include: { objective: { include: { plan: true } } },
@@ -162,7 +260,60 @@ export class PlanningService {
     if (user.role !== UserRole.SYSTEM_ADMIN && goal.objective.plan.parishId !== user.parishId) {
       throw new ForbiddenException('Meta fora do seu escopo');
     }
+    return goal;
+  }
+
+  async updateGoalProgress(goalId: string, currentValue: string, user: CurrentUser) {
+    await this.loadGoalInScope(goalId, user);
     return this.prisma.pastoralGoal.update({ where: { id: goalId }, data: { currentValue } });
+  }
+
+  /** Corrige descrição, indicador e valor da meta (`null`/vazio apaga os opcionais). */
+  async updateGoal(
+    goalId: string,
+    dto: { description?: string; indicator?: string | null; targetValue?: string | null },
+    user: CurrentUser,
+  ) {
+    const before = await this.loadGoalInScope(goalId, user);
+    await this.assertCanEditPlan(before.objective.plan, user);
+    const optional = (value: string | null | undefined) => (value === undefined ? undefined : value?.trim() || null);
+    const updated = await this.prisma.pastoralGoal.update({
+      where: { id: goalId },
+      data: {
+        ...(dto.description != null ? { description: dto.description } : {}),
+        ...(dto.indicator !== undefined ? { indicator: optional(dto.indicator) } : {}),
+        ...(dto.targetValue !== undefined ? { targetValue: optional(dto.targetValue) } : {}),
+      },
+    });
+    await this.auditService.log({
+      actor: this.auditActor(user),
+      action: 'UPDATE',
+      entity: 'PastoralGoal',
+      entityId: goalId,
+      before: { description: before.description, indicator: before.indicator, targetValue: before.targetValue },
+      after: { description: updated.description, indicator: updated.indicator, targetValue: updated.targetValue },
+    });
+    return updated;
+  }
+
+  async removeGoal(goalId: string, user: CurrentUser) {
+    const goal = await this.loadGoalInScope(goalId, user);
+    await this.assertCanEditPlan(goal.objective.plan, user);
+    await this.prisma.pastoralGoal.delete({ where: { id: goalId } });
+    await this.auditService.log({
+      actor: this.auditActor(user),
+      action: 'DELETE',
+      entity: 'PastoralGoal',
+      entityId: goalId,
+      before: {
+        objectiveId: goal.objectiveId,
+        description: goal.description,
+        indicator: goal.indicator,
+        targetValue: goal.targetValue,
+        currentValue: goal.currentValue,
+      },
+    });
+    return { id: goalId, deleted: true };
   }
 
   async addAction(
@@ -206,16 +357,17 @@ export class PlanningService {
 
   async updateAction(
     actionId: string,
-    dto: { status?: ActionStatus; resultNotes?: string; dueDate?: string; title?: string },
+    dto: { status?: ActionStatus; resultNotes?: string | null; dueDate?: string | null; title?: string },
     user: CurrentUser,
   ) {
     await this.loadActionInScope(actionId, user);
     const updated = await this.prisma.pastoralAction.update({
       where: { id: actionId },
       data: {
-        ...(dto.status !== undefined ? { status: dto.status } : {}),
+        // `null` em campo obrigatório (situação, título) é ignorado, não vira 500
+        ...(dto.status != null ? { status: dto.status } : {}),
         ...(dto.resultNotes !== undefined ? { resultNotes: dto.resultNotes } : {}),
-        ...(dto.title !== undefined ? { title: dto.title } : {}),
+        ...(dto.title != null ? { title: dto.title } : {}),
         ...(dto.dueDate !== undefined ? { dueDate: dueDateOrNull(dto.dueDate) } : {}),
       },
     });

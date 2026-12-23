@@ -1,5 +1,5 @@
 import { Test, TestingModule } from '@nestjs/testing';
-import { BadRequestException, ForbiddenException } from '@nestjs/common';
+import { BadRequestException, ConflictException, ForbiddenException } from '@nestjs/common';
 import { UserRole } from '@prisma/client';
 import { PastoralsService } from './pastorals.service';
 import { JoinRequestsService } from './join-requests.service';
@@ -13,7 +13,7 @@ describe('PastoralsService — escopo e coordenação (C7, C8, A13)', () => {
   let service: PastoralsService;
   let joinRequests: JoinRequestsService;
   let prisma: any;
-  let hierarchy: { canManageCommunity: jest.Mock };
+  let hierarchy: { canManageCommunity: jest.Mock; isCommunityInScope: jest.Mock; getCommunityScopeIds: jest.Mock };
   let notifications: { notifyUsers: jest.Mock };
 
   // Pastoral Catequética da Matriz (paróquia p1, diocese d1)
@@ -54,7 +54,7 @@ describe('PastoralsService — escopo e coordenação (C7, C8, A13)', () => {
         update: jest.fn().mockResolvedValue({ id: 'cp-cat' }),
       },
       community: { findUnique: jest.fn().mockResolvedValue({ id: 'c9', parishId: 'p2' }) },
-      globalPastoral: { findUnique: jest.fn().mockResolvedValue({ id: 'gp-cat' }) },
+      globalPastoral: { findUnique: jest.fn().mockResolvedValue({ id: 'gp-cat', status: 'ACTIVE' }) },
       user: { findUnique: jest.fn(async ({ where }: any) => ({ id: where.id, role: UserRole.PARISH_ADMIN })) },
       pastoralGroup: {
         findUnique: jest.fn().mockResolvedValue({ communityPastoralId: 'cp-cat' }),
@@ -73,7 +73,12 @@ describe('PastoralsService — escopo e coordenação (C7, C8, A13)', () => {
     };
     // Transação da cota de avisos: o próprio mock faz o papel do cliente
     prisma.$transaction = jest.fn(async (cb: any) => cb(prisma));
-    hierarchy = { canManageCommunity: jest.fn().mockResolvedValue(false) };
+    hierarchy = {
+      canManageCommunity: jest.fn().mockResolvedValue(false),
+      // Escopo de gestão do coordenador de comunidade: a principal (vínculos de gestão nos testes próprios)
+      isCommunityInScope: jest.fn(async (user: any, communityId: string) => user?.communityId === communityId),
+      getCommunityScopeIds: jest.fn(async (user: any) => (user?.communityId ? [user.communityId] : [])),
+    };
     notifications = { notifyUsers: jest.fn() };
 
     const module: TestingModule = await Test.createTestingModule({
@@ -235,6 +240,66 @@ describe('PastoralsService — escopo e coordenação (C7, C8, A13)', () => {
       ).rejects.toBeInstanceOf(BadRequestException);
       expect(prisma.communityPastoral.update).not.toHaveBeenCalled();
     });
+
+    it('WPAS-22: item inativo do catálogo não gera pastoral nova', async () => {
+      hierarchy.canManageCommunity.mockResolvedValue(true);
+      prisma.communityPastoral.findFirst.mockResolvedValue(null);
+      prisma.globalPastoral.findUnique.mockResolvedValue({ id: 'gp-cat', status: 'INACTIVE' });
+      await expect(
+        service.createCommunityPastoral({ communityId: 'c1', globalPastoralId: 'gp-cat' } as any, 'adm1'),
+      ).rejects.toThrow(/não está mais disponível no catálogo/);
+      expect(prisma.communityPastoral.create).not.toHaveBeenCalled();
+    });
+  });
+
+  describe('BESC-17 / WPAS-21 — coordenação em mais de uma comunidade', () => {
+    const communityCoord = {
+      id: 'cc1',
+      role: UserRole.COMMUNITY_COORDINATOR,
+      communityId: 'c-capela',
+      parishId: 'p1',
+      communities: [{ communityId: 'c1', isActive: true, role: UserRole.COMMUNITY_COORDINATOR }],
+    } as any;
+
+    it('coordenador de comunidade acessa pastoral da comunidade atribuída (vínculo de gestão)', async () => {
+      hierarchy.isCommunityInScope.mockResolvedValue(true);
+      await expect(service.ensurePastoralAccess('cp-cat', communityCoord)).resolves.toBeUndefined();
+      expect(hierarchy.isCommunityInScope).toHaveBeenCalledWith(communityCoord, 'c1');
+    });
+
+    it('coordenador de comunidade fora do escopo continua barrado', async () => {
+      hierarchy.isCommunityInScope.mockResolvedValue(false);
+      await expect(service.ensurePastoralAccess('cp-cat', communityCoord)).rejects.toBeInstanceOf(ForbiddenException);
+    });
+
+    it('lista sem comunidade: coordenador de comunidade recebe todas as do escopo de gestão', async () => {
+      hierarchy.getCommunityScopeIds.mockResolvedValue(['c-capela', 'c1']);
+      await service.findAllCommunityPastorals(undefined, communityCoord);
+      expect(prisma.communityPastoral.findMany.mock.calls[0][0].where).toEqual({
+        communityId: { in: ['c-capela', 'c1'] },
+        deletedAt: null,
+      });
+    });
+
+    it('lista sem comunidade: coordenador de pastoral vê também a pastoral que coordena em outra comunidade', async () => {
+      const coordOutra = { ...catCoordinator, communityId: 'c-casa', coordinatedPastoralIds: ['cp-cat'] };
+      await service.findAllCommunityPastorals(undefined, coordOutra);
+      expect(prisma.communityPastoral.findMany.mock.calls[0][0].where).toEqual({
+        OR: [{ communityId: 'c-casa' }, { id: { in: ['cp-cat'] } }],
+        deletedAt: null,
+      });
+    });
+  });
+
+  describe('BESC-22 — item do catálogo', () => {
+    it('não devolve as comunidades do país, só a contagem de uso', async () => {
+      prisma.globalPastoral.findUnique.mockResolvedValue({ id: 'gp-cat', status: 'ACTIVE', _count: { communityPastorals: 3 } });
+      await service.findOneGlobalPastoral('gp-cat');
+      expect(prisma.globalPastoral.findUnique).toHaveBeenCalledWith({
+        where: { id: 'gp-cat' },
+        include: { _count: { select: { communityPastorals: { where: { deletedAt: null } } } } },
+      });
+    });
   });
 
   describe('B8 — teto do aviso aos membros da pastoral', () => {
@@ -334,6 +399,26 @@ describe('PastoralsService — escopo e coordenação (C7, C8, A13)', () => {
         communityPastoral: { communityId: 'c1', globalPastoral: { name: 'Catequética' } },
       });
       await expect(joinRequests.review('jr1', true, fiel20)).rejects.toBeInstanceOf(ForbiddenException);
+    });
+
+    it('WPAS-23: recusa concorrente — a segunda resposta recebe 409 e não grava nada', async () => {
+      prisma.pastoralJoinRequest.findUnique.mockResolvedValue({
+        id: 'jr1',
+        communityPastoralId: 'cp-cat',
+        memberId: 'm9',
+        status: 'PENDING',
+        member: { id: 'm9', fullName: 'X', userId: null },
+        communityPastoral: { communityId: 'c1', globalPastoral: { name: 'Catequética' } },
+      });
+      prisma.pastoralJoinRequest.updateMany = jest.fn().mockResolvedValue({ count: 0 });
+      prisma.pastoralMember.upsert = jest.fn();
+      await expect(joinRequests.review('jr1', false, catCoordinator, 'Turma cheia')).rejects.toBeInstanceOf(
+        ConflictException,
+      );
+      expect(prisma.pastoralJoinRequest.updateMany).toHaveBeenCalledWith(
+        expect.objectContaining({ where: { id: 'jr1', status: 'PENDING' } }),
+      );
+      expect(prisma.pastoralMember.upsert).not.toHaveBeenCalled();
     });
 
     it('o coordenador atual da Catequética abre a pastoral e os pedidos', async () => {

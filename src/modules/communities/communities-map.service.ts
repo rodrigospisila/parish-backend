@@ -1,5 +1,6 @@
 import { Injectable } from '@nestjs/common';
 import { PrismaService } from '../../database/prisma.service';
+import { ACCENTED, PLAIN, foldSearch, likePattern } from './list-paging';
 
 /**
  * Mapa do território (painel do SYSTEM_ADMIN).
@@ -105,10 +106,14 @@ export class CommunitiesMapService {
     if (query.uf) add('c.state = ?', query.uf.toUpperCase());
     if (query.dioceseId) add('d.id = ?', query.dioceseId);
     if (query.parishId) add('c."parishId" = ?', query.parishId);
-    if (query.q?.trim()) {
-      params.push(`%${query.q.trim()}%`);
-      const i = params.length;
-      where.push(`(c.name ILIKE $${i} OR c.city ILIKE $${i} OR p.name ILIKE $${i})`);
+    // Busca sem acento e sem caixa ('sao jose' acha 'São José'), a mesma dobra
+    // das listas paginadas (foldSearch + translate); curingas do LIKE escapados
+    const termo = foldSearch(query.q);
+    if (termo) {
+      params.push(likePattern(termo), ACCENTED, PLAIN);
+      const [t, de, para] = [params.length - 2, params.length - 1, params.length];
+      const fold = (col: string) => `translate(lower(${col}), $${de}, $${para})`;
+      where.push(`(${fold('c.name')} LIKE $${t} OR ${fold('c.city')} LIKE $${t} OR ${fold('p.name')} LIKE $${t})`);
     }
     if (pin === 'sem') where.push('c.latitude IS NULL');
     else if (pin !== 'todos' || box) where.push('c.latitude IS NOT NULL');

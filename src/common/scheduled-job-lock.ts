@@ -1,4 +1,5 @@
 import { Logger } from '@nestjs/common';
+import { captureServerError } from './filters/sentry';
 
 /**
  * Trava distribuída das rotinas agendadas (@Cron) — auditoria M45.
@@ -300,6 +301,9 @@ async function runLocked<T>(
       return result;
     }
     await recordFinish('ERROR', null, sanitizeJobError(error));
+    // O @nestjs/schedule só põe o erro no log: com SENTRY_DSN, a rotina que
+    // falha (lembrete de escala, régua de planos, expurgo) chega ao Sentry
+    captureServerError(error, { requestId: `job:${jobName}`, route: jobName });
     throw error;
   }
 }

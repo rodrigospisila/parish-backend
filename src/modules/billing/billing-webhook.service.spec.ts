@@ -1,5 +1,6 @@
 import { ForbiddenException, ServiceUnavailableException } from '@nestjs/common';
 import { BillingWebhookService, PLATFORM_WEBHOOK_PROVIDER } from './billing-webhook.service';
+import { PaymentProviderError } from '../payments/payment-provider.interface';
 
 const now = new Date('2026-10-21T15:00:00.000Z');
 const DAY = 24 * 60 * 60 * 1000;
@@ -54,6 +55,8 @@ function setup(
     paidEvents?: any[];
     firstActivation?: any;
     account?: any;
+    /** Cobrança como o Asaas devolve no GET /payments/{id}; sem isto, igual ao corpo do evento */
+    remote?: Record<string, any>;
   } = {},
 ) {
   const plans = opts.plans ?? [linked()];
@@ -90,12 +93,26 @@ function setup(
     parish: { findUnique: jest.fn().mockResolvedValue({ name: 'Paróquia Santo Antônio' }) },
     $transaction: jest.fn((fn: (client: unknown) => Promise<unknown>) => fn(tx)),
   };
-  const billing: any = { env: () => env, upsertPayment: jest.fn().mockResolvedValue({}) };
+  const remote: Record<string, any> = { ...(opts.remote ?? {}) };
+  const provider = {
+    getCharge: jest.fn(async (id: string) => {
+      if (!(id in remote)) throw new PaymentProviderError('Asaas: cobrança não encontrada', 404);
+      return { raw: remote[id] };
+    }),
+  };
+  const billing: any = { env: () => env, upsertPayment: jest.fn().mockResolvedValue({}), platformProvider: () => provider };
   const access: any = { invalidate: jest.fn() };
   const email: any = { trySend: jest.fn().mockResolvedValue(true) };
   const notifications: any = { notifyUsers: jest.fn().mockResolvedValue(undefined) };
   const service = new BillingWebhookService(prisma, billing, access, email, notifications);
-  return { service, prisma, tx, billing, access, email, notifications };
+  // Por padrão o Asaas confirma a cobrança que veio no corpo do evento
+  const handle = service.handle.bind(service);
+  (service as any).handle = (h: any, body: any, at?: Date) => {
+    const id = body?.payment?.id;
+    if (id && !opts.remote) remote[id] = body.payment;
+    return handle(h, body, at);
+  };
+  return { service, prisma, tx, billing, provider, access, email, notifications };
 }
 
 const headers = { 'asaas-access-token': TOKEN };
@@ -183,6 +200,52 @@ describe('BillingWebhookService — POST /platform/billing/webhook', () => {
     expect(ctx.tx.communityPlan.updateMany).toHaveBeenCalledWith({ where: { id: 'cp1', status: 'ACTIVE' }, data: { status: 'PAST_DUE' } });
     expect(ctx.tx.communityPlanEvent.create.mock.calls[0][0].data).toMatchObject({ action: 'BILLING', toStatus: 'PAST_DUE', byUserId: null });
     expect(ctx.prisma.billingAccount.update).toHaveBeenCalledWith({ where: { id: 'acc1' }, data: { status: 'PAST_DUE' } });
+  });
+
+  it('BPLA-08 — PAYMENT_OVERDUE reentregue depois do pagamento (Asaas diz RECEIVED): conta e planos não mudam', async () => {
+    const ctx = setup({
+      account: { ...account, status: 'ACTIVE' },
+      plans: [linked({ status: 'ACTIVE', currentPeriodEnd: new Date(now.getTime() - DAY) })],
+      remote: { pay_1: paymentEvent('PAYMENT_RECEIVED').payment },
+    });
+    const res = await ctx.service.handle(headers, paymentEvent('PAYMENT_OVERDUE', { status: 'OVERDUE' }), now);
+    expect(res).toMatchObject({ processed: true, action: 'not_overdue' });
+    expect(ctx.prisma.billingAccount.update).not.toHaveBeenCalled();
+    expect(ctx.tx.communityPlan.updateMany).not.toHaveBeenCalled();
+    // A cobrança gravada é a do Asaas (paga), não a do corpo
+    expect(ctx.billing.upsertPayment).toHaveBeenCalledWith('acc1', expect.objectContaining({ status: 'RECEIVED' }), 'PAYMENT_OVERDUE');
+  });
+
+  describe('BPLA-09 — pago só vale com a cobrança relida no Asaas da empresa', () => {
+    it('valor e vencimento vêm do Asaas, não do corpo do evento', async () => {
+      const real = paymentEvent('PAYMENT_RECEIVED').payment;
+      const ctx = setup({ remote: { pay_1: real } });
+      const res = await ctx.service.handle(headers, paymentEvent('PAYMENT_RECEIVED', { value: 12.34, dueDate: '2027-12-31' }), now);
+      expect(ctx.provider.getCharge).toHaveBeenCalledWith('pay_1');
+      expect(res).toMatchObject({ action: 'activated', communityIds: ['cap1'] });
+      expect(ctx.tx.communityPlan.update.mock.calls[0][0].data.currentPeriodEnd.toISOString()).toBe('2026-11-21T02:59:59.000Z');
+    });
+
+    it('cobrança que não existe no Asaas ou de outra conta: nada ativa, evento registrado', async () => {
+      const missing = setup({ remote: {} });
+      await expect(missing.service.handle(headers, paymentEvent('PAYMENT_RECEIVED'), now)).resolves.toMatchObject({ processed: true, action: 'rejected' });
+      expect(missing.tx.communityPlan.update).not.toHaveBeenCalled();
+      expect(missing.billing.upsertPayment).not.toHaveBeenCalled();
+
+      const foreign = setup({ remote: { pay_1: { ...paymentEvent('PAYMENT_RECEIVED').payment, subscription: 'sub_outra', customer: 'cus_outro' } } });
+      await expect(foreign.service.handle(headers, paymentEvent('PAYMENT_RECEIVED'), now)).resolves.toMatchObject({ action: 'rejected' });
+      expect(foreign.tx.communityPlan.update).not.toHaveBeenCalled();
+    });
+
+    it('evento de pago com a cobrança ainda em aberto no Asaas: 503 para reenviar; estornada: nada ativa', async () => {
+      const pending = setup({ remote: { pay_1: { ...paymentEvent('PAYMENT_RECEIVED').payment, status: 'PENDING' } } });
+      await expect(pending.service.handle(headers, paymentEvent('PAYMENT_RECEIVED'), now)).rejects.toBeInstanceOf(ServiceUnavailableException);
+      expect(pending.tx.communityPlan.update).not.toHaveBeenCalled();
+
+      const refunded = setup({ remote: { pay_1: { ...paymentEvent('PAYMENT_RECEIVED').payment, status: 'REFUNDED' } } });
+      await expect(refunded.service.handle(headers, paymentEvent('PAYMENT_RECEIVED'), now)).resolves.toMatchObject({ action: 'not_paid' });
+      expect(refunded.tx.communityPlan.update).not.toHaveBeenCalled();
+    });
   });
 
   it('PAYMENT_REFUNDED / CHARGEBACK: alerta o SYSTEM_ADMIN (in-app + e-mail) e não mexe nos planos', async () => {

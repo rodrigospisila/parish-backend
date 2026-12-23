@@ -1,7 +1,7 @@
 import { Injectable, Logger } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import * as nodemailer from 'nodemailer';
-import { isProductionEnv, maskEmail } from './log-mask';
+import { describeProviderError, isProductionEnv, maskEmail } from './log-mask';
 import { isTechnicalEmail } from '../invites/invite-token';
 
 /**
@@ -74,7 +74,7 @@ export class EmailService {
       await this.transporter.sendMail({ from: this.from, replyTo: this.replyTo, to, subject, text, html });
       return true;
     } catch (error) {
-      this.logger.warn(`Falha ao enviar e-mail para ${maskEmail(to)}: ${error}`);
+      this.logger.warn(`Falha ao enviar e-mail para ${maskEmail(to)}: ${describeProviderError(error)}`);
       return false;
     }
   }

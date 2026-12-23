@@ -46,7 +46,8 @@ export class UpdateCommunityLocationDto {
 
   /**
    * UF com 2 letras (define o fuso dos horários da comunidade). Só PARISH_ADMIN
-   * ou acima a altera; para o coordenador da comunidade o campo é ignorado.
+   * ou acima a altera; do coordenador da comunidade, a mesma UF é ignorada e
+   * UF diferente recebe 403.
    */
   @IsOptional()
   @Transform(({ value }) => (typeof value === 'string' ? value.trim().toUpperCase() : value))

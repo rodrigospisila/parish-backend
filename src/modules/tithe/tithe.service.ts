@@ -1,4 +1,4 @@
-import { BadRequestException, ForbiddenException, Inject, Injectable, NotFoundException, Optional, forwardRef } from '@nestjs/common';
+import { BadRequestException, ForbiddenException, Inject, Injectable, Logger, NotFoundException, Optional, forwardRef } from '@nestjs/common';
 import { NotificationType, Prisma, TransactionType, UserRole } from '@prisma/client';
 import * as QRCode from 'qrcode';
 import * as bcrypt from 'bcrypt';
@@ -54,6 +54,8 @@ const maskKey = (key: string | null | undefined): string => {
 const OPEN_STATUSES = ['CREATED', 'DECLARED'] as const;
 const KEY_CHANGED_NOTE = 'Chave Pix da paróquia foi alterada — gere um novo Pix';
 const SELF_CANCEL_NOTE = 'Cancelado pelo fiel';
+// Falha ao criar o dízimo automático no provedor (também conta o aviso diário à tesouraria)
+const SCHEDULE_ACTIVATION_FAILED = 'Não foi possível ativar o dízimo automático — se continuar, procure a secretaria da paróquia';
 // Mês de referência aceito: até 12 meses atrás (quitar atrasado) e 1 à frente
 const MONTHS_BACK = 12;
 const MONTHS_AHEAD = 1;
@@ -191,6 +193,8 @@ const canReopenIntent = (i: { status: string; note: string | null; method?: stri
  */
 @Injectable()
 export class TitheService {
+  private readonly logger = new Logger(TitheService.name);
+
   constructor(
     private readonly prisma: PrismaService,
     private readonly hierarchyService: HierarchyService,
@@ -241,7 +245,8 @@ export class TitheService {
       },
     });
     if (!member) {
-      throw new BadRequestException('Seu usuário ainda não tem cadastro de membro — procure a secretaria');
+      // `code` deixa a tela oferecer o contato da secretaria sem depender do texto
+      throw new BadRequestException({ code: 'MEMBER_REQUIRED', message: 'Seu usuário ainda não tem cadastro de membro — procure a secretaria' });
     }
     return member;
   }
@@ -507,7 +512,10 @@ export class TitheService {
 
     // Trocar a CHAVE é a operação sensível (desvio de dízimo): exige a senha
     // atual de quem está logado, mesmo com token válido
-    const keyChanged = (pixKey ?? null) !== (current.pixKey ?? null) || (pixKeyType ?? null) !== (current.pixKeyType ?? null);
+    // Só o tipo, sem chave antes nem depois (1ª configuração salva sem a chave), não é troca de chave
+    const keyChanged =
+      (pixKey ?? null) !== (current.pixKey ?? null) ||
+      ((pixKeyType ?? null) !== (current.pixKeyType ?? null) && (!!pixKey || !!current.pixKey));
     if (keyChanged || providerChanged) {
       const password = (dto.currentPassword ?? '').trim();
       if (!password) throw new BadRequestException('Informe sua senha atual para alterar a chave Pix ou o provedor de pagamento');
@@ -1081,8 +1089,9 @@ export class TitheService {
             where: { id: intent.id },
             data: { status: 'CANCELLED', note: 'Provedor indisponível ao gerar a cobrança' },
           });
+          this.logProviderFailure('Cobrança do dízimo', intent.id, error);
           throw new BadRequestException(
-            `Não foi possível gerar a cobrança por ${paymentMethod === 'CARD' ? 'cartão' : 'boleto'} agora: ${String((error as Error)?.message ?? error).slice(0, 160)}`,
+            `Não foi possível gerar a cobrança por ${paymentMethod === 'CARD' ? 'cartão' : 'boleto'} agora. Tente de novo em alguns minutos ou contribua por Pix.`,
           );
         }
         // Provedor fora do ar: o fiel não fica sem Pix — volta ao estático da paróquia
@@ -2283,6 +2292,97 @@ export class TitheService {
               ? 'FAILED'
               : null;
       if (next === 'ACTIVE') {
+        // Autorização já encerrada no Parish (QR vencido, cancelamento que
+        // falhou no provedor) ativada tarde no banco, quando o fiel já abriu
+        // outro dízimo automático já ativo: reativá-la esbarra no "um aberto por
+        // membro" e o débito antigo ficaria invisível no app — cancela no provedor
+        let replacedPending = false;
+        if (schedule.status === 'FAILED' || schedule.status === 'CANCELLED') {
+          const other = await this.prisma.titheSchedule.findFirst({
+            where: { memberId: schedule.memberId, id: { not: schedule.id }, status: { in: ['PENDING_AUTHORIZATION', 'ACTIVE', 'PAUSED'] } },
+            select: { id: true, status: true, providerSubscriptionRef: true, providerAuthorizationRef: true },
+          });
+          // O outro ainda só aguarda o QR novo: vale a autorização que o fiel
+          // já aprovou no banco, e o pendente é encerrado — salvo se o banco
+          // também já aprovou o novo (o webhook dele ainda não chegou)
+          let otherApproved = other?.status !== 'PENDING_AUTHORIZATION';
+          if (other && !otherApproved && provider.getAuthorization && other.providerAuthorizationRef) {
+            try {
+              const real = await provider.getAuthorization(other.providerAuthorizationRef);
+              const realStatus = real.status.toUpperCase();
+              otherApproved = realStatus === 'ACTIVE' || realStatus === 'ACTIVATED';
+            } catch {
+              // provedor fora do ar: o pendente ainda não foi aprovado no Parish
+            }
+          }
+          if (other && !otherApproved) {
+            // Troca condicional: se o pendente acabou de ser ativado, o evento é
+            // reprocessado e cai no caminho de cancelar a autorização antiga
+            const moved = await this.prisma.titheSchedule.updateMany({
+              where: { id: other.id, status: 'PENDING_AUTHORIZATION' },
+              data: {
+                status: 'CANCELLED',
+                cancelledAt: new Date(),
+                authorizationPayload: null,
+                lastError: 'Substituído pela autorização que o seu banco ativou',
+              },
+            });
+            if (moved.count !== 1) throw new Error(`Dízimo automático ${other.id} mudou de estado durante a ativação tardia`);
+            if (other.providerSubscriptionRef || other.providerAuthorizationRef) {
+              try {
+                await provider.cancelSubscription({ providerRef: other.providerSubscriptionRef, authorizationRef: other.providerAuthorizationRef });
+              } catch (error) {
+                // Se o fiel ainda aprovar o QR novo, a ativação dele cai neste
+                // mesmo fluxo e é cancelada: não há débito em dobro
+                this.logProviderFailure('Cancelamento do dízimo automático pendente', other.id, error);
+              }
+            }
+            await this.auditService.log({
+              actor: null,
+              action: 'UPDATE',
+              entity: 'TitheSchedule',
+              entityId: other.id,
+              before: { status: 'PENDING_AUTHORIZATION' },
+              after: { status: 'CANCELLED' },
+              metadata: { replacedByLateAuthorization: schedule.id },
+            });
+            replacedPending = true;
+          }
+          if (other && otherApproved) {
+            // Se o provedor falhar, o evento fica pendente e é reprocessado
+            await provider.cancelSubscription({ providerRef: subscriptionRef, authorizationRef: schedule.providerAuthorizationRef });
+            await this.auditService.log({
+              actor: null,
+              action: 'UPDATE',
+              entity: 'TitheSchedule',
+              entityId: schedule.id,
+              metadata: { lateAuthorizationCancelled: true, openScheduleId: other.id, status: schedule.status },
+            });
+            await this.notifyTreasury(
+              { communityId: schedule.member.communityId, parishId: parish.id },
+              'Autorização antiga de dízimo automático cancelada',
+              `O banco de ${safeName(schedule.member.fullName)} ativou uma autorização de Pix Automático que já tinha sido encerrada, quando outro dízimo automático já estava aberto. Ela foi cancelada no provedor para não haver débito em dobro.`,
+              { kind: 'tithe-schedule-late-authorization', scheduleId: schedule.id },
+            );
+            // O banco do fiel mostra a autorização cancelada: explica o motivo
+            if (schedule.member.userId) {
+              try {
+                await this.notificationsService.notifyUsers(
+                  [schedule.member.userId],
+                  NotificationType.TITHE,
+                  'Autorização antiga cancelada',
+                  'Seu banco ativou uma autorização antiga do Pix Automático. Como você já tem outro dízimo automático, ela foi cancelada para não haver débito em dobro.',
+                  { kind: 'tithe-schedule', scheduleId: other.id },
+                );
+              } catch {
+                // best-effort
+              }
+            }
+            // O QR imediato pode ter sido pago: o dinheiro entra como dízimo do mês
+            if (event.paymentId) await this.intentFromScheduleCharge(provider, parish, schedule, event.paymentId);
+            return;
+          }
+        }
         if (schedule.status !== 'ACTIVE' || subscriptionRef !== schedule.providerSubscriptionRef) {
           await this.prisma.titheSchedule.update({
             where: { id: schedule.id },
@@ -2295,7 +2395,9 @@ export class TitheService {
               [schedule.member.userId],
               NotificationType.TITHE,
               'Dízimo automático ativado ✅',
-              'Seu banco autorizou o Pix Automático — o dízimo será debitado todo mês, sem você precisar fazer nada.',
+              replacedPending
+                ? 'Seu banco ativou a autorização do Pix Automático que você aprovou antes. Mantivemos só um dízimo automático: o QR mais novo foi cancelado e não precisa mais ser usado.'
+                : 'Seu banco autorizou o Pix Automático — o dízimo será debitado todo mês, sem você precisar fazer nada.',
               { kind: 'tithe-schedule', scheduleId: schedule.id },
             );
           } catch {
@@ -2572,12 +2674,51 @@ export class TitheService {
         : null;
       return { ...this.presentSchedule(updated), qrDataUrl };
     } catch (error) {
+      this.logProviderFailure('Dízimo automático', schedule.id, error);
+      // lastError aparece ao fiel no app: texto neutro, o detalhe fica no log
       await this.prisma.titheSchedule.update({
         where: { id: schedule.id },
-        data: { status: 'FAILED', lastError: String((error as Error)?.message ?? error).slice(0, 300) },
+        data: { status: 'FAILED', lastError: SCHEDULE_ACTIVATION_FAILED },
       });
-      throw new BadRequestException(`Não foi possível ativar o dízimo automático: ${String((error as Error)?.message ?? error).slice(0, 200)}`);
+      await this.notifyScheduleActivationFailure(parish.id, member.communityId, schedule.id);
+      throw new BadRequestException('Não foi possível ativar o dízimo automático agora. Tente de novo mais tarde; se continuar, procure a secretaria da paróquia.');
     }
+  }
+
+  /**
+   * A recusa pode ser permanente (conta do provedor sem Pix Automático): a
+   * tesouraria fica sabendo, com no máximo um aviso por paróquia por dia.
+   */
+  private async notifyScheduleActivationFailure(parishId: string, communityId: string | null, scheduleId: string) {
+    try {
+      const today = new Intl.DateTimeFormat('sv-SE', { timeZone: 'America/Sao_Paulo', year: 'numeric', month: '2-digit', day: '2-digit' }).format(new Date());
+      const earlier = await this.prisma.titheSchedule.count({
+        where: {
+          parishId,
+          id: { not: scheduleId },
+          status: 'FAILED',
+          lastError: SCHEDULE_ACTIVATION_FAILED,
+          createdAt: { gte: new Date(`${today}T00:00:00-03:00`) },
+        },
+      });
+      if (earlier > 0) return;
+      await this.notifyTreasury(
+        { communityId, parishId },
+        'Falha ao ativar dízimo automático',
+        'O provedor de pagamento não conseguiu ativar o dízimo automático de um fiel. Se acontecer de novo, confira na conta do provedor se as cobranças recorrentes (Pix Automático) estão liberadas.',
+        { kind: 'tithe-schedule-activation-failed', scheduleId },
+      );
+    } catch {
+      // aviso é conveniência: o fiel já recebe o erro
+    }
+  }
+
+  /**
+   * O texto do provedor pode vir em inglês, técnico ou revelar a configuração
+   * da paróquia (chave inválida): só vai para o log, nunca para o fiel.
+   */
+  private logProviderFailure(context: string, ref: string, error: unknown) {
+    this.logger.warn(`${context} ${ref}: provedor falhou — ${String((error as Error)?.message ?? error).slice(0, 300)}`);
   }
 
   private presentSchedule(schedule: any) {
@@ -2698,7 +2839,8 @@ export class TitheService {
       } catch (error) {
         // Autorização vencida ou já falha: não há nada vivo no banco para cancelar
         if (!authorizationExpired && schedule.status !== 'FAILED') {
-          throw new BadRequestException(`O provedor não conseguiu cancelar agora: ${String((error as Error)?.message ?? error).slice(0, 200)}`);
+          this.logProviderFailure('Cancelamento do dízimo automático', schedule.id, error);
+          throw new BadRequestException('O provedor de pagamento não conseguiu cancelar agora. Tente de novo em alguns minutos.');
         }
       }
     } else if (hasRefs && schedule.status === 'ACTIVE') {

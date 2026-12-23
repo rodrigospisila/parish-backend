@@ -138,6 +138,9 @@ describe('PrismaService — segredos nunca saem numa leitura comum', () => {
       const u = await prisma.user.findFirstOrThrow();
       // @ts-expect-error twoFactorSecret está no omit global
       void u.twoFactorSecret;
+      const d = await prisma.catechesisDocument.findFirstOrThrow();
+      // @ts-expect-error o arquivo (data) está no omit global
+      void d.data;
     };
     expect(typeof typeCheckOnly).toBe('function');
   });

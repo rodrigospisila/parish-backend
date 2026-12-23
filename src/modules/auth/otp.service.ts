@@ -8,6 +8,7 @@ import { JwtService } from '@nestjs/jwt';
 import { ConfigService } from '@nestjs/config';
 import { PrismaService } from '../../database/prisma.service';
 import { MessagingService } from '../messaging/messaging.service';
+import { findUserIdsByPhoneDigits } from './phone-lookup';
 
 const OTP_TTL_MINUTES = 10;
 const OTP_MAX_ATTEMPTS = 5;
@@ -51,9 +52,10 @@ export class OtpService {
   async sendOtp(rawPhone: string): Promise<{ message: string }> {
     const phone = this.normalizePhone(rawPhone);
 
-    // Block if this phone is already registered
-    const existing = await this.prisma.user.findUnique({ where: { phone } });
-    if (existing) {
+    // Celular que já tem conta — igual exato ou cadastro antigo gravado
+    // formatado (mesmos dígitos): não gasta SMS com um cadastro que vai falhar
+    const existing = await this.prisma.user.findUnique({ where: { phone }, select: { id: true } });
+    if (existing || (await findUserIdsByPhoneDigits(this.prisma, phone)).length) {
       throw new ConflictException('Este número já está cadastrado');
     }
 

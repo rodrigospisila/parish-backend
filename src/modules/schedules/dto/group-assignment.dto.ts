@@ -34,7 +34,7 @@ export class RespondGroupAssignmentDto {
   @IsNotEmpty({ message: 'Informe o grupo' })
   pastoralGroupId: string;
 
-  @IsIn(['confirm', 'decline'], { message: 'Ação inválida (use confirm ou decline)' })
+  @IsIn(['confirm', 'decline'], { message: 'Ação inválida: escolha confirmar ou recusar' })
   action: 'confirm' | 'decline';
 
   @IsOptional()

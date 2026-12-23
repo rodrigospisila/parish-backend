@@ -18,6 +18,23 @@ export interface EnforcementHitsReport {
     mode: string;
     count: number;
   }[];
+  /** `rows` parou no teto (só os dias mais recentes): não some por comunidade a partir delas. */
+  rowsTruncated: boolean;
+  /**
+   * Soma do PERÍODO INTEIRO por comunidade × tipo × feature × modo, agrupada no
+   * banco (não corta dias). Maiores primeiro; `lastDay` = último dia com contagem.
+   */
+  byCommunity: {
+    communityId: string | null;
+    communityName: string | null;
+    kind: string;
+    feature: string;
+    mode: string;
+    count: number;
+    lastDay: string | null;
+  }[];
+  /** `byCommunity` parou no teto (as combinações com menos contagens ficaram de fora). */
+  byCommunityTruncated: boolean;
 }
 
 /**
@@ -46,25 +63,39 @@ export class EnforcementReportService {
     since.setUTCDate(since.getUTCDate() - (days - 1));
     const where = { day: { gte: since } };
 
-    const [grouped, hits] = await Promise.all([
+    // Um a mais que o teto: diz se cortou sem uma contagem extra
+    const [grouped, perCommunityAll, hitsAll] = await Promise.all([
       this.prisma.enforcementHit.groupBy({
         by: ['kind', 'feature', 'mode'],
         where,
         _sum: { count: true },
       }),
+      this.prisma.enforcementHit.groupBy({
+        by: ['communityId', 'kind', 'feature', 'mode'],
+        where,
+        _sum: { count: true },
+        _max: { day: true },
+        orderBy: { _sum: { count: 'desc' } },
+        take: ENFORCEMENT_ROWS_MAX + 1,
+      }),
       this.prisma.enforcementHit.findMany({
         where,
         select: { day: true, kind: true, feature: true, communityId: true, mode: true, count: true },
         orderBy: [{ day: 'desc' }, { count: 'desc' }],
-        take: ENFORCEMENT_ROWS_MAX,
+        take: ENFORCEMENT_ROWS_MAX + 1,
       }),
     ]);
+    const hits = hitsAll.slice(0, ENFORCEMENT_ROWS_MAX);
+    const perCommunity = perCommunityAll.slice(0, ENFORCEMENT_ROWS_MAX);
 
-    const communityIds = [...new Set(hits.map((h) => h.communityId).filter((id) => !!id))];
+    const communityIds = [
+      ...new Set([...hits, ...perCommunity].map((h) => h.communityId).filter((id) => !!id)),
+    ];
     const communities = communityIds.length
       ? await this.prisma.community.findMany({ where: { id: { in: communityIds } }, select: { id: true, name: true } })
       : [];
     const names = new Map(communities.map((c) => [c.id, c.name]));
+    const nameOf = (id: string) => (id ? names.get(id) ?? null : null);
 
     return {
       days,
@@ -76,10 +107,21 @@ export class EnforcementReportService {
         kind: h.kind,
         feature: h.feature,
         communityId: h.communityId || null,
-        communityName: h.communityId ? names.get(h.communityId) ?? null : null,
+        communityName: nameOf(h.communityId),
         mode: h.mode,
         count: h.count,
       })),
+      rowsTruncated: hitsAll.length > ENFORCEMENT_ROWS_MAX,
+      byCommunity: perCommunity.map((g) => ({
+        communityId: g.communityId || null,
+        communityName: nameOf(g.communityId),
+        kind: g.kind,
+        feature: g.feature,
+        mode: g.mode,
+        count: g._sum?.count ?? 0,
+        lastDay: g._max?.day ? g._max.day.toISOString().slice(0, 10) : null,
+      })),
+      byCommunityTruncated: perCommunityAll.length > ENFORCEMENT_ROWS_MAX,
     };
   }
 }

@@ -27,6 +27,7 @@ import { isRoleAtLeast, ROLE_HIERARCHY } from '../auth/constants/role-hierarchy'
 import { normalizeBrazilianPhone } from '../messaging/log-mask';
 import { buildPersonSnapshot } from '../sacraments/sacrament-record';
 import { withMemberConsentFlags } from './member-consent-flags';
+import { isValidCpf } from './br-documents';
 
 /**
  * Roles que representam "pessoas da congregação" e por isso ganham um Member
@@ -74,6 +75,11 @@ const OPEN_TITHE_SCHEDULE_STATUSES: TitheScheduleStatus[] = [
 
 export const OPEN_TITHE_SCHEDULE_MESSAGE =
   'Este membro tem dízimo automático ativo. Peça ao fiel para cancelar no app, ou anonimize o cadastro (o que cancela o dízimo automático), antes de excluir.';
+
+export const INVALID_CPF_MESSAGE = 'CPF inválido — confira os 11 dígitos';
+
+export const ANONYMIZE_BY_ACTION_MESSAGE =
+  'A situação "Anonimizado" não pode ser escolhida no cadastro. Use a ação Anonimizar na ficha do membro.';
 
 /** Mesmo texto da troca pelo app (users.service updateMyCommunity). */
 export const TITHE_PARISH_CHANGE_MESSAGE =
@@ -296,10 +302,10 @@ export class MembersService {
       }
 
       if (target.includes('email')) {
-        throw new ConflictException('Email já cadastrado');
+        throw new ConflictException('E-mail já cadastrado em outro membro');
       }
 
-      throw new ConflictException('Já existe um membro com um dos dados únicos informados');
+      throw new ConflictException('Já existe um membro com estes dados. Confira o CPF e o e-mail.');
     }
 
     throw error;
@@ -947,7 +953,17 @@ export class MembersService {
     // Vincular a ficha a uma CONTA é fluxo próprio (cadastro/adoção por
     // telefone) — nunca pelo corpo do POST (religaria a conta de outra pessoa)
     delete (rest as any).userId;
+    // ANONYMIZED só pela ação própria (apaga os dados pessoais); o rótulo sozinho
+    // deixaria CPF/endereço intactos e travaria a anonimização real
+    if (rest.status === MemberStatus.ANONYMIZED) {
+      throw new BadRequestException(ANONYMIZE_BY_ACTION_MESSAGE);
+    }
     const normalizedCpf = this.normalizeCpf(cpf);
+    // Dígitos verificadores (a importação já confere): CPF errado gravado
+    // depois impede achar a pessoa e barra o dono verdadeiro
+    if (normalizedCpf && !isValidCpf(normalizedCpf)) {
+      throw new BadRequestException(INVALID_CPF_MESSAGE);
+    }
     const normalizedEmail = this.normalizeEmail(email);
 
     // Verificar se a comunidade existe
@@ -984,7 +1000,7 @@ export class MembersService {
       normalizedEmail &&
       (await this.findMemberInActorScope({ email: normalizedEmail, deletedAt: null }, currentUser))
     ) {
-      throw new ConflictException('Email já cadastrado');
+      throw new ConflictException('E-mail já cadastrado em outro membro');
     }
 
     try {
@@ -1473,6 +1489,17 @@ export class MembersService {
     // Religar a ficha a outra CONTA não é edição de cadastro (fluxo próprio)
     delete (rest as any).userId;
 
+    // Situação ANONYMIZED: só entra pela ação Anonimizar e não sai mais (voltar
+    // a ACTIVE reexporia a conta ligada). Reenviar a mesma situação é ignorado.
+    if (rest.status !== undefined && rest.status !== member.status) {
+      if (rest.status === MemberStatus.ANONYMIZED) {
+        throw new BadRequestException(ANONYMIZE_BY_ACTION_MESSAGE);
+      }
+      if (member.status === MemberStatus.ANONYMIZED) {
+        throw new BadRequestException('Cadastro anonimizado não pode mudar de situação');
+      }
+    }
+
     // Mudança de comunidade principal: o DESTINO também precisa estar no
     // escopo de gestão do ator (antes a ficha ia para qualquer paróquia) e
     // valem as travas do "Tornar principal" (papel do usuário ligado, dízimo
@@ -1517,6 +1544,11 @@ export class MembersService {
     }
 
     const normalizedCpf = this.normalizeCpf(cpf);
+    // Só o CPF NOVO é conferido: o painel reenvia o atual, e cadastro antigo
+    // com CPF fora da regra continua editável
+    if (normalizedCpf && normalizedCpf !== member.cpf && !isValidCpf(normalizedCpf)) {
+      throw new BadRequestException(INVALID_CPF_MESSAGE);
+    }
     const normalizedEmail = this.normalizeEmail(email);
 
     // Duplicidade só no escopo do ator (fora dele, não revelar)
@@ -1528,7 +1560,7 @@ export class MembersService {
       normalizedEmail &&
       (await this.findMemberInActorScope({ email: normalizedEmail, deletedAt: null }, currentUser, id))
     ) {
-      throw new ConflictException('Email já cadastrado para outro membro');
+      throw new ConflictException('E-mail já cadastrado em outro membro');
     }
 
     // Vínculo de cônjuge (recíproco): só mexe quando o valor muda

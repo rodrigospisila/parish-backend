@@ -1,3 +1,4 @@
+import * as sentry from './filters/sentry';
 import { countJobItems, purgeJobRuns, runExclusiveJob, sanitizeJobError, scheduledJobLockKey } from './scheduled-job-lock';
 
 /**
@@ -62,6 +63,27 @@ describe('runExclusiveJob', () => {
         throw new Error('falhou no meio');
       }),
     ).rejects.toThrow('falhou no meio');
+  });
+
+  it('erro do próprio trabalho vai ao Sentry com o nome do job (pulada não vai)', async () => {
+    const capture = jest.spyOn(sentry, 'captureServerError').mockImplementation(() => undefined);
+    try {
+      const failing = { $transaction: jest.fn((fn: any, _options?: any) => fn(lockedTx(true))) };
+      const error = new Error('falhou no meio');
+      await expect(
+        runExclusiveJob(failing, 'lembretes', async () => {
+          throw error;
+        }),
+      ).rejects.toThrow('falhou no meio');
+      expect(capture).toHaveBeenCalledWith(error, { requestId: 'job:lembretes', route: 'lembretes' });
+
+      capture.mockClear();
+      const busy = { $transaction: jest.fn((fn: any, _options?: any) => fn(lockedTx(false))) };
+      await expect(runExclusiveJob(busy, 'lembretes', jest.fn())).resolves.toBeNull();
+      expect(capture).not.toHaveBeenCalled();
+    } finally {
+      capture.mockRestore();
+    }
   });
 });
 

@@ -13,6 +13,9 @@ export const CURRENT_POLICY_VERSION = '2026-07-14';
  * Notificações ESSENCIAIS (operacionais/transacionais): sempre enviadas,
  * independentemente do opt-out de comunicações. São necessárias para a pessoa
  * exercer seu serviço pastoral ou para segurança da conta — não são marketing.
+ * Aviso de segurança enviado com um tipo comum (ex.: TEAM_BROADCAST no aviso
+ * de reivindicação da paróquia) não entra aqui — o tipo inteiro deixaria de
+ * respeitar o opt-out: quem envia marca `essential: true` no NotifyOptions.
  */
 export const ESSENTIAL_NOTIFICATION_TYPES: ReadonlySet<NotificationType> = new Set([
   NotificationType.ASSIGNMENT_CREATED,

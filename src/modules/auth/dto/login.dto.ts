@@ -54,7 +54,7 @@ export class LoginDto {
 
   // Sem @MinLength: conta antiga com senha curta tem de receber "incorretos",
   // não a regra do cadastro. O teto só evita corpo gigante no bcrypt.
-  @IsString({ message: 'Senha deve ser uma string' })
+  @IsString({ message: 'Informe a senha' })
   @IsNotEmpty({ message: 'Senha é obrigatória' })
   @MaxLength(200, { message: 'Senha muito longa' })
   password: string;

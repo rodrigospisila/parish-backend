@@ -83,6 +83,15 @@ describe('AsaasProvider', () => {
     await expect(new AsaasProvider(creds, impl).getCharge('pay_x')).rejects.toThrow(/invalid_access_token/);
   });
 
+  it('BDIZ-10 — falha de rede sai em português; o texto cru fica em details', async () => {
+    const offline = async () => {
+      throw new TypeError('fetch failed');
+    };
+    const error = await new AsaasProvider(creds, offline).getCharge('pay_x').catch((e) => e);
+    expect(error.message).toBe('Não foi possível falar com o Asaas');
+    expect(error.details).toEqual({ cause: 'fetch failed' });
+  });
+
   it('valida o webhook pelo header asaas-access-token e interpreta eventos', () => {
     const p = new AsaasProvider(creds);
     const body = { id: 'evt_1', event: 'PAYMENT_RECEIVED', payment: { id: 'pay_1', status: 'RECEIVED', externalReference: 'intent-1', subscription: 'sub_9' } };

@@ -392,7 +392,7 @@ export class SchedulesService {
   }
 
   private getWeekdayLabel(dayOfWeek: number) {
-    const labels = ['domingo', 'segunda', 'terca', 'quarta', 'quinta', 'sexta', 'sabado'];
+    const labels = ['domingo', 'segunda', 'terça', 'quarta', 'quinta', 'sexta', 'sábado'];
     return labels[dayOfWeek] || 'dia informado';
   }
 
@@ -3708,8 +3708,12 @@ export class SchedulesService {
       where: { userId },
     });
 
+    // Sem cadastro de membro ligado ao login: `hasMember: false` deixa a tela
+    // orientar a pessoa (em vez de "nenhuma escala" para sempre)
     if (!member) {
       return {
+        memberId: null,
+        hasMember: false,
         upcoming: [],
         past: [],
         message: 'Usuário não possui cadastro de membro',
@@ -3866,6 +3870,7 @@ export class SchedulesService {
 
     return {
       memberId: member.id,
+      hasMember: true,
       memberName: member.fullName,
       upcoming: upcomingAssignments.map((a) => ({
         id: a.id,
@@ -3935,7 +3940,7 @@ export class SchedulesService {
       throw new BadRequestException('Informe a escala e o grupo');
     }
     if (dto.action !== 'confirm' && dto.action !== 'decline') {
-      throw new BadRequestException('Ação inválida (use confirm ou decline)');
+      throw new BadRequestException('Ação inválida: escolha confirmar ou recusar');
     }
 
     const schedule = await this.prisma.schedule.findFirst({
@@ -4113,12 +4118,20 @@ export class SchedulesService {
       await this.assertCanRespondForMember(currentUser, assignment.scheduleId, assignment);
     }
 
-    return this.prisma.scheduleAssignment.update({
+    // Voltar atrás numa recusa: a recusa liberou a vaga, que a coordenação
+    // pode ter preenchido com outra pessoa
+    const wasDeclined = assignment.status === AssignmentStatus.DECLINED;
+    if (wasDeclined) {
+      await this.assertSlotAvailableForReconfirm(assignment);
+    }
+
+    const confirmed = await this.prisma.scheduleAssignment.update({
       where: { id: assignmentId },
       data: {
         status: 'CONFIRMED',
         respondedAt: new Date(),
         respondedByUserId: isOwner ? null : currentUser.id,
+        declineReason: null,
       },
       include: {
         schedule: {
@@ -4133,6 +4146,77 @@ export class SchedulesService {
         },
       },
     });
+
+    // A coordenação recebeu o aviso de recusa e pode estar atrás de substituto
+    if (wasDeclined && isOwner) {
+      try {
+        const coordinatorUserIds = (
+          await this.getResponsibleCoordinatorUserIds(
+            confirmed.communityPastoralId,
+            confirmed.schedule.community?.id ?? confirmed.schedule.event?.community?.id ?? undefined,
+          )
+        ).filter((userId) => userId !== currentUser.id);
+        if (coordinatorUserIds.length > 0) {
+          await this.notificationsService.notifyUsers(
+            coordinatorUserIds,
+            NotificationType.TEAM_BROADCAST,
+            'Presença confirmada de novo',
+            `${assignment.member.fullName} desfez a recusa e confirmou a escala "${confirmed.schedule.title}" (${this.formatDateLabel(assignment.schedule)}). Não precisa mais de substituto.`,
+            {
+              type: NotificationType.TEAM_BROADCAST,
+              kind: 'assignment-reconfirmed',
+              scheduleId: confirmed.scheduleId,
+              assignmentId: confirmed.id,
+            },
+          );
+        }
+      } catch (error) {
+        this.logger.warn(`Falha ao avisar a coordenação da reconfirmação ${assignmentId}: ${error}`);
+      }
+    }
+
+    return confirmed;
+  }
+
+  /**
+   * A recusa liberou a vaga da pastoral: só volta a confirmar se ainda houver
+   * lugar (pastoral sem limite ou que escala por grupos não tem conta de vagas).
+   */
+  private async assertSlotAvailableForReconfirm(assignment: {
+    id: string;
+    scheduleId: string;
+    communityPastoralId: string | null;
+  }) {
+    if (!assignment.communityPastoralId) {
+      return;
+    }
+    const [linked, pastoral] = await Promise.all([
+      this.prisma.schedulePastoral.findFirst({
+        where: { scheduleId: assignment.scheduleId, communityPastoralId: assignment.communityPastoralId },
+        select: { requiredPeople: true },
+      }),
+      this.prisma.communityPastoral.findUnique({
+        where: { id: assignment.communityPastoralId },
+        select: { scheduleByGroup: true },
+      }),
+    ]);
+    const requiredPeople = Number(linked?.requiredPeople || 0);
+    if (requiredPeople <= 0 || pastoral?.scheduleByGroup) {
+      return;
+    }
+    const occupied = await this.prisma.scheduleAssignment.count({
+      where: {
+        scheduleId: assignment.scheduleId,
+        communityPastoralId: assignment.communityPastoralId,
+        status: { in: SLOT_OCCUPYING_STATUSES },
+        id: { not: assignment.id },
+      },
+    });
+    if (occupied >= requiredPeople) {
+      throw new ConflictException(
+        'A vaga liberada pela recusa já foi preenchida por outra pessoa. Para voltar à escala, fale com a coordenação.',
+      );
+    }
   }
 
   /**

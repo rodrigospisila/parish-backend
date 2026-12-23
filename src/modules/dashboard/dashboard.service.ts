@@ -1247,7 +1247,8 @@ export class DashboardService {
     insights.community.birthdays = birthdayRows
       .map((row) => {
         const key = `${String(row.birthDate.getUTCMonth() + 1).padStart(2, '0')}${String(row.birthDate.getUTCDate()).padStart(2, '0')}`;
-        const offset = birthdayKeys.indexOf(key);
+        // 29/02 em ano não bissexto comemora em 28/02 (a chave que trouxe a pessoa)
+        const offset = birthdayKeys.indexOf(key === '0229' && !isLeap ? '0228' : key);
         const date = this.addDays(today, Math.max(0, offset));
         return {
           memberId: row.id,

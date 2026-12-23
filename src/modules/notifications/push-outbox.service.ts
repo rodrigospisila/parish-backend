@@ -34,6 +34,23 @@ const RECEIPTS_EVERY_MS = 60 * 1000;
 export const OUTBOX_RETENTION_DAYS = 30;
 export const JOB_RUN_RETENTION_DAYS = 90;
 const DAY_MS = 24 * 60 * 60 * 1000;
+/**
+ * Avisos (tabela notifications) só são apagados com NOTIFICATION_RETENTION_DAYS
+ * definido: o prazo é decisão do dono e precisa constar da política de
+ * privacidade. Nunca menos de 1 ano — "Avisos enviados" da catequese mostra o
+ * último ano. Apaga em lotes para não segurar a tabela de uma vez.
+ */
+export const NOTIFICATION_RETENTION_MIN_DAYS = 365;
+const NOTIFICATION_PURGE_BATCH = 5_000;
+const NOTIFICATION_PURGE_MAX_BATCHES = 40;
+
+/** Prazo dos avisos em dias, ou null (vazio/inválido = não apaga). */
+export function notificationRetentionDays(raw: string | undefined = process.env.NOTIFICATION_RETENTION_DAYS): number | null {
+  const text = String(raw ?? '').trim();
+  const days = text ? Math.trunc(Number(text)) : NaN;
+  if (!Number.isFinite(days) || days <= 0) return null;
+  return Math.max(NOTIFICATION_RETENTION_MIN_DAYS, days);
+}
 
 /** Erros do ticket que valem nova tentativa (o resto é definitivo). */
 const RETRYABLE_TICKET_ERRORS = new Set(['MessageRateExceeded']);
@@ -164,7 +181,7 @@ export class PushOutboxService {
     }
   }
 
-  /** Expurgo diário da trilha antiga (outbox SENT/FAILED) e do histórico de jobs. */
+  /** Expurgo diário da trilha antiga (outbox SENT/FAILED), do histórico de jobs e, com prazo definido, dos avisos. */
   @Cron('15 4 * * *', { name: 'outbox-purge', timeZone: DEFAULT_PARISH_TIME_ZONE })
   async purge() {
     return runExclusiveJob(
@@ -176,10 +193,25 @@ export class PushOutboxService {
           where: { status: { in: ['SENT', 'FAILED'] }, createdAt: { lt: new Date(now - OUTBOX_RETENTION_DAYS * DAY_MS) } },
         });
         const jobRuns = await purgeJobRuns(this.prisma, new Date(now - JOB_RUN_RETENTION_DAYS * DAY_MS));
-        return { count: outbox.count + jobRuns };
+        const retentionDays = notificationRetentionDays();
+        const notices = retentionDays ? await this.purgeNotifications(new Date(now - retentionDays * DAY_MS)) : 0;
+        return { count: outbox.count + jobRuns + notices };
       },
       { logger: this.logger },
     );
+  }
+
+  /** Apaga os avisos criados antes de `before`, em lotes (no máximo 200 mil por dia). */
+  private async purgeNotifications(before: Date): Promise<number> {
+    let total = 0;
+    for (let batch = 0; batch < NOTIFICATION_PURGE_MAX_BATCHES; batch++) {
+      const deleted = await this.prisma.$executeRaw`
+        DELETE FROM "notifications"
+        WHERE id IN (SELECT id FROM "notifications" WHERE "createdAt" < ${before} LIMIT ${NOTIFICATION_PURGE_BATCH})`;
+      total += deleted;
+      if (deleted < NOTIFICATION_PURGE_BATCH) break;
+    }
+    return total;
   }
 
   /** Uma rodada completa (exposta para os testes e para o tick). */

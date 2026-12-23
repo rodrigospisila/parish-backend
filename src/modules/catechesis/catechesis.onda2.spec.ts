@@ -9,7 +9,7 @@ import { HierarchyService } from '../../common/hierarchy.service';
 import { AuditService } from '../../common/audit.service';
 import { NotificationsService } from '../notifications/notifications.service';
 import { PdfService } from '../pdf/pdf.service';
-import { civilDayOrNull, formatCivilDate, parseCivilDate } from './civil-date';
+import { civilDayOrNull, formatBirthDate, formatCivilDate, parseCivilDate } from './civil-date';
 import { CURRENT_POLICY_VERSION } from '../consents/consent.constants';
 
 /**
@@ -125,6 +125,27 @@ describe('CatechesisService — ondas 2–4 (F8)', () => {
       ],
     }).compile();
     service = module.get(CatechesisService);
+    // FOR UPDATE que relê status/vagas/janela da turma (matrícula e inscrição):
+    // devolve a mesma turma que o service acabou de carregar
+    tx.$queryRaw.mockImplementation(async (strings: TemplateStringsArray) => {
+      const sql = Array.isArray(strings) ? strings.join('?') : '';
+      if (!/SELECT status[\s\S]*FROM catechesis_classes/.test(sql)) return [];
+      const loaded = await prisma.catechesisClass.findFirst.mock.results.at(-1)?.value;
+      return loaded
+        ? [
+            {
+              status: 'ACTIVE',
+              deletedAt: null,
+              capacity: null,
+              fullBehavior: 'WAITLIST',
+              enrollmentOpen: true,
+              enrollmentOpensAt: null,
+              enrollmentClosesAt: null,
+              ...loaded,
+            },
+          ]
+        : [];
+    });
   });
 
   describe('A15 — data civil da conclusão', () => {
@@ -1192,6 +1213,75 @@ describe('CatechesisService — ondas 2–4 (F8)', () => {
       const error: any = await service.createSession('cl1', { date: '2026-03-10' }, coord).catch((e) => e);
       expect(error).toBeInstanceOf(ConflictException);
       expect(error.getResponse()).toMatchObject({ sessionId: 's0', code: 'SESSION_EXISTS' });
+    });
+  });
+
+  describe('Auditoria de lançamento — catequese (polimento)', () => {
+    const klass = {
+      id: 'cl1',
+      communityId: 'c1',
+      name: 'Turma A',
+      status: 'ACTIVE',
+      capacity: null,
+      enrollmentOpen: true,
+      enrollmentOpensAt: null,
+      enrollmentClosesAt: null,
+      fullBehavior: 'WAITLIST',
+      stage: { name: 'Batismo', sacramentType: SacramentType.BAPTISM },
+    };
+    const guardian = { id: 'ug', role: UserRole.FAITHFUL, communityId: 'c1' } as any;
+
+    it('BCAT-15: nascimento só com dia/mês (1900) sai como dd/mm', () => {
+      expect(formatBirthDate(new Date('1900-03-15T00:00:00Z'))).toBe('15/03');
+      expect(formatBirthDate(new Date('2015-03-15T00:00:00Z'))).toBe('15/03/2015');
+    });
+
+    it('BCAT-19: matrícula manual usa as vagas relidas sob a trava da turma', async () => {
+      prisma.catechesisClass.findFirst.mockResolvedValue(klass);
+      prisma.member.findFirst.mockResolvedValue({ id: 'm1', communityId: 'c1', birthDate: new Date('1990-01-01'), responsibleId: null, sacraments: [] });
+      tx.$queryRaw.mockResolvedValueOnce([{ status: 'ACTIVE', capacity: 1 }]);
+      tx.catechesisEnrollment.count.mockResolvedValue(1);
+      await expect(service.enroll({ classId: 'cl1', memberId: 'm1' }, coord)).rejects.toThrow(/lotada \(1\/1/);
+      expect(tx.catechesisEnrollment.create).not.toHaveBeenCalled();
+    });
+
+    it('BCAT-19: inscrição online recusada quando a turma fechou depois da primeira leitura', async () => {
+      prisma.member.findFirst.mockResolvedValue({ id: 'mg', communityId: 'c1', birthDate: new Date('1985-04-10'), responsibleId: null });
+      prisma.catechesisClass.findFirst.mockResolvedValue(klass);
+      tx.$queryRaw.mockResolvedValueOnce([{ ...klass, deletedAt: null, enrollmentOpen: false }]);
+      await expect(service.apply({ classId: 'cl1', consentGiven: true }, guardian)).rejects.toThrow(/encerradas/);
+      expect(tx.catechesisEnrollment.create).not.toHaveBeenCalled();
+    });
+
+    it('BCAT-21: inscrição em turma sem catequista avisa a coordenação da catequese', async () => {
+      prisma.member.findFirst.mockResolvedValue({ id: 'mg', communityId: 'c1', birthDate: new Date('1985-04-10'), responsibleId: null });
+      prisma.catechesisClass.findFirst.mockResolvedValue(klass);
+      prisma.pastoralCoordinator.findMany.mockResolvedValue([{ member: { userId: 'ucoord', deletedAt: null } }]);
+      await service.apply({ classId: 'cl1', consentGiven: true }, guardian);
+      expect(notifications.notifyUsers.mock.calls[0][0]).toEqual(['ucoord']);
+    });
+
+    it('BCAT-23: etapas sem paróquia/diocese usam a paróquia da comunidade; sem âncora, nada', async () => {
+      prisma.catechesisStage = { findMany: jest.fn().mockResolvedValue([{ id: 'st1' }]) };
+      await expect(service.listStages({ id: 'u5', role: UserRole.FAITHFUL } as any)).resolves.toEqual([]);
+      expect(prisma.catechesisStage.findMany).not.toHaveBeenCalled();
+      prisma.community.findUnique.mockResolvedValue({ parishId: 'p1' });
+      await service.listStages({ id: 'u5', role: UserRole.FAITHFUL, communityId: 'c1' } as any);
+      expect(prisma.catechesisStage.findMany.mock.calls[0][0].where).toEqual({ deletedAt: null, parishId: 'p1' });
+    });
+
+    it('BCAT-22: turma nova com ano ou dia da semana inválido responde 400', async () => {
+      prisma.catechesisStage = { findFirst: jest.fn().mockResolvedValue({ id: 'st1', parishId: 'p1' }) };
+      prisma.community.findFirst = jest.fn().mockResolvedValue({ parishId: 'p1' });
+      const base = { name: 'Turma B', stageId: 'st1', communityId: 'c1' };
+      await expect(service.createClass({ ...base, year: 'abc' as any }, coord)).rejects.toThrow(/Ano inválido/);
+      await expect(service.createClass({ ...base, year: 2027, weekday: 9 }, coord)).rejects.toThrow(/Dia da semana/);
+    });
+
+    it('BCAT-22: chamada que não é lista responde 400', async () => {
+      prisma.catechesisClass.findFirst.mockResolvedValue(klass);
+      prisma.catechesisSession = { findUnique: jest.fn().mockResolvedValue({ id: 's1', classId: 'cl1', date: new Date(), class: klass }) };
+      await expect(service.markAttendance('s1', { enrollmentId: 'en1' } as any, coord)).rejects.toThrow(BadRequestException);
     });
   });
 });

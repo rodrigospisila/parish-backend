@@ -26,11 +26,11 @@ const trim = ({ value }: { value: unknown }) => (typeof value === 'string' ? val
 
 /** POST /communities/:id/suggestions — correção sugerida por um fiel. */
 export class CreateCommunitySuggestionDto {
-  @IsEnum(SuggestionKind)
+  @IsEnum(SuggestionKind, { message: 'Tipo de sugestão inválido' })
   kind: SuggestionKind;
 
   @IsOptional()
-  @IsEnum(MassScheduleType)
+  @IsEnum(MassScheduleType, { message: 'Tipo de horário inválido' })
   scheduleType?: MassScheduleType;
 
   // Em LOCATION a coordenada é obrigatória; nos demais, se vier, precisa ser válida
@@ -47,17 +47,17 @@ export class CreateCommunitySuggestionDto {
   longitude?: number;
 
   @IsOptional()
-  @IsNumber({ allowNaN: false, allowInfinity: false })
-  @Min(0)
-  @Max(ACCURACY_MAX_M)
+  @IsNumber({ allowNaN: false, allowInfinity: false }, { message: 'Precisão da localização inválida' })
+  @Min(0, { message: 'Precisão da localização inválida' })
+  @Max(ACCURACY_MAX_M, { message: 'Precisão da localização inválida' })
   accuracyM?: number;
 
   @IsOptional()
-  @IsBoolean()
+  @IsBoolean({ message: 'Informe se você está na igreja (sim ou não)' })
   atChurch?: boolean;
 
   @Transform(trim)
-  @IsString()
+  @IsString({ message: 'Escreva a sua sugestão' })
   @Length(MESSAGE_MIN, MESSAGE_MAX, { message: `a mensagem deve ter de ${MESSAGE_MIN} a ${MESSAGE_MAX} caracteres` })
   message: string;
 }

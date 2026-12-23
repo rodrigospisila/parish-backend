@@ -11,6 +11,7 @@ import { shiftedEndTime } from '../mass-schedules/mass-schedule-window';
 import { PrismaService } from '../../database/prisma.service';
 import { AuditService } from '../../common/audit.service';
 import { parseBbox } from '../masses/map-search.utils';
+import { foldSearch, foldedColumn } from '../communities/list-paging';
 import {
   ADDRESS_MAX,
   NAME_MAX,
@@ -206,7 +207,15 @@ export class DataProposalsService {
     if (kind) where.kind = kind;
     if (query.batch?.trim()) where.batch = query.batch.trim();
     if (query.state?.trim()) where.state = query.state.trim().toUpperCase();
-    if (query.city?.trim()) where.city = { equals: query.city.trim(), mode: 'insensitive' };
+    if (query.city?.trim()) {
+      // Cidade sem diferenciar acento nem caixa ("sao paulo" acha "São Paulo"),
+      // ainda pelo nome inteiro: "São José" não puxa "São José dos Pinhais"
+      const folded = foldSearch(query.city);
+      const cities = await this.prisma.$queryRaw<{ city: string }[]>`
+        SELECT DISTINCT city FROM data_proposals
+        WHERE city IS NOT NULL AND ${foldedColumn(Prisma.sql`city`)} = ${folded}`;
+      where.city = { in: cities.map((row) => row.city) };
+    }
     if (query.communityId?.trim()) where.communityId = query.communityId.trim();
 
     const page = Math.max(toInt(query.page) || 1, 1);

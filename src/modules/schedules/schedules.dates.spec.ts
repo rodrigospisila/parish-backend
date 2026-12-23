@@ -34,7 +34,7 @@ describe('SchedulesService — datas da agenda fixa (A17)', () => {
       exceptions: [],
     });
     expect(result.status).toBe('AVAILABLE');
-    expect(result.summary[0]).toContain('sabado');
+    expect(result.summary[0]).toContain('sábado');
   });
 
   it('AESC-04: bloqueio por período vale mesmo sem horários semanais cadastrados', () => {

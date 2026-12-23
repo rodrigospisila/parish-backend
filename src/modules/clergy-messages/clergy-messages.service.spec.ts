@@ -57,7 +57,7 @@ describe('ClergyMessagesService (Palavra do Pastor)', () => {
 
   it('rótulo dinâmico por cargo eclesiástico', () => {
     expect(clergyMessageLabel(ClergyTitle.BISHOP)).toBe('Palavra do Bispo');
-    expect(clergyMessageLabel(ClergyTitle.PRIEST)).toBe('Palavra do Pároco');
+    expect(clergyMessageLabel(ClergyTitle.PRIEST)).toBe('Palavra do Padre');
     expect(clergyMessageLabel(ClergyTitle.DEACON)).toBe('Palavra do Diácono');
     expect(clergyMessageLabel(null)).toBe('Palavra Pastoral');
   });

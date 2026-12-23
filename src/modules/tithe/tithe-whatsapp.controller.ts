@@ -23,7 +23,9 @@ const escapeXml = (value: string) => value.replace(/[<>&'"]/g, (c) => ({ '<': '&
  */
 @Controller('tithe/whatsapp')
 @UseGuards(ThrottlerGuard)
-@Throttle({ default: { limit: 120, ttl: 60_000 } })
+// Teto por IP folgado: o IP é do Twilio, o mesmo para todas as paróquias, e ele
+// não reenvia mensagem recusada — o freio de verdade é o por remetente acima
+@Throttle({ default: { limit: 1_000, ttl: 60_000 } })
 export class TitheWhatsAppController {
   constructor(
     private readonly service: TitheWhatsAppService,

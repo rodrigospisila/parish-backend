@@ -103,7 +103,12 @@ export class AsaasProvider implements PaymentProvider {
       response = await this.fetchImpl(`${this.base}${path}`, { method, headers, body: payload, signal: controller.signal });
     } catch (error) {
       clearTimeout(timer);
-      throw new PaymentProviderError(`Asaas indisponível: ${String((error as Error)?.message ?? error)}`);
+      // A mensagem pode chegar a quem paga: em português, sem o texto cru do Node
+      // ("This operation was aborted", "fetch failed"), que segue em `details`
+      const message = controller.signal.aborted
+        ? 'O Asaas não respondeu a tempo'
+        : 'Não foi possível falar com o Asaas';
+      throw new PaymentProviderError(message, undefined, { cause: String((error as Error)?.message ?? error) });
     }
     clearTimeout(timer);
     const text = await response.text();

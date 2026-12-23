@@ -5,6 +5,7 @@ import {
   Injectable,
   Logger,
   NotFoundException,
+  OnModuleInit,
   ServiceUnavailableException,
 } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
@@ -169,7 +170,7 @@ export function platformPaymentData(payment: any, eventName?: string) {
  * a contratação online (503 CHECKOUT_UNAVAILABLE).
  */
 @Injectable()
-export class BillingService {
+export class BillingService implements OnModuleInit {
   private readonly logger = new Logger(BillingService.name);
 
   constructor(
@@ -192,6 +193,17 @@ export class BillingService {
 
   checkoutProblem(): string | null {
     return platformCheckoutProblem(this.env());
+  }
+
+  /** No boot, deixa no log em qual Asaas a contratação vai cair (ou por que está desligada). */
+  onModuleInit() {
+    const problem = this.checkoutProblem();
+    if (problem) {
+      this.logger.warn(`Contratação online indisponível: ${problem}`);
+      return;
+    }
+    const config = readPlatformAsaasConfig(this.env());
+    this.logger.log(`Contratação online: Asaas da empresa em ${config?.env === 'production' ? 'produção' : 'sandbox'}`);
   }
 
   /** Provedor da conta da empresa; 503 explicado sem as envs. Sobrescrito nos testes. */

@@ -715,4 +715,49 @@ describe('MembersService', () => {
       expect(prisma.member.update).not.toHaveBeenCalled();
     });
   });
+
+  describe('situação ANONYMIZED só pela ação Anonimizar (BCAD-12)', () => {
+    const coordinator = { id: 'coord-1', role: UserRole.COMMUNITY_COORDINATOR } as any;
+
+    it('POST com status ANONYMIZED → 400, nada consultado nem gravado', async () => {
+      await expect(
+        service.create({ fullName: 'Ana', communityId: 'community-1', status: MemberStatus.ANONYMIZED } as any, coordinator),
+      ).rejects.toThrow('Use a ação Anonimizar');
+      expect(prisma.member.create).not.toHaveBeenCalled();
+    });
+
+    it('PATCH para ANONYMIZED e de ANONYMIZED para outra situação → 400', async () => {
+      hierarchy.canManageMember.mockResolvedValue(true);
+
+      prisma.member.findFirst.mockResolvedValue({ id: 'member-1', status: MemberStatus.ACTIVE });
+      await expect(service.update('member-1', { status: MemberStatus.ANONYMIZED }, coordinator)).rejects.toThrow(
+        'Use a ação Anonimizar',
+      );
+
+      prisma.member.findFirst.mockResolvedValue({ id: 'member-1', status: MemberStatus.ANONYMIZED });
+      await expect(service.update('member-1', { status: MemberStatus.ACTIVE }, coordinator)).rejects.toThrow(
+        'Cadastro anonimizado não pode mudar de situação',
+      );
+      expect(prisma.member.update).not.toHaveBeenCalled();
+    });
+  });
+
+  describe('CPF com dígito verificador no cadastro e na edição (WPES-26)', () => {
+    const coordinator = { id: 'coord-1', role: UserRole.COMMUNITY_COORDINATOR } as any;
+
+    it('POST com CPF de dígito errado → 400 antes de consultar o banco', async () => {
+      await expect(
+        service.create({ fullName: 'Ana', communityId: 'community-1', cpf: '529.982.247-26' } as any, coordinator),
+      ).rejects.toThrow('CPF inválido');
+      expect(prisma.member.findFirst).not.toHaveBeenCalled();
+      expect(prisma.member.create).not.toHaveBeenCalled();
+    });
+
+    it('PATCH com CPF NOVO inválido → 400; nada gravado', async () => {
+      hierarchy.canManageMember.mockResolvedValue(true);
+      prisma.member.findFirst.mockResolvedValue({ id: 'member-1', status: MemberStatus.ACTIVE, cpf: '52998224725' });
+      await expect(service.update('member-1', { cpf: '111.111.111-11' }, coordinator)).rejects.toThrow('CPF inválido');
+      expect(prisma.member.update).not.toHaveBeenCalled();
+    });
+  });
 });

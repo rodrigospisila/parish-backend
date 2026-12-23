@@ -33,6 +33,15 @@ export const GLOBAL_OMIT = {
     twoFactorBackupCodes: true, // HMAC dos códigos de recuperação
     pushToken: true, // token Expo: quem o tem manda push para o aparelho
   },
+  // Binários de até 8 MB (documentos da inscrição e atestados da catequese): não
+  // são segredo, mas não devem ir à memória num include/findMany sem select.
+  // Download e conferência automática pedem o arquivo por select/omit explícito.
+  catechesisDocument: {
+    data: true,
+  },
+  catechesisAttendance: {
+    certificateData: true,
+  },
 } as const;
 
 /**

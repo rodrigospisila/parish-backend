@@ -67,4 +67,10 @@ export class ListInvitesQueryDto {
     message: 'Situação inválida (PENDING, ACCEPTED, EXPIRED ou REVOKED)',
   })
   status?: (typeof INVITE_STATUSES)[number];
+
+  /** Nome, e-mail ou celular (4+ dígitos) de quem foi convidado */
+  @IsOptional()
+  @IsString({ message: 'Busca inválida' })
+  @MaxLength(80, { message: 'Busca muito longa (até 80 caracteres)' })
+  search?: string;
 }

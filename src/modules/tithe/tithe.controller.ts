@@ -25,7 +25,7 @@ import { PlanResource, RequiresFeature, SkipPlanCheck } from '../plans/plan.deco
  *  - configuração: ler e alterar (`GET/PATCH config`) — para a paróquia poder
  *    DESLIGAR o recebimento/WhatsApp sem plano; LIGAR algo novo sem plano é
  *    recusado no service (`TitheService.updateConfig`, só com
- *    PLAN_ENFORCEMENT=on).
+ *    PLAN_ENFORCEMENT=on); trocar o token do webhook (segurança).
  * Nas rotas abertas o escopo (comunidade/paróquia) continua conferido no
  * service. Os webhooks (tithe-webhook, tithe-whatsapp) são outros controllers,
  * sem guard.
@@ -287,7 +287,10 @@ export class TitheController {
     return this.service.updateConfig(req.user, body ?? {});
   }
 
+  // Aberta: trocar um token vazado é segurança sobre o que já existe (a conta
+  // da paróquia segue recebendo e o webhook segue aberto mesmo sem plano)
   @Post('config/webhook-token')
+  @SkipPlanCheck()
   @Roles(UserRole.PARISH_ADMIN)
   @Throttle({ default: { limit: 3, ttl: 60_000 } })
   rotateWebhookToken(@Body() body: { parishId?: string }, @Request() req: any) {

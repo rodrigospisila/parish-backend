@@ -98,6 +98,19 @@ describe('LiturgyService (B34)', () => {
     }
   });
 
+  it('com a UF, hoje é o dia do fuso do estado (BAGE-19)', async () => {
+    jest.useFakeTimers().setSystemTime(new Date('2026-12-02T03:30:00Z')); // 02/12 00:30 em Brasília, 01/12 23:30 em Cuiabá
+    try {
+      mockedAxios.get.mockResolvedValue({ data: advento });
+      await service.getTodayLiturgy('MT');
+      expect(mockedAxios.get).toHaveBeenCalledWith(expect.any(String), expect.objectContaining({
+        params: { dia: '01', mes: '12', ano: '2026' },
+      }));
+    } finally {
+      jest.useRealTimers();
+    }
+  });
+
   it('data longe de hoje (mais de 400 dias): 400 sem ir à API', async () => {
     jest.useFakeTimers().setSystemTime(new Date('2026-12-01T12:00:00Z'));
     try {

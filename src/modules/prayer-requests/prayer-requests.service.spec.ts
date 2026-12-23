@@ -58,6 +58,8 @@ describe('PrayerRequestsService (blindagem - Fase 0)', () => {
       memberCommunity: { findMany: jest.fn().mockResolvedValue([]) },
       user: { findMany: jest.fn().mockResolvedValue([{ id: 'u-coord' }]) },
       prayerRequestReport: { upsert: jest.fn().mockResolvedValue({}) },
+      prayerRequestPrayer: { createMany: jest.fn().mockResolvedValue({ count: 1 }) },
+      $transaction: jest.fn(async (fn: any) => fn(prisma)),
       prayerRequestAuthorBlock: {
         findMany: jest.fn().mockResolvedValue([]),
         upsert: jest.fn().mockResolvedValue({}),
@@ -467,6 +469,34 @@ describe('PrayerRequestsService (blindagem - Fase 0)', () => {
       prisma.prayerRequest.findUnique.mockResolvedValue(row());
       await service.incrementPrayerCount('pr-1', faithful);
       expect(prisma.prayerRequest.update).toHaveBeenCalled();
+    });
+
+    it('"Rezei" conta uma vez por pessoa, por pedido, por dia de Brasília', async () => {
+      prisma.prayerRequest.findUnique.mockResolvedValue(row());
+      prisma.prayerRequest.findUniqueOrThrow = jest.fn().mockResolvedValue({ id: 'pr-1', prayerCount: 5 });
+      prisma.prayerRequest.update.mockResolvedValue({ id: 'pr-1', prayerCount: 5 });
+
+      await expect(service.incrementPrayerCount('pr-1', faithful)).resolves.toEqual({ id: 'pr-1', prayerCount: 5 });
+      const [arg] = prisma.prayerRequestPrayer.createMany.mock.calls[0];
+      expect(arg).toEqual({
+        data: [{ prayerRequestId: 'pr-1', userId: 'u-fiel', day: expect.stringMatching(/^\d{4}-\d{2}-\d{2}$/) }],
+        skipDuplicates: true,
+      });
+      expect(prisma.prayerRequest.update).toHaveBeenCalledWith({
+        where: { id: 'pr-1' },
+        data: { prayerCount: { increment: 1 } },
+        select: { id: true, prayerCount: true },
+      });
+
+      // Segundo toque no mesmo dia: devolve o contador sem somar
+      prisma.prayerRequest.update.mockClear();
+      prisma.prayerRequestPrayer.createMany.mockResolvedValue({ count: 0 });
+      await expect(service.incrementPrayerCount('pr-1', faithful)).resolves.toEqual({ id: 'pr-1', prayerCount: 5 });
+      expect(prisma.prayerRequest.update).not.toHaveBeenCalled();
+      expect(prisma.prayerRequest.findUniqueOrThrow).toHaveBeenCalledWith({
+        where: { id: 'pr-1' },
+        select: { id: true, prayerCount: true },
+      });
     });
   });
 

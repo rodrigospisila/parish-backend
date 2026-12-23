@@ -87,7 +87,11 @@ export class MercadoPagoProvider implements PaymentProvider {
       response = await this.fetchImpl(`${BASE}${path}`, { method, headers, body: payload, signal: controller.signal });
     } catch (error) {
       clearTimeout(timer);
-      throw new PaymentProviderError(`Mercado Pago indisponível: ${String((error as Error)?.message ?? error)}`);
+      // Mesmo cuidado do AsaasProvider: texto cru do Node só em `details`
+      const message = controller.signal.aborted
+        ? 'O Mercado Pago não respondeu a tempo'
+        : 'Não foi possível falar com o Mercado Pago';
+      throw new PaymentProviderError(message, undefined, { cause: String((error as Error)?.message ?? error) });
     }
     clearTimeout(timer);
     const text = await response.text();

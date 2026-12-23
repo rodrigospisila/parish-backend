@@ -62,3 +62,9 @@ export function formatCivilDate(date: Date): string {
     date.getUTCMilliseconds() === 0;
   return date.toLocaleDateString('pt-BR', { timeZone: legacyUtcMidnight ? 'UTC' : PUBLIC_TZ });
 }
+
+/** Nascimento (dd/mm/aaaa): ano 1900 = cadastro só com dia/mês → só dd/mm. */
+export function formatBirthDate(date: Date): string {
+  const formatted = formatCivilDate(date);
+  return formatted.endsWith('/1900') ? formatted.slice(0, 5) : formatted;
+}

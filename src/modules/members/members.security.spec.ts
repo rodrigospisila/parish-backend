@@ -487,10 +487,10 @@ describe('MembersService — segurança (onda 2)', () => {
     it('busca de duplicidade aplica o filtro de escopo do ator', async () => {
       prisma.member.findFirst.mockResolvedValue({ id: 'dup' });
       await expect(
-        service.create({ fullName: 'Z', communityId: 'c1', cpf: '123.456.789-00' } as any, parishAdminP1),
+        service.create({ fullName: 'Z', communityId: 'c1', cpf: '529.982.247-25' } as any, parishAdminP1),
       ).rejects.toThrow('CPF já cadastrado');
       expect(prisma.member.findFirst).toHaveBeenCalledWith({
-        where: { AND: [{ community: { parishId: 'p1' } }, { cpf: '12345678900' }] },
+        where: { AND: [{ community: { parishId: 'p1' } }, { cpf: '52998224725' }] },
         select: { id: true, deletedAt: true },
       });
     });
@@ -498,7 +498,7 @@ describe('MembersService — segurança (onda 2)', () => {
     it('BCAD-04: CPF de cadastro EXCLUÍDO no escopo aponta para a restauração', async () => {
       prisma.member.findFirst.mockResolvedValue({ id: 'dup', deletedAt: new Date() });
       await expect(
-        service.create({ fullName: 'Z', communityId: 'c1', cpf: '123.456.789-00' } as any, parishAdminP1),
+        service.create({ fullName: 'Z', communityId: 'c1', cpf: '529.982.247-25' } as any, parishAdminP1),
       ).rejects.toThrow('cadastro excluído');
     });
 
@@ -515,7 +515,7 @@ describe('MembersService — segurança (onda 2)', () => {
       );
 
       const err = await service
-        .create({ fullName: 'Z', communityId: 'c1', cpf: '12345678900' } as any, parishAdminP1)
+        .create({ fullName: 'Z', communityId: 'c1', cpf: '52998224725' } as any, parishAdminP1)
         .catch((e) => e);
       expect(err).toBeInstanceOf(ConflictException);
       expect(err.message).not.toMatch(/cadastrad/i);

@@ -248,7 +248,9 @@ export class EventsController {
   }
 
   // Participant management — o fiel inscreve/remove a si e aos dependentes;
-  // terceiros exigem coordenação com escopo sobre o evento (regra no service)
+  // terceiros exigem coordenação com escopo sobre o evento (regra no service).
+  // SEM CLIENTE no lançamento (nem painel nem app têm inscrição em evento):
+  // fora da documentação pública até o fluxo de inscrição existir.
   @Post(':id/participants')
   @PlanGated('events', 'event')
   @UseGuards(JwtAuthGuard)
@@ -332,6 +334,9 @@ export class EventsController {
   // ============================================
   // ASSIGNMENT MANAGEMENT (ESCALA)
   // ============================================
+  // Escalação direta por evento e check-in daqui: SEM CLIENTE no lançamento (o
+  // painel e o app escalam e fazem check-in por /schedules). Fora da
+  // documentação pública até ligar ou remover.
 
   @Post(':id/pastorals/:pastoralId/assignments')
   @PlanGated('schedules', 'event') // escala é recurso pago (plano da comunidade do evento)

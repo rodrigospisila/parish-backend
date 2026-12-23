@@ -889,3 +889,124 @@ describe('R4#17 — oferta de visitante já estornada à mão (antes da correç�
     expect(lines(ctx).filter((t) => t.type === 'EXPENSE' && t.category === 'Ofertas').map((t) => t.id)).toEqual(['manual-rev']);
   });
 });
+
+describe('BDIZ-14 — autorização de Pix Automático ativada tarde no banco', () => {
+  const schedule = (over: Row) => ({
+    memberId: 'm1',
+    parishId: 'p1',
+    amount: 50,
+    dayOfMonth: 10,
+    mode: 'PIX_AUTOMATIC',
+    provider: 'ASAAS',
+    providerSubscriptionRef: null,
+    nextDueDate: null,
+    lastError: null,
+    member: { id: 'm1', userId: 'u-fiel', communityId: 'c1', fullName: 'Maria Dizimista' },
+    ...over,
+  });
+  const activated = { kind: 'authorization', eventName: 'PIX_AUTOMATIC_RECURRING_AUTHORIZATION_ACTIVATED', authorizationRef: 'auth_old', authorizationStatus: 'ACTIVE', subscriptionRef: null, paymentId: null };
+
+  it('com outro dízimo automático aberto: cancela a antiga no provedor, avisa a tesouraria e não reativa', async () => {
+    const ctx = setup();
+    ctx.prisma.tables.user.push({ id: 'u-admin', isActive: true, parishId: 'p1', role: UserRole.PARISH_ADMIN });
+    ctx.prisma.tables.titheSchedule.push(
+      schedule({ id: 's-old', status: 'FAILED', providerAuthorizationRef: 'auth_old' }),
+      schedule({ id: 's-new', status: 'ACTIVE', providerAuthorizationRef: 'auth_new', providerSubscriptionRef: 'sub_new' }),
+    );
+    jest.spyOn(ctx.provider, 'getAuthorization').mockResolvedValue({ status: 'ACTIVE', subscriptionRef: 'sub_old' } as any);
+    const cancel = jest.spyOn(ctx.provider, 'cancelSubscription').mockResolvedValue(undefined);
+    await (ctx.tithe as any).processWebhookEvent(ctx.provider, parishRow(), activated);
+    expect(cancel).toHaveBeenCalledWith({ providerRef: 'sub_old', authorizationRef: 'auth_old' });
+    expect(ctx.prisma.tables.titheSchedule.map((s: Row) => [s.id, s.status])).toEqual([['s-old', 'FAILED'], ['s-new', 'ACTIVE']]);
+    expect(ctx.notifications.notifyUsers).toHaveBeenCalledWith(['u-admin'], expect.anything(), 'Autorização antiga de dízimo automático cancelada', expect.any(String), expect.anything());
+    // O fiel também é avisado (o banco dele mostra a autorização cancelada)
+    expect(ctx.notifications.notifyUsers).toHaveBeenCalledWith(['u-fiel'], expect.anything(), 'Autorização antiga cancelada', expect.any(String), expect.anything());
+  });
+
+  it('com o outro só pendente: vale a autorização aprovada no banco e o pendente é encerrado', async () => {
+    const ctx = setup();
+    ctx.prisma.tables.titheSchedule.push(
+      schedule({ id: 's-old', status: 'FAILED', providerAuthorizationRef: 'auth_old' }),
+      schedule({ id: 's-new', status: 'PENDING_AUTHORIZATION', providerAuthorizationRef: 'auth_new', providerSubscriptionRef: null, authorizationPayload: 'qr-novo' }),
+    );
+    jest.spyOn(ctx.provider, 'getAuthorization').mockImplementation(async (ref: string) =>
+      (ref === 'auth_old' ? { status: 'ACTIVE', subscriptionRef: 'sub_old' } : { status: 'CREATED', subscriptionRef: null }) as any,
+    );
+    const cancel = jest.spyOn(ctx.provider, 'cancelSubscription').mockResolvedValue(undefined);
+    await (ctx.tithe as any).processWebhookEvent(ctx.provider, parishRow(), activated);
+    expect(cancel).toHaveBeenCalledTimes(1);
+    expect(cancel).toHaveBeenCalledWith({ providerRef: null, authorizationRef: 'auth_new' });
+    expect(ctx.prisma.tables.titheSchedule.map((s: Row) => [s.id, s.status])).toEqual([['s-old', 'ACTIVE'], ['s-new', 'CANCELLED']]);
+    expect(ctx.prisma.tables.titheSchedule[0]).toMatchObject({ providerSubscriptionRef: 'sub_old', lastError: null });
+    expect(ctx.prisma.tables.titheSchedule[1]).toMatchObject({ authorizationPayload: null });
+    expect(ctx.notifications.notifyUsers).toHaveBeenCalledWith(['u-fiel'], expect.anything(), 'Dízimo automático ativado ✅', expect.stringContaining('Mantivemos só um dízimo automático'), expect.anything());
+  });
+
+  it('com o outro pendente já aprovado no banco: cancela a antiga e mantém o novo', async () => {
+    const ctx = setup();
+    ctx.prisma.tables.titheSchedule.push(
+      schedule({ id: 's-old', status: 'FAILED', providerAuthorizationRef: 'auth_old' }),
+      schedule({ id: 's-new', status: 'PENDING_AUTHORIZATION', providerAuthorizationRef: 'auth_new' }),
+    );
+    jest.spyOn(ctx.provider, 'getAuthorization').mockImplementation(async (ref: string) =>
+      ({ status: 'ACTIVE', subscriptionRef: ref === 'auth_old' ? 'sub_old' : 'sub_new' }) as any,
+    );
+    const cancel = jest.spyOn(ctx.provider, 'cancelSubscription').mockResolvedValue(undefined);
+    await (ctx.tithe as any).processWebhookEvent(ctx.provider, parishRow(), activated);
+    expect(cancel).toHaveBeenCalledWith({ providerRef: 'sub_old', authorizationRef: 'auth_old' });
+    expect(ctx.prisma.tables.titheSchedule.map((s: Row) => [s.id, s.status])).toEqual([['s-old', 'FAILED'], ['s-new', 'PENDING_AUTHORIZATION']]);
+  });
+
+  it('sem outro aberto: a autorização ativada no banco volta a valer no app', async () => {
+    const ctx = setup();
+    ctx.prisma.tables.titheSchedule.push(schedule({ id: 's-old', status: 'FAILED', providerAuthorizationRef: 'auth_old' }));
+    jest.spyOn(ctx.provider, 'getAuthorization').mockResolvedValue({ status: 'ACTIVE', subscriptionRef: 'sub_old' } as any);
+    const cancel = jest.spyOn(ctx.provider, 'cancelSubscription').mockResolvedValue(undefined);
+    await (ctx.tithe as any).processWebhookEvent(ctx.provider, parishRow(), activated);
+    expect(cancel).not.toHaveBeenCalled();
+    expect(ctx.prisma.tables.titheSchedule[0]).toMatchObject({ status: 'ACTIVE', providerSubscriptionRef: 'sub_old' });
+  });
+});
+
+describe('RB-FINANCAS-02 — falha do provedor ao ativar o dízimo automático', () => {
+  it('não afirma falta de resposta e avisa a tesouraria uma vez por dia', async () => {
+    const ctx = setup();
+    ctx.prisma.tables.member[0].cpf = '12345678909';
+    ctx.prisma.tables.user.push({ id: 'u-admin', isActive: true, parishId: 'p1', role: UserRole.PARISH_ADMIN });
+    const fiel = { id: 'u-fiel', role: UserRole.FAITHFUL } as any;
+    const dto = { amount: 50, dayOfMonth: 10 };
+    await expect(ctx.tithe.createSchedule(fiel, dto)).rejects.toThrow('procure a secretaria da paróquia');
+    await expect(ctx.tithe.createSchedule(fiel, dto)).rejects.toThrow('procure a secretaria da paróquia');
+    const failed = ctx.prisma.tables.titheSchedule as Row[];
+    expect(failed.map((s) => s.status)).toEqual(['FAILED', 'FAILED']);
+    expect(failed[0].lastError).not.toContain('não respondeu');
+    const treasury = (ctx.notifications.notifyUsers as jest.Mock).mock.calls.filter((c) => c[2] === 'Falha ao ativar dízimo automático');
+    expect(treasury).toHaveLength(1);
+    expect(treasury[0][0]).toEqual(['u-admin']);
+  });
+});
+
+describe('BDIZ-09 — limite de ofertas em aberto por e-mail', () => {
+  // Prazo maior: gera o QR do Pix estático (lento em máquina carregada)
+  it('ofertas criadas por outra conexão com o e-mail de alguém não travam o dono do e-mail', async () => {
+    const gifts = Array.from({ length: 5 }, (_, i) => ({ id: `ga${i}`, parishId: 'p1', email: 'alvo@exemplo.org', createdByIp: '10.0.0.66', status: 'CREATED', method: 'PIX_STATIC', txid: `VSA${i}`, receiptToken: `token-a${i}-xxxxxxxxxxxx` }));
+    const ctx = setup({ gifts });
+    const dto = { name: 'Dona do E-mail', email: 'alvo@exemplo.org', amount: 30, paymentMethod: 'PIX' };
+    await expect(ctx.guest.create('p1', dto, '10.0.0.66')).rejects.toThrow('Você já tem ofertas em aberto');
+    const out: any = await ctx.guest.create('p1', dto, '10.0.0.1');
+    expect(out).toMatchObject({ status: 'CREATED', method: 'PIX_STATIC' });
+  }, 30_000);
+});
+
+describe('BDIZ-11 — estorno de lançamento manual da campanha', () => {
+  it('trava pelo lançamento e estorna uma vez só', async () => {
+    const ctx = setup();
+    ctx.prisma.tables.titheCampaign.push({ id: 'camp1', parishId: 'p1', communityId: null, kind: 'CAMPAIGN', status: 'ACTIVE', code: 'ABC123', name: 'Reforma', goalAmount: 1000 });
+    ctx.prisma.tables.financialTransaction.push({ id: 'ft-manual', type: 'INCOME', category: 'Ofertas', amount: 40, description: 'Bingo', campaignId: 'camp1', parishId: 'p1', communityId: null, dioceseId: 'd1', titheIntentId: null, guestGiftId: null, reversalOfId: null });
+    const campaigns = new TitheCampaignsService(ctx.prisma, ctx.tithe, ctx.audit, ctx.notifications, {} as any);
+    await campaigns.reverseEntry(admin, 'camp1', 'ft-manual');
+    await expect(campaigns.reverseEntry(admin, 'camp1', 'ft-manual')).rejects.toThrow('Este lançamento já foi estornado');
+    expect(ctx.prisma.$queryRaw).toHaveBeenCalled();
+    expect(lines(ctx).filter((t) => t.reversalOfId === 'ft-manual')).toHaveLength(1);
+  });
+});

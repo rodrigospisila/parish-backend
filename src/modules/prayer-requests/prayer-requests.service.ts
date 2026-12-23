@@ -10,6 +10,7 @@ import { NotificationsService } from '../notifications/notifications.service';
 import { isRoleAtLeast } from '../auth/constants/role-hierarchy';
 import { PlanAccessService } from '../plans/plan-access.service';
 import { planFilter } from '../../common/plan-list';
+import { todayYmd } from '../../common/schedule-time';
 
 /** Autor visto por quem NÃO modera: só o nome (nada de id, e-mail ou cadastro). */
 const AUTHOR_PUBLIC = { select: { fullName: true } } as const;
@@ -874,15 +875,23 @@ export class PrayerRequestsService {
       throw new ForbiddenException('Apenas pedidos aprovados podem receber orações');
     }
 
-    // Só o contador: a linha completa exporia memberId de pedido anônimo
-    return this.prisma.prayerRequest.update({
-      where: { id },
-      data: {
-        prayerCount: {
-          increment: 1,
-        },
-      },
-      select: { id: true, prayerCount: true },
+    // Uma oração por pessoa, por pedido, por dia (Brasília): tocar de novo
+    // devolve o contador sem somar. Só o contador: a linha completa exporia
+    // memberId de pedido anônimo
+    const select = { id: true, prayerCount: true } as const;
+    return this.prisma.$transaction(async (tx) => {
+      const { count } = await tx.prayerRequestPrayer.createMany({
+        data: [{ prayerRequestId: id, userId: currentUser.id, day: todayYmd() }],
+        skipDuplicates: true,
+      });
+      if (count === 0) {
+        return tx.prayerRequest.findUniqueOrThrow({ where: { id }, select });
+      }
+      return tx.prayerRequest.update({
+        where: { id },
+        data: { prayerCount: { increment: 1 } },
+        select,
+      });
     });
   }
 

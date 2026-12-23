@@ -34,7 +34,8 @@ describe('AuthService — sessão por aparelho e refresh token', () => {
   beforeEach(async () => {
     prisma = {
       user: {
-        findUnique: jest.fn().mockResolvedValue(user),
+        // por celular (conferência de 'celular já tem conta' no cadastro): ninguém; pelo resto, o usuário
+        findUnique: jest.fn().mockImplementation(({ where }: any) => Promise.resolve(where?.phone ? null : user)),
         findFirst: jest.fn().mockResolvedValue(null),
         update: jest.fn(),
         updateMany: jest.fn().mockResolvedValue({ count: 1 }),
@@ -395,6 +396,16 @@ describe('AuthService — sessão por aparelho e refresh token', () => {
       expect(tx.member.updateMany).not.toHaveBeenCalled();
       expect(members.ensureProfileForUser.mock.calls[0][1].phone).toBeNull();
       expect(members.ensureProfileForUser.mock.calls[0][2]).toBeUndefined();
+    });
+
+    it('celular verificado que já é de outra conta (mesmos dígitos, gravado formatado) → 409 sem abrir transação', async () => {
+      otp.decodeVerifiedPhoneToken.mockReturnValue('+5542999998883');
+      prisma.$queryRaw.mockResolvedValueOnce([{ id: 'u-antigo' }]);
+
+      await expect(
+        service.register({ email: 'nova@x.com', password: 'SenhaForte@123', name: 'Nova', communityId: 'c1', verifiedPhoneToken: 'tok' } as any),
+      ).rejects.toThrow('Este celular já tem conta no Parish');
+      expect(prisma.$transaction).not.toHaveBeenCalled();
     });
 
     it('celular verificado adota o membro cadastrado com telefone FORMATADO (comparação por dígitos)', async () => {

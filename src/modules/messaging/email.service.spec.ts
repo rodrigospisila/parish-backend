@@ -34,4 +34,18 @@ describe('EmailService.trySend', () => {
 
     await expect(service.trySend('pessoa@exemplo.com', 'Código', 'texto')).resolves.toBe(false);
   });
+
+  it('o log da falha não traz o endereço que o servidor SMTP repete na mensagem (BCON-10)', async () => {
+    sendMail.mockRejectedValue(
+      Object.assign(new Error('Recipient address rejected: <pessoa@exemplo.com>'), { code: 'EENVELOPE', responseCode: 550 }),
+    );
+    const service = new EmailService(config);
+    const warn = jest.spyOn((service as any).logger, 'warn').mockImplementation(() => undefined);
+
+    await expect(service.trySend('pessoa@exemplo.com', 'Código', 'texto')).resolves.toBe(false);
+    const line = String(warn.mock.calls[0][0]);
+    expect(line).not.toContain('pessoa@exemplo.com');
+    expect(line).toContain('[e-mail]');
+    expect(line).toContain('código EENVELOPE/550');
+  });
 });

@@ -31,7 +31,7 @@ export class CreateClaimDto {
 
   @IsOptional()
   @IsString({ message: 'Celular inválido' })
-  @MaxLength(30)
+  @MaxLength(30, { message: 'Celular inválido' })
   phone?: string;
 
   /** Cargo declarado: pároco, administrador paroquial, vigário, secretária, coordenador, ecônomo... */
@@ -41,19 +41,19 @@ export class CreateClaimDto {
   role: string;
 
   @IsOptional()
-  @IsString()
+  @IsString({ message: 'Mensagem inválida' })
   @MaxLength(1000, { message: 'Mensagem muito longa (até 1000 caracteres)' })
   message?: string;
 
   /** Link da provisão do pároco / carta da cúria (revisão manual) */
   @IsOptional()
   @IsUrl({ protocols: ['https'], require_protocol: true }, { message: 'Link do documento inválido (use https://)' })
-  @MaxLength(500)
+  @MaxLength(500, { message: 'Link do documento muito longo (até 500 caracteres)' })
   evidenceUrl?: string;
 
   @IsOptional()
-  @IsString()
-  @MaxLength(40)
+  @IsString({ message: 'Comunidade inválida' })
+  @MaxLength(40, { message: 'Comunidade inválida' })
   communityId?: string;
 
   @IsBoolean({ message: 'Consentimento inválido' })
@@ -107,7 +107,7 @@ export class ReviewClaimDto {
   action: 'APPROVE' | 'REJECT';
 
   @IsOptional()
-  @IsString()
+  @IsString({ message: 'Observação inválida' })
   @MaxLength(1000, { message: 'Observação muito longa (até 1000 caracteres)' })
   note?: string;
 }

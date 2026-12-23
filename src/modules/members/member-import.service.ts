@@ -14,6 +14,7 @@ import { PlanAccessService } from '../plans/plan-access.service';
 import { MEMBER_LIMIT_MESSAGE } from '../plans/member-limit.guard';
 import { PLAN_REQUIRED_MESSAGE } from '../plans/plan-feature.guard';
 import { EnforcementHitsService } from '../../common/enforcement-hits.service';
+import { ProductEventsService } from '../product-events/product-events.service';
 import { MembersService } from './members.service';
 import {
   DuplicateReason,
@@ -127,6 +128,8 @@ export class MemberImportService {
     @Optional() private readonly planAccess?: PlanAccessService,
     // Contagem do que o plano barra (ou barraria); no app vem do CommonModule (global)
     @Optional() private readonly hits?: EnforcementHitsService,
+    // Uso do produto (só contagem, sem dado pessoal): importação concluída
+    @Optional() private readonly productEvents?: ProductEventsService,
   ) {}
 
   async run(request: ImportRequest, currentUser: CurrentUser) {
@@ -173,6 +176,15 @@ export class MemberImportService {
 
     const toCreate = results.filter((r) => r.action === 'CREATE').length;
     const memberLimit = await this.memberLimit(community.id, toCreate, currentUser);
+    if (!dryRun && memberLimit?.exceeds) {
+      // Contagem para o painel da Plataforma (como o MemberLimitGuard faz no POST /members)
+      this.hits?.record({
+        kind: 'PLAN_MEMBER_LIMIT',
+        communityId: community.id,
+        userId: currentUser.id,
+        mode: memberLimit.enforced ? 'on' : 'log',
+      });
+    }
     if (!dryRun && memberLimit?.exceeds && memberLimit.enforced) {
       throw new ForbiddenException({
         code: 'PLAN_MEMBER_LIMIT',
@@ -225,6 +237,9 @@ export class MemberImportService {
           cpfOutOfScope: parsed.filter((row) => !!row.data?.cpf && foreignCpfs.has(row.data.cpf)).length,
         },
       });
+      if (summary.created + summary.updated > 0) {
+        this.productEvents?.record('import_done', 'web', { userId: currentUser.id, role: currentUser.role }, community.id);
+      }
       if (memberLimit?.exceeds && !memberLimit.enforced) {
         this.logger.warn(
           `[PLAN_ENFORCEMENT=log] importação passou da faixa: community=${community.id} ` +

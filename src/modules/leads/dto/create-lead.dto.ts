@@ -12,56 +12,56 @@ export const PUBLIC_LEAD_SOURCES = ['SITE', 'DEMO_REQUEST', 'PLAN_REQUEST'] as c
  * campo escondido no formulário, que pessoas deixam vazio e robôs preenchem.
  */
 export class CreateLeadDto {
-  @IsString()
+  @IsString({ message: 'Informe o seu nome' })
   @MinLength(2, { message: 'Informe o seu nome' })
-  @MaxLength(120)
+  @MaxLength(120, { message: 'Nome muito longo (até 120 caracteres)' })
   name: string;
 
   @IsOptional()
   @IsEmail({}, { message: 'E-mail inválido' })
-  @MaxLength(160)
+  @MaxLength(160, { message: 'E-mail muito longo' })
   email?: string;
 
   @IsOptional()
-  @IsString()
-  @MaxLength(30)
+  @IsString({ message: 'Telefone inválido' })
+  @MaxLength(30, { message: 'Telefone inválido' })
   @Matches(/^[\d\s()+.-]*$/, { message: 'Telefone inválido' })
   phone?: string;
 
   /** Cargo declarado: pároco, secretária, coordenador... */
   @IsOptional()
-  @IsString()
-  @MaxLength(80)
+  @IsString({ message: 'Função inválida' })
+  @MaxLength(80, { message: 'Função muito longa (até 80 caracteres)' })
   role?: string;
 
   @IsOptional()
-  @IsString()
-  @MaxLength(160)
+  @IsString({ message: 'Nome da paróquia inválido' })
+  @MaxLength(160, { message: 'Nome da paróquia muito longo (até 160 caracteres)' })
   parishName?: string;
 
   @IsOptional()
-  @IsString()
-  @MaxLength(100)
+  @IsString({ message: 'Cidade inválida' })
+  @MaxLength(100, { message: 'Nome da cidade muito longo (até 100 caracteres)' })
   city?: string;
 
   @IsOptional()
-  @IsString()
+  @IsString({ message: 'UF inválida' })
   @Matches(/^[A-Za-z]{2}$/, { message: 'UF inválida' })
   state?: string;
 
   /** Paróquia do território (busca no site); id fora do formato ou inexistente é descartado */
   @IsOptional()
-  @IsString()
-  @MaxLength(40)
+  @IsString({ message: 'Paróquia inválida' })
+  @MaxLength(40, { message: 'Paróquia inválida' })
   parishId?: string;
 
   @IsOptional()
-  @IsString()
-  @MaxLength(2000)
+  @IsString({ message: 'Mensagem inválida' })
+  @MaxLength(2000, { message: 'Mensagem muito longa (até 2000 caracteres)' })
   message?: string;
 
   @IsOptional()
-  @IsIn(PUBLIC_LEAD_SOURCES)
+  @IsIn(PUBLIC_LEAD_SOURCES, { message: 'Origem do contato inválida' })
   source?: (typeof PUBLIC_LEAD_SOURCES)[number];
 
   @Equals(true, { message: 'É preciso autorizar o contato para enviar' })
@@ -69,7 +69,7 @@ export class CreateLeadDto {
 
   /** Honeypot — deve chegar vazio */
   @IsOptional()
-  @IsString()
-  @MaxLength(300)
+  @IsString({ message: 'Campo inválido' })
+  @MaxLength(300, { message: 'Campo inválido' })
   website?: string;
 }

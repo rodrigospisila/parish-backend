@@ -604,21 +604,25 @@ export class TitheCampaignsService {
     if (!entry) throw new NotFoundException('Lançamento manual não encontrado nesta campanha');
     const scope = await this.tithe.financeScope(user);
     if (scope.communityIds && entry.communityId && !scope.communityIds.includes(entry.communityId)) throw new ForbiddenException('Comunidade fora do seu escopo');
-    const already = await this.prisma.financialTransaction.findFirst({ where: { reversalOfId: entry.id }, select: { id: true } });
-    if (already) throw new BadRequestException('Este lançamento já foi estornado');
-    const reversal = await this.prisma.financialTransaction.create({
-      data: {
-        type: TransactionType.EXPENSE,
-        category: entry.category,
-        amount: entry.amount,
-        description: `Estorno — ${entry.description ?? 'lançamento manual'}`.slice(0, 250),
-        date: new Date(`${civilDay(new Date())}T12:00:00.000Z`),
-        communityId: entry.communityId,
-        parishId: entry.parishId,
-        dioceseId: entry.dioceseId,
-        campaignId: campaign.id,
-        reversalOfId: entry.id,
-      },
+    // Trava por lançamento (a mesma do estorno do Financeiro): duplo clique estorna uma vez só
+    const reversal = await this.prisma.$transaction(async (tx) => {
+      await tx.$queryRaw`SELECT pg_advisory_xact_lock(hashtext(${'parish:finance-reversal:' + entry.id}))::text`;
+      const already = await tx.financialTransaction.findFirst({ where: { reversalOfId: entry.id }, select: { id: true } });
+      if (already) throw new BadRequestException('Este lançamento já foi estornado');
+      return tx.financialTransaction.create({
+        data: {
+          type: TransactionType.EXPENSE,
+          category: entry.category,
+          amount: entry.amount,
+          description: `Estorno — ${entry.description ?? 'lançamento manual'}`.slice(0, 250),
+          date: new Date(`${civilDay(new Date())}T12:00:00.000Z`),
+          communityId: entry.communityId,
+          parishId: entry.parishId,
+          dioceseId: entry.dioceseId,
+          campaignId: campaign.id,
+          reversalOfId: entry.id,
+        },
+      });
     });
     await this.auditService.log({
       actor: this.tithe.auditActor(user),

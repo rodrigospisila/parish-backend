@@ -94,7 +94,8 @@ export class PastoralsService {
     }
 
     if (currentUser.role === UserRole.COMMUNITY_COORDINATOR) {
-      if (pastoral.communityId !== currentUser.communityId) {
+      // Principal + comunidades atribuídas por um superior (vínculo de gestão)
+      if (!(await this.hierarchyService.isCommunityInScope(currentUser, pastoral.communityId))) {
         throw new ForbiddenException('Você não tem permissão para acessar esta pastoral');
       }
       return;
@@ -137,7 +138,7 @@ export class PastoralsService {
     });
 
     if (!pastoralMember) {
-      throw new NotFoundException('Vinculo não encontrado');
+      throw new NotFoundException('Vínculo não encontrado');
     }
 
     if (pastoralMember.communityPastoralId) {
@@ -151,7 +152,7 @@ export class PastoralsService {
     }
 
     // Vínculo sem pastoral nem grupo: não há escopo para validar — negar
-    throw new ForbiddenException('Você não tem permissão para alterar este vinculo');
+    throw new ForbiddenException('Você não tem permissão para alterar este vínculo');
   }
 
   // ============================================
@@ -161,7 +162,7 @@ export class PastoralsService {
   async createGlobalPastoral(dto: CreateGlobalPastoralDto, userRole: UserRole) {
     // Apenas SYSTEM_ADMIN pode criar pastorais globais
     if (userRole !== UserRole.SYSTEM_ADMIN) {
-      throw new ForbiddenException('Apenas SYSTEM_ADMIN pode criar pastorais globais');
+      throw new ForbiddenException('Só a equipe da plataforma cadastra pastorais no catálogo');
     }
 
     // Verificar se já existe pastoral com esse nome
@@ -184,15 +185,15 @@ export class PastoralsService {
     });
   }
 
+  /**
+   * Item do catálogo (rota aberta a qualquer logado). Só a contagem de uso:
+   * a lista de comunidades do país com o cadastro inteiro delas não sai aqui.
+   */
   async findOneGlobalPastoral(id: string) {
     const pastoral = await this.prisma.globalPastoral.findUnique({
       where: { id },
       include: {
-        communityPastorals: {
-          include: {
-            community: true,
-          },
-        },
+        _count: { select: { communityPastorals: { where: { deletedAt: null } } } },
       },
     });
 
@@ -205,7 +206,7 @@ export class PastoralsService {
 
   async updateGlobalPastoral(id: string, dto: UpdateGlobalPastoralDto, userRole: UserRole) {
     if (userRole !== UserRole.SYSTEM_ADMIN) {
-      throw new ForbiddenException('Apenas SYSTEM_ADMIN pode editar pastorais globais');
+      throw new ForbiddenException('Só a equipe da plataforma altera o catálogo de pastorais');
     }
 
     await this.findOneGlobalPastoral(id);
@@ -232,7 +233,7 @@ export class PastoralsService {
 
   async removeGlobalPastoral(id: string, userRole: UserRole) {
     if (userRole !== UserRole.SYSTEM_ADMIN) {
-      throw new ForbiddenException('Apenas SYSTEM_ADMIN pode excluir pastorais globais');
+      throw new ForbiddenException('Só a equipe da plataforma exclui pastorais do catálogo');
     }
 
     await this.findOneGlobalPastoral(id);
@@ -323,6 +324,14 @@ export class PastoralsService {
 
     if (existing && !existing.deletedAt) {
       throw new BadRequestException('Esta pastoral já existe nesta comunidade');
+    }
+
+    // Item desativado no catálogo não gera pastoral nova (reativar a que a
+    // comunidade já teve continua valendo)
+    if (!existing && globalPastoral.status !== 'ACTIVE') {
+      throw new BadRequestException(
+        'Esta pastoral não está mais disponível no catálogo. Escolha outra ou fale com o suporte do Parish.',
+      );
     }
 
     // Excluída antes (soft delete): o índice único (globalPastoralId,
@@ -435,6 +444,15 @@ export class PastoralsService {
           // Multi-comunidade: a comunidade SOLICITADA vale quando o membro tem
           // vínculo ATIVO com ela (app com "comunidade em foco" secundária)
           if (communityId && communityId !== currentUser.communityId) {
+            // Coordenador de comunidade: comunidade atribuída por um superior
+            if (
+              currentUser.role === UserRole.COMMUNITY_COORDINATOR &&
+              (await this.hierarchyService.isCommunityInScope(currentUser, communityId))
+            ) {
+              delete where.community;
+              where.communityId = communityId;
+              break;
+            }
             const requesterMember = await this.prisma.member.findFirst({
               where: { userId: currentUser.id, deletedAt: null },
               select: { id: true },
@@ -464,6 +482,33 @@ export class PastoralsService {
           if (parishId && ownParishId && ownParishId === parishId) {
             delete where.communityId;
             where.community = { parishId };
+          } else if (currentUser.role === UserRole.COMMUNITY_COORDINATOR && !communityId) {
+            // Coordenação de várias comunidades: principal + atribuídas
+            const scopeIds = await this.hierarchyService.getCommunityScopeIds(currentUser);
+            if (!scopeIds.length) return [];
+            delete where.community;
+            where.communityId = { in: scopeIds };
+          } else if (
+            currentUser.role === UserRole.PASTORAL_COORDINATOR &&
+            (!communityId || communityId !== currentUser.communityId)
+          ) {
+            // Pastoral coordenada em comunidade que não é a principal (vínculo
+            // de gestão da própria pastoral): sem comunidade pedida, a principal
+            // + as que coordena; com outra comunidade pedida, só as que coordena nela
+            const coordinated = await this.getScopedPastoralIds(currentUser);
+            delete where.community;
+            if (communityId) {
+              where.communityId = communityId;
+              where.id = { in: coordinated };
+            } else {
+              const clauses: any[] = [
+                ...(currentUser.communityId ? [{ communityId: currentUser.communityId }] : []),
+                ...(coordinated.length ? [{ id: { in: coordinated } }] : []),
+              ];
+              if (!clauses.length) return [];
+              delete where.communityId;
+              where.OR = clauses;
+            }
           } else if (currentUser.communityId) {
             delete where.community;
             where.communityId = currentUser.communityId;
@@ -521,8 +566,12 @@ export class PastoralsService {
 
     const coordinatedIds =
       currentUser.role === UserRole.PASTORAL_COORDINATOR ? await this.getScopedPastoralIds(currentUser) : [];
+    const managedCommunityIds =
+      currentUser.role === UserRole.COMMUNITY_COORDINATOR
+        ? await this.hierarchyService.getCommunityScopeIds(currentUser)
+        : [];
     return pastorals.map((pastoral) =>
-      this.canSeeTeamContacts(pastoral, currentUser, coordinatedIds)
+      this.canSeeTeamContacts(pastoral, currentUser, coordinatedIds, managedCommunityIds)
         ? pastoral
         : { ...pastoral, members: pastoral.members.map((link) => this.withoutContacts(link)) },
     );
@@ -532,14 +581,15 @@ export class PastoralsService {
    * Telefone/e-mail da equipe na LISTAGEM: espelha o ensurePastoralAccess sem
    * consultar por pastoral. A consulta já veio filtrada pelo escopo do usuário;
    * DIOCESAN/PARISH_ADMIN só recebem pastorais da própria diocese/paróquia.
-   * Coordenador de comunidade: só a própria comunidade (a lista pode trazer a
-   * paróquia inteira ou uma comunidade de vínculo secundário). Coordenador de
-   * pastoral: só as pastorais que COORDENA. Fiel/voluntário: nunca.
+   * Coordenador de comunidade: só as comunidades do escopo de gestão (a lista
+   * pode trazer a paróquia inteira ou uma comunidade de vínculo de fé).
+   * Coordenador de pastoral: só as pastorais que COORDENA. Fiel/voluntário: nunca.
    */
   private canSeeTeamContacts(
     pastoral: { id: string; communityId: string },
     currentUser: SessionUser,
     coordinatedIds: string[],
+    managedCommunityIds: string[],
   ): boolean {
     switch (currentUser.role) {
       case UserRole.SYSTEM_ADMIN:
@@ -547,7 +597,7 @@ export class PastoralsService {
       case UserRole.PARISH_ADMIN:
         return true;
       case UserRole.COMMUNITY_COORDINATOR:
-        return !!currentUser.communityId && pastoral.communityId === currentUser.communityId;
+        return managedCommunityIds.includes(pastoral.communityId);
       case UserRole.PASTORAL_COORDINATOR:
         return coordinatedIds.includes(pastoral.id);
       default:
@@ -1082,7 +1132,7 @@ export class PastoralsService {
     });
 
     if (!existing) {
-      throw new NotFoundException('Vinculo de membro não encontrado');
+      throw new NotFoundException('Vínculo de membro não encontrado');
     }
 
     const normalizedRole = dto.role !== undefined ? this.normalizeMemberRole(dto.role) : undefined;

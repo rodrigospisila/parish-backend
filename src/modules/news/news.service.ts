@@ -80,7 +80,7 @@ export class NewsService {
     });
 
     if (!community) {
-      throw new NotFoundException(`Comunidade com ID ${communityId} não encontrada`);
+      throw new NotFoundException('Comunidade não encontrada');
     }
 
     // Escopo: o autor só publica em comunidades do seu alcance
@@ -196,7 +196,7 @@ export class NewsService {
       this.planAccess.enforcement() === 'on' &&
       !(await this.planAccess.communityHasAccess(news.communityId))
     ) {
-      throw new NotFoundException(`Notícia com ID ${id} não encontrada`);
+      throw new NotFoundException('Aviso não encontrado');
     }
     return news;
   }
@@ -216,7 +216,7 @@ export class NewsService {
     });
 
     if (!news) {
-      throw new NotFoundException(`Notícia com ID ${id} não encontrada`);
+      throw new NotFoundException('Aviso não encontrado');
     }
 
     return news;
@@ -248,7 +248,7 @@ export class NewsService {
         select: { id: true },
       });
       if (!target) {
-        throw new NotFoundException(`Comunidade com ID ${updateNewsDto.communityId} não encontrada`);
+        throw new NotFoundException('Comunidade não encontrada');
       }
       await this.assertCanManageNews(updateNewsDto.communityId, currentUser);
     }

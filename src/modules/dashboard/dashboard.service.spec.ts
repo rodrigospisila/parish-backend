@@ -229,4 +229,25 @@ describe('DashboardService — escopo do Início (onda 0)', () => {
       expect(access.communityHasAccess).not.toHaveBeenCalled();
     });
   });
+
+  describe('aniversariantes (BDIZ-15)', () => {
+    afterEach(() => jest.useRealTimers());
+
+    it('29/02 em ano não bissexto aparece em 28/02, sem ir para o topo como se fosse hoje', async () => {
+      jest.useFakeTimers({ now: new Date('2027-02-25T15:00:00.000Z'), doNotFake: ['nextTick', 'setImmediate'] });
+      prisma.$queryRaw.mockImplementation(async (query: any) =>
+        /birthDate/.test(query?.sql ?? '')
+          ? [
+              { id: 'm-hoje', fullName: 'Ana Hoje', birthDate: new Date('1990-02-25T12:00:00.000Z') },
+              { id: 'm-bissexto', fullName: 'Bruno Bissexto', birthDate: new Date('1992-02-29T12:00:00.000Z') },
+            ]
+          : [],
+      );
+      const insights = await service.getCoordinatorInsights(user(UserRole.SYSTEM_ADMIN));
+      expect(insights.community.birthdays).toEqual([
+        expect.objectContaining({ memberId: 'm-hoje', date: '2027-02-25', isToday: true }),
+        expect.objectContaining({ memberId: 'm-bissexto', date: '2027-02-28', isToday: false, age: 35 }),
+      ]);
+    });
+  });
 });

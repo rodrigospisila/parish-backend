@@ -8,7 +8,7 @@ import {
 } from '@nestjs/common';
 import { JwtService } from '@nestjs/jwt';
 import { ConfigService } from '@nestjs/config';
-import { UserRole } from '@prisma/client';
+import { Prisma, UserRole } from '@prisma/client';
 import { plainToInstance } from 'class-transformer';
 import { validate } from 'class-validator';
 import * as bcrypt from 'bcrypt';
@@ -154,6 +154,25 @@ describe('AuthService (segurança do registro - Fase 0/1)', () => {
         service.register({ email: 'maria@gmail.com', password: 'SenhaForte@123', name: 'Maria' } as any),
       ).rejects.toBeInstanceOf(ConflictException);
       expect(prisma.$transaction).not.toHaveBeenCalled();
+    });
+
+    it('BAUT-17: celular verificado de conta antiga gravada formatada → 409 antes de gravar', async () => {
+      const otp = (service as any).otpService;
+      otp.decodeVerifiedPhoneToken.mockReturnValue('+5542999998888');
+      prisma.$queryRaw.mockResolvedValue([{ id: 'antiga' }]);
+      await expect(
+        service.register({ email: 'nova@gmail.com', password: 'SenhaForte@123', name: 'Maria', verifiedPhoneToken: 't' } as any),
+      ).rejects.toThrow(new ConflictException('Este celular já tem conta no Parish. Entre com ele ou use "Esqueci a senha".'));
+      expect(prisma.$transaction).not.toHaveBeenCalled();
+    });
+
+    it('BAUT-17: duplo toque (índice único no e-mail ao gravar) → 409 com a mensagem do e-mail, não erro interno', async () => {
+      prisma.$transaction.mockRejectedValue(
+        new Prisma.PrismaClientKnownRequestError('dup', { code: 'P2002', clientVersion: 'x', meta: { target: ['email'] } }),
+      );
+      await expect(
+        service.register({ email: 'maria@gmail.com', password: 'SenhaForte@123', name: 'Maria' } as any),
+      ).rejects.toThrow(new ConflictException('Este e-mail já tem conta no Parish. Entre com ele ou use "Esqueci a senha".'));
     });
   });
 
@@ -343,6 +362,15 @@ describe('AuthService (segurança do registro - Fase 0/1)', () => {
         expect(prisma.user.findMany).toHaveBeenCalledWith(
           expect.objectContaining({ where: { email: { equals: 'maria@gmail.com', mode: 'insensitive' } } }),
         );
+      });
+
+      it('BDAD-10: digitado com maiúscula acha a conta gravada em minúsculas pelo índice único, sem o ILIKE', async () => {
+        prisma.user.findUnique.mockImplementation(({ where }: any) =>
+          Promise.resolve(where.email === 'maria@gmail.com' ? account() : null),
+        );
+        const res: any = await service.login({ email: 'Maria@Gmail.com', password: PASSWORD } as any);
+        expect(res).toHaveProperty('accessToken', 'token');
+        expect(prisma.user.findMany).not.toHaveBeenCalled();
       });
 
       it('com contas que diferem só na caixa, entra na gravada em minúsculas se nenhuma for exata', async () => {

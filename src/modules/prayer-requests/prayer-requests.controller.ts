@@ -16,6 +16,7 @@ import { UpdatePrayerRequestDto } from './dto/update-prayer-request.dto';
 import { ReportPrayerRequestDto } from './dto/report-prayer-request.dto';
 import { RejectPrayerRequestDto } from './dto/reject-prayer-request.dto';
 import { JwtAuthGuard } from '../auth/guards/jwt-auth.guard';
+import { UserThrottlerGuard } from '../auth/guards/app-throttler.guard';
 import { RolesGuard } from '../auth/guards/roles.guard';
 import { Roles } from '../auth/decorators/roles.decorator';
 import { CurrentUser } from '../auth/decorators/current-user.decorator';
@@ -207,9 +208,15 @@ export class PrayerRequestsController {
 
   // ========== CONTADOR DE ORAÇÕES ==========
 
+  /**
+   * "Rezei por isso" (conta uma vez por pessoa, por pedido, por dia). Limite
+   * por minuto POR USUÁRIO, não por IP: os fiéis no Wi-Fi da igreja ou atrás
+   * da mesma operadora não dividem o mesmo teto.
+   */
   @Post(':id/pray')
   @PlanGated('prayer-requests', 'prayerRequest')
-  @UseGuards(JwtAuthGuard)
+  @UseGuards(JwtAuthGuard, UserThrottlerGuard)
+  @Throttle({ default: { limit: 30, ttl: 60_000 } })
   incrementPrayerCount(@Param('id') id: string, @CurrentUser() user: any) {
     return this.prayerRequestsService.incrementPrayerCount(id, user);
   }

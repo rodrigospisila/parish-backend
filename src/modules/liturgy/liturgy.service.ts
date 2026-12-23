@@ -7,6 +7,7 @@ import {
 import { ConfigService } from '@nestjs/config';
 import axios from 'axios';
 import { addDaysYmd, parseYmd, todayYmd } from '../../common/schedule-time';
+import { timeZoneForState } from '../masses/map-search.utils';
 
 export interface LiturgyReading {
   title: string;
@@ -161,9 +162,13 @@ export class LiturgyService {
     this.failures.set(day, { message, expiresAt: Date.now() + FAILURE_TTL_MS });
   }
 
-  /** Liturgia de hoje no calendário da paróquia (America/Sao_Paulo), não no fuso do processo. */
-  async getTodayLiturgy(): Promise<LiturgyData> {
-    return this.getLiturgyByDate(todayYmd());
+  /**
+   * Liturgia de hoje no calendário de quem pede, não no fuso do processo: pela
+   * UF (`?uf=MT` → Cuiabá), senão Brasília. Sem a UF, entre 22h e meia-noite
+   * no oeste do país já vinham as leituras de amanhã.
+   */
+  async getTodayLiturgy(uf?: string): Promise<LiturgyData> {
+    return this.getLiturgyByDate(todayYmd(new Date(), timeZoneForState(uf)));
   }
 
   private normalizeApiDate(value?: string): string | null {

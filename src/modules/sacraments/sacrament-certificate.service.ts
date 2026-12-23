@@ -2,7 +2,7 @@ import { ConflictException, Injectable, NotFoundException } from '@nestjs/common
 import { SacramentType } from '@prisma/client';
 import { PrismaService } from '../../database/prisma.service';
 import { PdfService } from '../pdf/pdf.service';
-import { formatCivilDate, PUBLIC_TZ } from '../catechesis/civil-date';
+import { formatBirthDate, formatCivilDate, PUBLIC_TZ } from '../catechesis/civil-date';
 import { personForRecord, SACRAMENT_LABELS } from './sacrament-record';
 
 /** Dados do assento que entram na certidão. */
@@ -73,9 +73,7 @@ export function sponsorNames(involved: unknown): string[] {
 
 /** Nascimento: ano 1900 = cadastro só com dia/mês (idade oculta). */
 function formatBirth(date: Date | null): string {
-  if (!date) return 'Não informado';
-  const formatted = formatCivilDate(date);
-  return formatted.endsWith('/1900') ? formatted.slice(0, 5) : formatted;
+  return date ? formatBirthDate(date) : 'Não informado';
 }
 
 function formatFiliation(father: string | null, mother: string | null): string {

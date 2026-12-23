@@ -124,7 +124,7 @@ function setup(
 }
 
 const admin = { id: 'u1', role: 'PARISH_ADMIN' as const, parishId: 'p1' };
-const fullEnv = { PLATFORM_ASAAS_API_KEY: 'k', PLATFORM_ASAAS_WEBHOOK_TOKEN: 'tok' };
+const fullEnv = { PLATFORM_ASAAS_API_KEY: 'k', PLATFORM_ASAAS_ENV: 'sandbox', PLATFORM_ASAAS_WEBHOOK_TOKEN: 'tok' };
 
 describe('BillingService', () => {
   const saved: Record<string, string | undefined> = {};

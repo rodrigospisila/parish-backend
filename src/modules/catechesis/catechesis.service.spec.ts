@@ -87,6 +87,27 @@ describe('CatechesisService (3.1)', () => {
       ],
     }).compile();
     service = module.get<CatechesisService>(CatechesisService);
+    // FOR UPDATE que relê status/vagas/janela da turma (matrícula e inscrição):
+    // devolve a mesma turma que o service acabou de carregar
+    tx.$queryRaw.mockImplementation(async (strings: TemplateStringsArray) => {
+      const sql = Array.isArray(strings) ? strings.join('?') : '';
+      if (!/SELECT status[\s\S]*FROM catechesis_classes/.test(sql)) return [];
+      const loaded = await prisma.catechesisClass.findFirst.mock.results.at(-1)?.value;
+      return loaded
+        ? [
+            {
+              status: 'ACTIVE',
+              deletedAt: null,
+              capacity: null,
+              fullBehavior: 'WAITLIST',
+              enrollmentOpen: true,
+              enrollmentOpensAt: null,
+              enrollmentClosesAt: null,
+              ...loaded,
+            },
+          ]
+        : [];
+    });
   });
 
   describe('enroll — validação de batismo', () => {

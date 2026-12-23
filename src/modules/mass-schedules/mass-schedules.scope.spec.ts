@@ -87,7 +87,15 @@ describe('MassSchedulesService — escopo e janela da expansão (A5)', () => {
 
     await service.expandOccurrences(...YEAR, parishAdmin, 'c1');
 
-    expect(whereOf()).toEqual({ community: { parishId: 'p1' }, communityId: 'c1' });
+    expect(whereOf()).toEqual({ communityId: 'c1' });
+  });
+
+  it('pároco com comunidade de outra paróquia (segue como fiel): vê a agenda pública dela (BAGE-17)', async () => {
+    const parishAdmin = { id: 'u', role: UserRole.PARISH_ADMIN, parishId: 'p1' } as any;
+
+    await service.expandOccurrences(...JUL, parishAdmin, 'c-outra-paroquia');
+
+    expect(whereOf()).toEqual({ communityId: 'c-outra-paroquia' });
   });
 
   it('mapa público (sem usuário, com communityIds) não é afetado', async () => {

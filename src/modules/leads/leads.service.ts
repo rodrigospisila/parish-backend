@@ -1,8 +1,10 @@
 import { BadRequestException, Injectable, Logger, NotFoundException, Optional } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
+import { Cron } from '@nestjs/schedule';
 import { LeadStatus, NotificationType, Prisma, UserRole } from '@prisma/client';
 import { PrismaService } from '../../database/prisma.service';
 import { AuditService } from '../../common/audit.service';
+import { runExclusiveJob } from '../../common/scheduled-job-lock';
 import { NotificationsService } from '../notifications/notifications.service';
 import { EmailService } from '../messaging/email.service';
 import { CreateLeadDto } from './dto/create-lead.dto';
@@ -17,6 +19,17 @@ import { PUBLIC_LEAD_SOURCES } from './dto/create-lead.dto';
  */
 export const LEAD_SPAM_WINDOW_MINUTES = 10;
 export const LEADS_PAGE_MAX = 200;
+/**
+ * Aviso de contato novo à plataforma (BENT-09): no máximo um nesta janela,
+ * agregado ("N contatos novos"). O contato que chega dentro dela entra no
+ * aviso da rotina `leads-platform-alert` — nunca fica sem aviso, e um robô não
+ * enche o celular nem a caixa de suporte com um aviso por envio.
+ */
+export const LEAD_ALERT_MINUTES = 15;
+/** `data.kind` do aviso (é por ele que a janela acima é conferida). */
+export const LEAD_ALERT_KIND = 'LEAD';
+/** Sem aviso anterior, a rotina só conta os contatos das últimas 24 h. */
+const LEAD_ALERT_LOOKBACK_MS = 24 * 3600_000;
 /** O que fica no lugar do nome depois de apagar os dados do contato (LGPD). */
 export const LEAD_REMOVED_NAME = 'Dados removidos';
 
@@ -116,7 +129,7 @@ export class LeadsService {
 
     const lead = await this.prisma.lead.create({
       data: { ...data, source: dto.source ?? 'SITE', status: LeadStatus.NEW, consentAt: new Date() },
-      select: { id: true, source: true, name: true, parishName: true, city: true, state: true },
+      select: { id: true, source: true, parishName: true, city: true, state: true },
     });
 
     // Aviso ao SYSTEM_ADMIN depois da resposta (best-effort, nunca falha o pedido)
@@ -125,37 +138,101 @@ export class LeadsService {
   }
 
   /**
-   * Notificação in-app (+ push pela cadeia normal) a todos os SYSTEM_ADMIN
-   * ativos e e-mail best-effort para a caixa de SUPPORT_EMAIL (se definida e
-   * com SMTP configurado). Também usado por outros fluxos que criem Lead.
+   * Aviso agregado aos SYSTEM_ADMIN ativos (in-app + push) e e-mail
+   * best-effort para a caixa de SUPPORT_EMAIL (se definida e com SMTP). Já
+   * houve aviso nos últimos 15 min: este contato entra no próximo aviso da
+   * rotina. O corpo leva só a paróquia/cidade, nunca o nome digitado (texto
+   * livre de quem preencheu o formulário).
    */
   async notifyNewLead(lead: {
     id: string;
     source?: string | null;
-    name: string;
     parishName?: string | null;
     city?: string | null;
     state?: string | null;
   }) {
+    const admins = await this.platformAdmins();
+    const lastAlert = await this.lastAlertAt(admins);
+    if (lastAlert && Date.now() - lastAlert.getTime() < LEAD_ALERT_MINUTES * 60_000) return;
+
     const where = [lead.parishName, [lead.city, lead.state].filter(Boolean).join('/')].filter(Boolean).join(' — ');
     const title = lead.source === 'PLAN_REQUEST' ? 'Pedido de contratação do plano' : 'Novo contato comercial';
-    const body = `${lead.name}${where ? ` · ${where}` : ''}`.slice(0, 200);
+    const pending = await this.prisma.lead.count({
+      where: { status: LeadStatus.NEW, source: { in: [...PUBLIC_LEAD_SOURCES] } },
+    });
+    const queue = pending > 1 ? ` Há ${pending} contatos novos aguardando.` : '';
+    const body = `Contato${where ? ` de ${where}` : ''}.`.slice(0, 200) + queue;
+    await this.sendAlert(admins, title, body, { leadId: lead.id });
+  }
 
-    const admins = await this.prisma.user.findMany({
-      where: { role: UserRole.SYSTEM_ADMIN, isActive: true },
+  /**
+   * Rotina a cada 15 min (BENT-09): contato que chegou dentro da janela de um
+   * aviso já dado gera o aviso agregado assim que a janela passa. Uma réplica por vez.
+   */
+  @Cron('*/15 * * * *', { name: 'leads-platform-alert' })
+  async remindPlatformCron() {
+    try {
+      await runExclusiveJob(this.prisma, 'leads-platform-alert', () => this.remindPlatform(), {
+        logger: this.logger,
+        record: 'activity',
+      });
+    } catch (error) {
+      this.logger.warn(`Aviso de contatos novos: ${String(error)}`);
+    }
+  }
+
+  /** Quantos contatos novos (depois do último aviso à plataforma) foram avisados agora. */
+  async remindPlatform(now: Date = new Date()): Promise<number> {
+    const admins = await this.platformAdmins();
+    if (!admins.length) return 0;
+    const lastAlert = await this.lastAlertAt(admins);
+    if (lastAlert && now.getTime() - lastAlert.getTime() < LEAD_ALERT_MINUTES * 60_000) return 0;
+    const fromPublic = { status: LeadStatus.NEW, source: { in: [...PUBLIC_LEAD_SOURCES] } };
+    const unseen = await this.prisma.lead.count({
+      where: { ...fromPublic, createdAt: { gt: lastAlert ?? new Date(now.getTime() - LEAD_ALERT_LOOKBACK_MS) } },
+    });
+    if (!unseen) return 0;
+    const pending = await this.prisma.lead.count({ where: fromPublic });
+    const news = unseen === 1 ? 'Chegou 1 contato novo' : `Chegaram ${unseen} contatos novos`;
+    const body = `${news} pelo site ou pelo painel. Há ${pending} ${pending === 1 ? 'contato novo aguardando' : 'contatos novos aguardando'}.`;
+    await this.sendAlert(admins, 'Contatos comerciais aguardando', body, {});
+    return unseen;
+  }
+
+  private platformAdmins() {
+    return this.prisma.user.findMany({
+      where: { role: UserRole.SYSTEM_ADMIN, isActive: true, anonymizedAt: null },
       select: { id: true },
       take: 20,
     });
+  }
+
+  private async lastAlertAt(admins: Array<{ id: string }>): Promise<Date | null> {
+    if (!admins.length) return null;
+    const last = await this.prisma.notification.findFirst({
+      where: {
+        userId: { in: admins.map((admin) => admin.id) },
+        data: { path: ['kind'], equals: LEAD_ALERT_KIND },
+      },
+      orderBy: { createdAt: 'desc' },
+      select: { createdAt: true },
+    });
+    return last?.createdAt ?? null;
+  }
+
+  private async sendAlert(admins: Array<{ id: string }>, title: string, body: string, data: Record<string, string>) {
     if (admins.length) {
       await this.notifications.notifyUsers(
-        admins.map((a) => a.id),
-        NotificationType.URGENT_NOTICE,
+        admins.map((admin) => admin.id),
+        NotificationType.TEAM_BROADCAST,
         title,
         body,
-        { kind: 'LEAD', leadId: lead.id, url: '/admin/platform/leads' },
+        { kind: LEAD_ALERT_KIND, url: '/admin/platform/leads', ...data },
+        // Sem e-mail/SMS de reserva (a caixa de suporte recebe abaixo). Essencial:
+        // o opt-out cortaria a Notification que marca a janela do aviso
+        { bulk: true, skipFallback: true, essential: true },
       );
     }
-
     const inbox = String(this.config.get<string>('SUPPORT_EMAIL') ?? '').trim();
     if (inbox && this.email.configured) {
       await this.email.trySend(inbox, `[Parish] ${title}`, `${body}\n\nVeja no painel da Plataforma → Leads.`);

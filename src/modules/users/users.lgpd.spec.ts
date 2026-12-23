@@ -149,7 +149,7 @@ describe('UsersService — LGPD e conta (F7b)', () => {
 
     it('caminho legítimo: remove o fiel desativando e anonimizando — sem exclusão física', async () => {
       prisma.user.findUnique.mockResolvedValue(dbUser());
-      await expect(service.remove('f1', parishAdmin)).resolves.toEqual({ message: 'Usuario excluido com sucesso' });
+      await expect(service.remove('f1', parishAdmin)).resolves.toEqual({ message: 'Usuário excluído com sucesso' });
 
       expect(prisma.user.delete).not.toHaveBeenCalled();
       const data = tx.user.update.mock.calls[0][0].data;

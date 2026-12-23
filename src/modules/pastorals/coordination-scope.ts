@@ -90,7 +90,17 @@ export function communityScopeWhere(user?: CurrentUser | null): Record<string, u
       return user.dioceseId ? { parish: { dioceseId: user.dioceseId } } : null;
     case UserRole.PARISH_ADMIN:
       return user.parishId ? { parishId: user.parishId } : null;
-    case UserRole.COMMUNITY_COORDINATOR:
+    case UserRole.COMMUNITY_COORDINATOR: {
+      if (!user.communityId) return null;
+      // Comunidades atribuídas por um superior (vínculo com o MESMO papel), só
+      // dentro da própria paróquia — a regra do hierarchy.isCommunityInScope.
+      // Vínculo de fé nunca entra.
+      const links = (user.communities ?? [])
+        .filter((link) => link.isActive !== false && link.role === user.role && link.communityId !== user.communityId)
+        .map((link) => link.communityId);
+      if (!links.length || !user.parishId) return { id: user.communityId };
+      return { OR: [{ id: user.communityId }, { id: { in: links }, parishId: user.parishId }] };
+    }
     case UserRole.PASTORAL_COORDINATOR:
     case UserRole.VOLUNTEER:
     case UserRole.FAITHFUL:

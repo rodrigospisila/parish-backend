@@ -69,11 +69,12 @@ export class SecurityController {
     return { ...result, ...tokens };
   }
 
+  /** Desativa o 2FA (senha + código). Freio por USUÁRIO e falhas de senha no freio da conta, como no enable. */
   @Post('2fa/disable')
-  @UseGuards(JwtAuthGuard, ThrottlerGuard)
+  @UseGuards(JwtAuthGuard, UserThrottlerGuard)
   @Throttle({ default: { limit: 5, ttl: 60_000 } })
-  disable(@Body() body: { password: string; code: string }, @Request() req: any) {
-    return this.security.disable(req.user.id, String(body?.password ?? ''), String(body?.code ?? ''));
+  disable(@Body() body: { password: string; code: string }, @Request() req: any, @Ip() ip: string) {
+    return this.security.disable(req.user.id, String(body?.password ?? ''), String(body?.code ?? ''), { ip });
   }
 
   /** Códigos de recuperação novos (senha + código); os antigos deixam de valer. Freio por usuário e no freio de senha da conta. */

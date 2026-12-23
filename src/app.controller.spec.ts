@@ -1,7 +1,6 @@
 import { ServiceUnavailableException } from '@nestjs/common';
 import { Test, TestingModule } from '@nestjs/testing';
 import { AppController } from './app.controller';
-import { AppService } from './app.service';
 import { PrismaService } from './database/prisma.service';
 
 describe('AppController', () => {
@@ -12,7 +11,6 @@ describe('AppController', () => {
     appModule = await Test.createTestingModule({
       controllers: [AppController],
       providers: [
-        AppService,
         { provide: PrismaService, useValue: { $queryRaw: jest.fn().mockResolvedValue([{ '?column?': 1 }]) } },
       ],
     }).compile();
@@ -21,8 +19,8 @@ describe('AppController', () => {
   });
 
   describe('root', () => {
-    it('should return "Hello World!"', () => {
-      expect(appController.getHello()).toBe('Hello World!');
+    it('identifica a API em JSON (sem o "Hello World!" do modelo do Nest)', () => {
+      expect(appController.root()).toEqual({ name: 'Parish API' });
     });
   });
 

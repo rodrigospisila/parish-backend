@@ -605,7 +605,7 @@ export class MassSchedulesService {
     });
 
     if (!community) {
-      throw new NotFoundException(`Comunidade com ID ${communityId} não encontrada`);
+      throw new NotFoundException('Comunidade não encontrada');
     }
 
     await this.assertCommunityInScope(communityId, currentUser);
@@ -650,6 +650,21 @@ export class MassSchedulesService {
   }
 
   /**
+   * Horário especial (data única) que já passou não volta nas listas do fiel
+   * (horários da igreja, especiais, favoritos): o app o mostrava para sempre.
+   * O "hoje" é o mais cedo do país (Acre). O painel lista todos por /managed.
+   */
+  private notPastSpecialWhere() {
+    return {
+      OR: [
+        { isSpecial: false },
+        { specialDate: null },
+        { specialDate: { gte: new Date(`${this.earliestToday()}T00:00:00.000Z`) } },
+      ],
+    };
+  }
+
+  /**
    * Agenda fixa pública de UMA comunidade (GET /mass-schedules?communityId, sem
    * login). Sem communityId: 400 — antes devolvia os ~60 mil horários do país
    * numa consulta só (e caía em 500).
@@ -657,14 +672,7 @@ export class MassSchedulesService {
   async findAll(communityId?: string, type?: MassScheduleType) {
     const where: any = {
       communityId: requireCommunityId(communityId),
-      // Horário especial (data única) que já passou não volta: sai da lista do
-      // app, que o mostrava para sempre como se fosse semanal. O painel lista
-      // todos pela rota /managed.
-      OR: [
-        { isSpecial: false },
-        { specialDate: null },
-        { specialDate: { gte: new Date(`${this.earliestToday()}T00:00:00.000Z`) } },
-      ],
+      ...this.notPastSpecialWhere(),
     };
 
     if (type) {
@@ -769,12 +777,10 @@ export class MassSchedulesService {
     // Sem escopo resolvido (ex.: conta sem comunidade) não há agenda a expandir
     if (isNoAccessWhere(where) && !communityId) return [];
     // Comunidade explícita: a agenda fixa é pública por comunidade (GET
-    // /mass-schedules?communityId é aberto), então o parâmetro só ESTREITA a
-    // consulta a uma comunidade — mesmo para quem não tem escopo próprio.
-    if (communityId) {
-      if (isNoAccessWhere(where)) where = {};
-      where.communityId = communityId;
-    }
+    // /mass-schedules?communityId é aberto), então o parâmetro troca o escopo
+    // por aquela comunidade — vale também para o pároco que segue, como fiel,
+    // uma igreja de outra paróquia (antes o escopo dele zerava a lista).
+    if (communityId) where = { communityId };
     // Busca por proximidade (sem escopo): restringe a um conjunto de comunidades e tipos
     if (opts?.communityIds) where.communityId = { in: opts.communityIds };
     if (opts?.types?.length) where.type = { in: opts.types };
@@ -860,6 +866,15 @@ export class MassSchedulesService {
     communityId?: string,
     pastoralId?: string,
   ) {
+    // Pendência é dado de gestão: a comunidade escolhida precisa estar no
+    // escopo (a expansão trata communityId como agenda pública)
+    if (
+      communityId &&
+      currentUser.role !== UserRole.SYSTEM_ADMIN &&
+      !(await this.hierarchyService.isCommunityInScope(currentUser, communityId))
+    ) {
+      return [];
+    }
     let occurrences = await this.expandOccurrences(fromStr, toStr, currentUser, communityId);
     // Escala é paga por comunidade: capela sem plano fica fora das pendências
     // (e do gerar em lote, que parte daqui). Só filtra no modo `on`.
@@ -900,6 +915,7 @@ export class MassSchedulesService {
     const covered = new Set(
       existing.map((s) => `${s.massScheduleId}:${s.date.toISOString().slice(0, 10)}`),
     );
+    const coordinated = new Set(currentUser.coordinatedPastoralIds ?? []);
 
     return occurrences
       .map((occurrence) => ({
@@ -909,6 +925,13 @@ export class MassSchedulesService {
         pastorals: pastoralsByMass.get(occurrence.massScheduleId) ?? [],
       }))
       .filter((occurrence) => occurrence.pastorals.length > 0)
+      // Coordenador de pastoral: só os horários em que a pastoral dele serve
+      // (generateSchedule recusaria os demais)
+      .filter(
+        (occurrence) =>
+          currentUser.role !== UserRole.PASTORAL_COORDINATOR ||
+          occurrence.pastorals.some((p) => coordinated.has(p.id)),
+      )
       // Data suspensa: não há missa, então não há escala a sugerir
       .filter((occurrence) => !occurrence.cancelled)
       .filter((occurrence) => !covered.has(`${occurrence.massScheduleId}:${occurrence.date}`))
@@ -951,7 +974,12 @@ export class MassSchedulesService {
       });
     }
     if (dto.pastoralIds?.length) {
-      const wanted = new Set(dto.pastoralIds);
+      // Coordenador de pastoral: o filtro só vale para as pastorais que ele coordena
+      const own =
+        currentUser.role === UserRole.PASTORAL_COORDINATOR
+          ? new Set(currentUser.coordinatedPastoralIds ?? [])
+          : null;
+      const wanted = new Set(dto.pastoralIds.filter((id) => !own || own.has(id)));
       pending = pending.filter((occurrence) =>
         occurrence.pastorals.some((pastoral) => wanted.has(pastoral.id)),
       );
@@ -1057,7 +1085,7 @@ export class MassSchedulesService {
     });
 
     if (!schedule) {
-      throw new NotFoundException(`Horário de missa com ID ${id} não encontrado`);
+      throw new NotFoundException('Horário não encontrado');
     }
 
     return schedule;
@@ -1078,7 +1106,7 @@ export class MassSchedulesService {
     });
 
     if (!schedule) {
-      throw new NotFoundException(`Horário de missa com ID ${id} não encontrado`);
+      throw new NotFoundException('Horário não encontrado');
     }
 
     return schedule;
@@ -1292,7 +1320,7 @@ export class MassSchedulesService {
       },
     });
     if (!mass) {
-      throw new NotFoundException(`Horário fixo com ID ${id} não encontrado`);
+      throw new NotFoundException('Horário não encontrado');
     }
     await this.assertCommunityInScope(mass.communityId, currentUser);
     await this.assertSchedulesPlan(mass.communityId, currentUser);
@@ -1301,6 +1329,16 @@ export class MassSchedulesService {
       throw new BadRequestException(
         'Vincule ao menos uma pastoral a este horário fixo antes de gerar a escala.',
       );
+    }
+    // Coordenador de pastoral só gera a escala de horário em que a pastoral
+    // dele serve — não organiza sozinho a Missa das outras pastorais
+    if (currentUser?.role === UserRole.PASTORAL_COORDINATOR) {
+      const coordinated = new Set(currentUser.coordinatedPastoralIds ?? []);
+      if (!mass.pastorals.some((p) => coordinated.has(p.communityPastoralId))) {
+        throw new ForbiddenException(
+          'Você só pode gerar a escala de horários em que a pastoral que você coordena serve',
+        );
+      }
     }
 
     const date = new Date(dto.date);
@@ -1397,7 +1435,7 @@ export class MassSchedulesService {
       include: { community: { select: { id: true, name: true, state: true } } },
     });
     if (!schedule) {
-      throw new NotFoundException(`Horário fixo com ID ${id} não encontrado`);
+      throw new NotFoundException('Horário não encontrado');
     }
     await this.assertCommunityInScope(schedule.communityId, currentUser);
     return schedule;
@@ -1689,7 +1727,11 @@ export class MassSchedulesService {
   // Obter horários especiais (festas, solenidades)
   async findSpecialSchedules(communityId?: string) {
     // Rota pública: sempre de uma comunidade (ver requireCommunityId)
-    const where: any = { isSpecial: true, communityId: requireCommunityId(communityId) };
+    const where: any = {
+      isSpecial: true,
+      communityId: requireCommunityId(communityId),
+      ...this.notPastSpecialWhere(),
+    };
 
     return this.prisma.massSchedule.findMany({
       where,
@@ -1713,10 +1755,10 @@ export class MassSchedulesService {
    * uma igreja. Nada disso dá gestão. `communityId` só filtra a lista.
    */
   async getFavorites(currentUser: CurrentUser, communityId?: string) {
-    const where: any = { userId: currentUser.id };
-    if (communityId) {
-      where.massSchedule = { communityId };
-    }
+    const where: any = {
+      userId: currentUser.id,
+      massSchedule: { ...this.notPastSpecialWhere(), ...(communityId ? { communityId } : {}) },
+    };
 
     const favorites = await this.prisma.massScheduleFavorite.findMany({
       where,
@@ -1756,7 +1798,7 @@ export class MassSchedulesService {
     });
 
     if (!schedule) {
-      throw new NotFoundException(`Horario de missa com ID ${scheduleId} nao encontrado`);
+      throw new NotFoundException('Horário não encontrado');
     }
 
     await this.prisma.massScheduleFavorite.upsert({
@@ -1782,7 +1824,7 @@ export class MassSchedulesService {
     });
 
     if (!schedule) {
-      throw new NotFoundException(`Horario de missa com ID ${scheduleId} nao encontrado`);
+      throw new NotFoundException('Horário não encontrado');
     }
 
     await this.prisma.massScheduleFavorite.deleteMany({

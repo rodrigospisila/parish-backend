@@ -1,4 +1,4 @@
-import { BadRequestException, Injectable, NotFoundException, Optional } from '@nestjs/common';
+import { BadRequestException, ConflictException, Injectable, NotFoundException, Optional } from '@nestjs/common';
 import { NotificationType } from '@prisma/client';
 import { PrismaService } from '../../database/prisma.service';
 import { CurrentUser } from '../../common/hierarchy.service';
@@ -173,8 +173,8 @@ export class JoinRequestsService {
             select: { id: true },
           })));
       if (!stillLinked) {
-        await this.prisma.pastoralJoinRequest.update({
-          where: { id: requestId },
+        await this.prisma.pastoralJoinRequest.updateMany({
+          where: { id: requestId, status: 'PENDING' },
           data: {
             status: 'REJECTED',
             rejectionReason: 'Cadastro inativo ou sem vínculo com a comunidade',
@@ -184,25 +184,35 @@ export class JoinRequestsService {
         });
         throw new BadRequestException('O membro não está mais ativo nesta comunidade — pedido encerrado');
       }
-      // Reingresso via "quero participar" é SEMPRE como membro comum: um vínculo
-      // inativo antigo com papel de coordenação não volta com esse papel
-      await this.prisma.pastoralMember.upsert({
-        where: {
-          memberId_communityPastoralId: { memberId: request.memberId, communityPastoralId: request.communityPastoralId },
-        },
-        create: { memberId: request.memberId, communityPastoralId: request.communityPastoralId, role: 'Membro', isActive: true },
-        update: { isActive: true, leftAt: null, role: 'Membro', joinedAt: new Date() },
-      });
     }
 
-    const updated = await this.prisma.pastoralJoinRequest.update({
-      where: { id: requestId },
-      data: {
-        status: approve ? 'APPROVED' : 'REJECTED',
-        rejectionReason: approve ? null : reason,
-        reviewedByUserId: user.id,
-        reviewedAt: new Date(),
-      },
+    // Compare-and-set: dois coordenadores respondendo ao mesmo tempo — só a
+    // primeira resposta vale (a segunda não troca aprovação por recusa)
+    const updated = await this.prisma.$transaction(async (tx) => {
+      const { count } = await tx.pastoralJoinRequest.updateMany({
+        where: { id: requestId, status: 'PENDING' },
+        data: {
+          status: approve ? 'APPROVED' : 'REJECTED',
+          rejectionReason: approve ? null : reason,
+          reviewedByUserId: user.id,
+          reviewedAt: new Date(),
+        },
+      });
+      if (!count) {
+        throw new ConflictException('Este pedido já foi respondido por outra pessoa. Atualize a lista.');
+      }
+      if (approve) {
+        // Reingresso via "quero participar" é SEMPRE como membro comum: um vínculo
+        // inativo antigo com papel de coordenação não volta com esse papel
+        await tx.pastoralMember.upsert({
+          where: {
+            memberId_communityPastoralId: { memberId: request.memberId, communityPastoralId: request.communityPastoralId },
+          },
+          create: { memberId: request.memberId, communityPastoralId: request.communityPastoralId, role: 'Membro', isActive: true },
+          update: { isActive: true, leftAt: null, role: 'Membro', joinedAt: new Date() },
+        });
+      }
+      return tx.pastoralJoinRequest.findUniqueOrThrow({ where: { id: requestId } });
     });
 
     await this.auditService.log({

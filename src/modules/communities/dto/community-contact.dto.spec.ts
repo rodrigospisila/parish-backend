@@ -27,6 +27,23 @@ describe('Comunidade: telefone e e-mail vazios viram null', () => {
     expect(semContato).not.toHaveProperty('email');
   });
 
+  it('WINI-22: UF com 2 letras (minúscula vira maiúscula), tamanhos limitados, mensagens em português', async () => {
+    const ok = plainToInstance(CreateCommunityDto, { ...base, state: ' pr ', city: ' Imbituva ' });
+    expect(ok.state).toBe('PR');
+    expect(ok.city).toBe('Imbituva');
+    expect(await validate(ok)).toHaveLength(0);
+
+    const ruim = plainToInstance(CreateCommunityDto, { ...base, state: 'P1', zipCode: '8443000000000', city: '  ' });
+    const erros = await validate(ruim);
+    expect(erros.map((e) => e.property).sort()).toEqual(['city', 'state', 'zipCode']);
+    expect(erros.find((e) => e.property === 'state')?.constraints).toEqual({
+      matches: 'UF inválida: use a sigla com 2 letras',
+    });
+
+    // Edição parcial sem UF continua válida
+    expect(await validate(plainToInstance(UpdateCommunityDto, { name: 'Matriz' }))).toHaveLength(0);
+  });
+
   it('preenchido: só tira os espaços das pontas', () => {
     const dto = plainToInstance(CreateCommunityDto, { ...base, phone: ' (42) 3436-1234 ', email: ' matriz@paroquia.org ' });
     expect(dto.phone).toBe('(42) 3436-1234');

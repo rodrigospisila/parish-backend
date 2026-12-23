@@ -399,7 +399,7 @@ export class EventsService {
     });
 
     if (!community) {
-      throw new NotFoundException(`Comunidade com ID ${communityId} nao encontrada`);
+      throw new NotFoundException('Comunidade não encontrada');
     }
 
     await this.ensureCreateAccess(communityId, currentUser);
@@ -844,7 +844,7 @@ export class EventsService {
     });
 
     if (!event) {
-      throw new NotFoundException(`Evento com ID ${eventId} nao encontrado`);
+      throw new NotFoundException('Evento não encontrado');
     }
 
     if (!(await this.resolveEventReadAccess(eventId, currentUser))) {
@@ -874,7 +874,7 @@ export class EventsService {
     });
 
     if (!event) {
-      throw new NotFoundException(`Evento com ID ${eventId} nao encontrado`);
+      throw new NotFoundException('Evento não encontrado');
     }
 
     if (!(await this.resolveEventReadAccess(eventId, currentUser))) {
@@ -956,7 +956,7 @@ export class EventsService {
     });
 
     if (!event) {
-      throw new NotFoundException(`Evento com ID ${id} nao encontrado`);
+      throw new NotFoundException('Evento não encontrado');
     }
 
     return event;
@@ -981,7 +981,7 @@ export class EventsService {
         select: { communityId: true },
       });
       if (!current) {
-        throw new NotFoundException(`Evento com ID ${id} nao encontrado`);
+        throw new NotFoundException('Evento não encontrado');
       }
       if (
         current.communityId !== updateEventDto.communityId &&
@@ -1085,7 +1085,7 @@ export class EventsService {
     const from = new Date(startDate);
     const to = new Date(endDate);
     if (Number.isNaN(from.getTime()) || Number.isNaN(to.getTime())) {
-      throw new BadRequestException('Informe startDate e endDate validos');
+      throw new BadRequestException('Informe datas de início e fim válidas');
     }
     const where = await this.scopedLegacyWhere(
       { startDate: { gte: from, lte: to } },
@@ -1140,7 +1140,7 @@ export class EventsService {
       select: { id: true, maxParticipants: true },
     });
     if (!event) {
-      throw new NotFoundException(`Evento com ID ${eventId} nao encontrado`);
+      throw new NotFoundException('Evento não encontrado');
     }
 
     const member = await this.prisma.member.findFirst({
@@ -1166,7 +1166,7 @@ export class EventsService {
     }
 
     if (!member) {
-      throw new NotFoundException(`Membro com ID ${memberId} nao encontrado`);
+      throw new NotFoundException('Membro não encontrado');
     }
 
     return event;
@@ -1466,7 +1466,7 @@ export class EventsService {
     });
 
     if (!event) {
-      throw new NotFoundException(`Evento com ID ${eventId} nao encontrado`);
+      throw new NotFoundException('Evento não encontrado');
     }
 
     const pastoral = await this.prisma.communityPastoral.findUnique({
@@ -1482,11 +1482,11 @@ export class EventsService {
     });
 
     if (!pastoral) {
-      throw new NotFoundException(`Pastoral com ID ${dto.communityPastoralId} nao encontrada`);
+      throw new NotFoundException('Pastoral não encontrada');
     }
 
     if (pastoral.communityId !== event.communityId) {
-      throw new BadRequestException('Evento e pastoral precisam pertencer a mesma comunidade');
+      throw new BadRequestException('Evento e pastoral precisam pertencer à mesma comunidade');
     }
 
     if (currentUser) {

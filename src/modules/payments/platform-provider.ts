@@ -9,7 +9,8 @@ import { FetchLike } from './payment-provider.interface';
  *
  * Envs (lidas a cada chamada — trocar + reiniciar basta):
  * - PLATFORM_ASAAS_API_KEY        chave de API da conta da empresa
- * - PLATFORM_ASAAS_ENV            sandbox (padrão) | production
+ * - PLATFORM_ASAAS_ENV            sandbox | production (sem ela, vale o prefixo da chave;
+ *                                 chave sem prefixo exige a env)
  * - PLATFORM_ASAAS_WEBHOOK_TOKEN  token que o Asaas envia no header asaas-access-token
  * - PLATFORM_NFSE_*               NFS-e automática (ver readPlatformNfseSettings)
  */
@@ -32,13 +33,30 @@ function clean(value: string | undefined | null): string {
   return String(value ?? '').trim();
 }
 
-/** Conta da plataforma configurada (chave de API presente); null sem ela. */
+/** Ambiente pelo prefixo da chave ($aact_prod_… / $aact_hmlg_…); null em chave sem marca (antiga). */
+export function asaasKeyEnv(apiKey: string): 'sandbox' | 'production' | null {
+  if (apiKey.startsWith('$aact_prod_')) return 'production';
+  if (apiKey.startsWith('$aact_hmlg_')) return 'sandbox';
+  return null;
+}
+
+/** PLATFORM_ASAAS_ENV como escrito ('' sem a env; qualquer outro valor volta como está). */
+function declaredEnv(env: EnvLike): string {
+  return clean(env.PLATFORM_ASAAS_ENV).toLowerCase();
+}
+
+/**
+ * Conta da plataforma configurada (chave de API presente); null sem ela. Sem
+ * PLATFORM_ASAAS_ENV, o ambiente sai do prefixo da chave (chave sem marca →
+ * sandbox, e platformCheckoutProblem já recusa esse caso).
+ */
 export function readPlatformAsaasConfig(env: EnvLike = process.env): PlatformAsaasConfig | null {
   const apiKey = clean(env.PLATFORM_ASAAS_API_KEY);
   if (!apiKey) return null;
+  const resolved = declaredEnv(env) || asaasKeyEnv(apiKey);
   return {
     apiKey,
-    env: clean(env.PLATFORM_ASAAS_ENV).toLowerCase() === 'production' ? 'production' : 'sandbox',
+    env: resolved === 'production' ? 'production' : 'sandbox',
     webhookToken: clean(env.PLATFORM_ASAAS_WEBHOOK_TOKEN) || null,
   };
 }
@@ -46,11 +64,23 @@ export function readPlatformAsaasConfig(env: EnvLike = process.env): PlatformAsa
 /**
  * Por que a contratação online está indisponível (null = disponível). Sem o
  * token do webhook a cobrança sairia, mas o pagamento nunca ativaria o plano —
- * por isso as duas envs são exigidas.
+ * por isso as duas envs são exigidas. O ambiente também precisa estar claro:
+ * chave de produção falando com o sandbox (ou o contrário) faz toda contratação
+ * falhar com um erro genérico do provedor.
  */
 export function platformCheckoutProblem(env: EnvLike = process.env): string | null {
-  if (!clean(env.PLATFORM_ASAAS_API_KEY)) return 'PLATFORM_ASAAS_API_KEY não configurada';
+  const apiKey = clean(env.PLATFORM_ASAAS_API_KEY);
+  if (!apiKey) return 'PLATFORM_ASAAS_API_KEY não configurada';
   if (!clean(env.PLATFORM_ASAAS_WEBHOOK_TOKEN)) return 'PLATFORM_ASAAS_WEBHOOK_TOKEN não configurado';
+  const declared = declaredEnv(env);
+  const fromKey = asaasKeyEnv(apiKey);
+  if (declared && declared !== 'sandbox' && declared !== 'production') {
+    return `PLATFORM_ASAAS_ENV inválido ("${declared}"): use sandbox ou production`;
+  }
+  if (!declared && !fromKey) return 'PLATFORM_ASAAS_ENV não configurado (sandbox ou production)';
+  if (declared && fromKey && declared !== fromKey) {
+    return `PLATFORM_ASAAS_ENV=${declared}, mas a chave PLATFORM_ASAAS_API_KEY é de ${fromKey === 'production' ? 'produção' : 'sandbox'}`;
+  }
   return null;
 }
 

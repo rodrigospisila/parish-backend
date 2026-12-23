@@ -1,7 +1,7 @@
 import { BadRequestException, Injectable, Logger, ServiceUnavailableException } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { createHmac, timingSafeEqual } from 'crypto';
-import { isProductionEnv, maskPhone, normalizeBrazilianPhone } from './log-mask';
+import { describeProviderError, isProductionEnv, maskPhone, normalizeBrazilianPhone } from './log-mask';
 // eslint-disable-next-line @typescript-eslint/no-require-imports
 const twilio = require('twilio') as (sid: string, token: string) => {
   messages: { create(opts: { body?: string; from: string; to: string; contentSid?: string; contentVariables?: string }): Promise<unknown> };
@@ -88,7 +88,7 @@ export class MessagingService {
       }
       return true;
     } catch (error) {
-      this.logger.warn(`Falha ao enviar WhatsApp para ${maskPhone(e164)}: ${error}`);
+      this.logger.warn(`Falha ao enviar WhatsApp para ${maskPhone(e164)}: ${describeProviderError(error)}`);
       return false;
     }
   }
@@ -184,7 +184,7 @@ export class MessagingService {
       });
       return true;
     } catch (error) {
-      this.logger.warn(`Falha ao enviar SMS para ${maskPhone(to)}: ${error}`);
+      this.logger.warn(`Falha ao enviar SMS para ${maskPhone(to)}: ${describeProviderError(error)}`);
       return false;
     }
   }

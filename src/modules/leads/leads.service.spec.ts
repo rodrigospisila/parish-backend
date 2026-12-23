@@ -28,6 +28,7 @@ describe('LeadsService (contrato C4 — leads)', () => {
         findMany: jest.fn().mockResolvedValue([]),
       },
       user: { findMany: jest.fn().mockResolvedValue([{ id: 'admin1' }, { id: 'admin2' }]) },
+      notification: { findFirst: jest.fn().mockResolvedValue(null) },
     };
     notifications = { notifyUsers: jest.fn().mockResolvedValue(undefined) };
     email = { configured: true, trySend: jest.fn().mockResolvedValue(true) };
@@ -65,13 +66,46 @@ describe('LeadsService (contrato C4 — leads)', () => {
     await flush();
     expect(notifications.notifyUsers).toHaveBeenCalledWith(
       ['admin1', 'admin2'],
-      'URGENT_NOTICE',
+      'TEAM_BROADCAST',
       'Novo contato comercial',
-      expect.stringContaining('Pe. João'),
+      expect.stringContaining('Paróquia São Pedro — Imbituva/PR'),
       expect.objectContaining({ kind: 'LEAD', leadId: 'lead1' }),
+      { bulk: true, skipFallback: true, essential: true },
     );
-    expect(prisma.user.findMany.mock.calls[0][0].where).toEqual({ role: 'SYSTEM_ADMIN', isActive: true });
+    // BENT-09: o nome digitado pelo visitante não vai no aviso
+    expect(notifications.notifyUsers.mock.calls[0][3]).not.toContain('João');
+    expect(prisma.user.findMany.mock.calls[0][0].where).toEqual({
+      role: 'SYSTEM_ADMIN',
+      isActive: true,
+      anonymizedAt: null,
+    });
     expect(email.trySend).toHaveBeenCalledWith('suporte@exemplo.com.br', expect.any(String), expect.any(String));
+  });
+
+  it('BENT-09: já houve aviso nos últimos 15 min → nada agora (nem push nem e-mail); a rotina avisa depois, agregado', async () => {
+    env.SUPPORT_EMAIL = 'suporte@exemplo.com.br';
+    prisma.notification.findFirst.mockResolvedValue({ createdAt: new Date(Date.now() - 5 * 60_000) });
+    await service.createPublic(base);
+    await flush();
+    expect(notifications.notifyUsers).not.toHaveBeenCalled();
+    expect(email.trySend).not.toHaveBeenCalled();
+
+    const last = new Date('2026-12-22T12:00:00Z');
+    prisma.notification.findFirst.mockResolvedValue({ createdAt: last });
+    prisma.lead.count.mockResolvedValueOnce(3).mockResolvedValueOnce(4);
+    // Ainda dentro da janela: a rotina espera
+    await expect(service.remindPlatform(new Date(last.getTime() + 10 * 60_000))).resolves.toBe(0);
+    await expect(service.remindPlatform(new Date(last.getTime() + 16 * 60_000))).resolves.toBe(3);
+    expect(prisma.lead.count.mock.calls[0][0].where).toMatchObject({ status: 'NEW', createdAt: { gt: last } });
+    expect(notifications.notifyUsers).toHaveBeenCalledWith(
+      ['admin1', 'admin2'],
+      'TEAM_BROADCAST',
+      'Contatos comerciais aguardando',
+      'Chegaram 3 contatos novos pelo site ou pelo painel. Há 4 contatos novos aguardando.',
+      expect.objectContaining({ kind: 'LEAD' }),
+      { bulk: true, skipFallback: true, essential: true },
+    );
+    expect(email.trySend).toHaveBeenCalledTimes(1);
   });
 
   it('WCAS-08: pedido de contratação do painel (PLAN_REQUEST) fica registrado com título próprio no aviso', async () => {

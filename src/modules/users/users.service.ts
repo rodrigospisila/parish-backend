@@ -1919,7 +1919,7 @@ export class UsersService {
       { push: false },
     );
 
-    return { message: 'Usuario excluido com sucesso' };
+    return { message: 'Usuário excluído com sucesso' };
   }
 
   /**

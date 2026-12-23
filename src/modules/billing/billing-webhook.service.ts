@@ -5,13 +5,15 @@ import { PlanAccessService } from '../plans/plan-access.service';
 import { planTransition } from '../plans/plan-transitions';
 import { AsaasProvider } from '../payments/asaas.provider';
 import { PLATFORM_WEBHOOK_PROVIDER, platformTokenMatches } from '../payments/platform-provider';
-import { ProviderWebhookEvent } from '../payments/payment-provider.interface';
+import { PaymentProviderError, ProviderWebhookEvent } from '../payments/payment-provider.interface';
 import { EmailService } from '../messaging/email.service';
 import { NotificationsService } from '../notifications/notifications.service';
 import { BillingService } from './billing.service';
 import {
   CheckoutSnapshot,
+  OPEN_PAYMENT_STATUSES,
   PAID_EVENTS,
+  PAID_PAYMENT_STATUSES,
   REFUND_EVENTS,
   brDate,
   isPilotPlan,
@@ -39,6 +41,7 @@ const WEBHOOK_ACCOUNT_SELECT = {
   status: true,
   nextDueDate: true,
   providerSubscriptionId: true,
+  providerCustomerId: true,
 } satisfies Prisma.BillingAccountSelect;
 
 type WebhookAccount = Prisma.BillingAccountGetPayload<{ select: typeof WEBHOOK_ACCOUNT_SELECT }>;
@@ -70,6 +73,8 @@ const PARSER = new AsaasProvider({ apiKey: '', env: 'sandbox' });
  *   para o Asaas reenviar. O reprocessador do dízimo ignora o provider
  *   ASAAS_PLATFORM; registro com processedAt + erro (marcado por terceiros,
  *   ex.: versão antiga do reprocessador) é reprocessado, não vira duplicate.
+ * - Pago e vencido: a cobrança é relida no Asaas da empresa (chargeFromAsaas)
+ *   e só o status de lá vale — evento fora de ordem ou forjado não muda plano.
  * - Pago (CONFIRMED/RECEIVED) → ACTIVATE só nas comunidades que AQUELA
  *   cobrança cobre e com o ciclo dela (retrato da contratação, ver
  *   billing-rules: pickChargeCoverage), currentPeriodEnd = vencimento + ciclo
@@ -195,16 +200,62 @@ export class BillingWebhookService {
     if (name === 'INVOICE_AUTHORIZED') return this.attachInvoice(raw);
     if (event.kind !== 'charge' || !raw?.payment) return { action: 'ignored' };
 
-    const payment = raw.payment;
+    const changesPlans = PAID_EVENTS.has(name) || name === 'PAYMENT_OVERDUE';
+    const payment = changesPlans ? await this.chargeFromAsaas(account, raw.payment) : raw.payment;
+    if (!payment) return { action: 'rejected' };
     await this.billing.upsertPayment(account.id, payment, name);
 
-    if (PAID_EVENTS.has(name)) return this.activate(account, payment, now);
-    if (name === 'PAYMENT_OVERDUE') return this.markPastDue(account, payment, now);
+    const status = String(payment.status ?? '').toUpperCase();
+    if (PAID_EVENTS.has(name)) {
+      // Leitura ainda sem o pagamento: falha para o Asaas reenviar (o Pix só manda RECEIVED)
+      if (OPEN_PAYMENT_STATUSES.has(status)) throw new Error(`Cobrança ${payment.id} ainda ${status} no Asaas`);
+      if (!PAID_PAYMENT_STATUSES.has(status)) return { action: 'not_paid' };
+      return this.activate(account, payment, now);
+    }
+    if (name === 'PAYMENT_OVERDUE') {
+      // Aviso de vencida reentregue depois do pagamento (fora de ordem): a conta segue em dia (BPLA-08)
+      if (status !== 'OVERDUE') return { action: 'not_overdue' };
+      return this.markPastDue(account, payment, now);
+    }
     if (REFUND_EVENTS.has(name)) {
       await this.alertSystemAdmins(account, name, payment);
       return { action: 'alerted' };
     }
     return { action: 'recorded' };
+  }
+
+  /**
+   * Pago e vencido mudam planos: a cobrança é relida na conta da EMPRESA
+   * (GET /payments/{id}) e vale a versão do Asaas — status, valor, vencimento e
+   * externalReference —, não o corpo do evento. Com o token do webhook vazado,
+   * um corpo forjado não ativa plano (BPLA-09). Cobrança inexistente ou de outra
+   * conta de faturamento → null (evento registrado, nada muda). Asaas fora do
+   * ar → erro → 503 e o Asaas reenvia.
+   */
+  private async chargeFromAsaas(account: WebhookAccount, bodyPayment: any): Promise<any | null> {
+    const paymentId = bodyPayment?.id ? String(bodyPayment.id) : '';
+    if (!paymentId) return null;
+    let remote: any;
+    try {
+      remote = (await this.billing.platformProvider().getCharge(paymentId)).raw;
+    } catch (error) {
+      if (error instanceof PaymentProviderError && error.status === 404) {
+        this.logger.warn(`Webhook da plataforma: cobrança ${paymentId} não existe no Asaas — ignorado`);
+        return null;
+      }
+      throw error;
+    }
+    if (!remote?.id || String(remote.id) !== paymentId) return null;
+    const ref = parseBillingExternalRef(remote.externalReference ?? null);
+    const belongs =
+      (!!account.providerSubscriptionId && remote.subscription === account.providerSubscriptionId) ||
+      ref?.billingAccountId === account.id ||
+      (!!account.providerCustomerId && remote.customer === account.providerCustomerId);
+    if (!belongs) {
+      this.logger.warn(`Webhook da plataforma: cobrança ${paymentId} não é da conta ${account.id} — ignorado`);
+      return null;
+    }
+    return remote;
   }
 
   /** NFS-e autorizada: guarda o link do PDF na cobrança. */

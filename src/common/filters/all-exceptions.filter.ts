@@ -11,6 +11,8 @@ import { captureServerError } from './sentry';
  * - As mensagens PADRÃO do Nest/Express em inglês viram português; mensagens
  *   próprias (já em português) e respostas estruturadas ficam como estão —
  *   `code`, `retryAfter` e qualquer outro campo nunca são apagados.
+ * - `message` é sempre texto: a lista de validação sai unida por "; " e
+ *   também em `messages` (lista).
  * - 5xx: mensagem genérica com o código (o detalhe técnico não vai ao
  *   usuário), log com requestId, método e rota — sem corpo, query ou dado
  *   pessoal — e envio ao Sentry quando ligado.
@@ -100,6 +102,18 @@ export const translateMessage = (status: number, message: unknown, requestId: st
     return Array.isArray(message) ? message.map(translateLibraryMessage) : translateLibraryMessage(message);
   }
   return (ERROR_MESSAGES as Record<number, string>)[status] ?? EXTRA_MESSAGES[status] ?? message;
+};
+
+/**
+ * Lista de validação num texto só: telas que mostram `message` direto (avisos
+ * do painel e do app) emendavam as frases ("O nome é obrigatórioO telefone é
+ * inválido"). Repetidas saem uma vez; com mais de uma, o ponto final de cada
+ * uma sai e elas vão separadas por "; ".
+ */
+export const joinMessages = (list: unknown[]): string => {
+  const items = [...new Set(list.map((item) => String(item ?? '').trim()).filter(Boolean))];
+  if (items.length <= 1) return items[0] ?? '';
+  return items.map((item) => item.replace(/[\s.;]+$/, '')).join('; ');
 };
 
 /**
@@ -197,6 +211,11 @@ export class AllExceptionsFilter implements ExceptionFilter {
       status >= 500
         ? serverMessage(status, body.message, requestId, handled)
         : translateMessage(status, body.message, requestId);
+    if (Array.isArray(body.message)) {
+      // `message` sempre texto; a lista (já traduzida) continua em `messages`
+      body.messages = body.message;
+      body.message = joinMessages(body.message) || translateMessage(status, undefined, requestId);
+    }
     body.requestId = requestId;
 
     if (status >= 500) {

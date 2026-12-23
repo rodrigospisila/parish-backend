@@ -1,5 +1,4 @@
 import { Controller, Get, ServiceUnavailableException } from '@nestjs/common';
-import { AppService } from './app.service';
 import { PrismaService } from './database/prisma.service';
 
 /** Tempo máximo do SELECT 1 do healthcheck (banco travado não pode prender o /health). */
@@ -15,14 +14,12 @@ function withTimeout<T>(promise: Promise<T>, ms: number): Promise<T> {
 
 @Controller()
 export class AppController {
-  constructor(
-    private readonly appService: AppService,
-    private readonly prisma: PrismaService,
-  ) {}
+  constructor(private readonly prisma: PrismaService) {}
 
+  /** Raiz da API (GET /api/v1): só identifica o serviço — nenhum cliente a chama. */
   @Get()
-  getHello(): string {
-    return this.appService.getHello();
+  root() {
+    return { name: 'Parish API' };
   }
 
   /**

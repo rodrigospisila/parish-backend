@@ -1,4 +1,10 @@
-import { PushOutboxService, outboxBackoffMs, OUTBOX_MAX_ATTEMPTS, OUTBOX_CLAIM_LIMIT } from './push-outbox.service';
+import {
+  PushOutboxService,
+  outboxBackoffMs,
+  notificationRetentionDays,
+  OUTBOX_MAX_ATTEMPTS,
+  OUTBOX_CLAIM_LIMIT,
+} from './push-outbox.service';
 import { buildOutboxData, readOutboxData } from './push-outbox.data';
 import { PushDispatcherService } from './push-dispatcher.service';
 
@@ -402,6 +408,36 @@ describe('PushOutboxService', () => {
       await expect(service.tick()).resolves.toBeNull();
       release();
       await first;
+    });
+  });
+
+  describe('expurgo diário', () => {
+    afterEach(() => {
+      delete process.env.NOTIFICATION_RETENTION_DAYS;
+    });
+
+    it('prazo dos avisos: vazio/inválido não apaga; abaixo de 1 ano vira 1 ano', () => {
+      expect(notificationRetentionDays(undefined)).toBeNull();
+      expect(notificationRetentionDays('')).toBeNull();
+      expect(notificationRetentionDays('abc')).toBeNull();
+      expect(notificationRetentionDays('0')).toBeNull();
+      expect(notificationRetentionDays('90')).toBe(365);
+      expect(notificationRetentionDays('730')).toBe(730);
+    });
+
+    it('sem NOTIFICATION_RETENTION_DAYS os avisos ficam', async () => {
+      prisma.$executeRaw = jest.fn();
+      await service.purge();
+      expect(prisma.notificationOutbox.deleteMany).toHaveBeenCalled();
+      expect(prisma.$executeRaw).not.toHaveBeenCalled();
+    });
+
+    it('com prazo: apaga os avisos antigos em lotes até o lote vir incompleto', async () => {
+      process.env.NOTIFICATION_RETENTION_DAYS = '400';
+      prisma.notificationOutbox.deleteMany.mockResolvedValue({ count: 2 });
+      prisma.$executeRaw = jest.fn().mockResolvedValueOnce(5_000).mockResolvedValueOnce(12);
+      await expect(service.purge()).resolves.toEqual({ count: 2 + 5_000 + 12 });
+      expect(prisma.$executeRaw).toHaveBeenCalledTimes(2);
     });
   });
 });

@@ -76,10 +76,13 @@ describe('AllExceptionsFilter', () => {
     expect(sessao.body.message).toBe('Sessão encerrada — entre novamente');
   });
 
-  it('lista de validação fica como está', () => {
-    const { body } = run(new BadRequestException(['nome é obrigatório', 'e-mail inválido']));
-    expect(body.message).toEqual(['nome é obrigatório', 'e-mail inválido']);
+  it('lista de validação: message vira texto unido por "; " e a lista segue em messages', () => {
+    const { body } = run(new BadRequestException(['nome é obrigatório.', 'e-mail inválido', 'e-mail inválido']));
+    expect(body.message).toBe('nome é obrigatório; e-mail inválido');
+    expect(body.messages).toEqual(['nome é obrigatório.', 'e-mail inválido', 'e-mail inválido']);
     expect(body.error).toBe('Bad Request');
+    expect(run(new BadRequestException(['Informe o motivo.'])).body.message).toBe('Informe o motivo.');
+    expect(run(new BadRequestException([])).body.message).toBe('Requisição inválida.');
   });
 
   it('traduz as mensagens padrão do class-validator e preserva as próprias na mesma lista', () => {
@@ -92,7 +95,7 @@ describe('AllExceptionsFilter', () => {
         'nome é obrigatório',
       ]),
     );
-    expect(body.message).toEqual([
+    expect(body.messages).toEqual([
       'Campo não permitido: foo',
       'O campo newPassword precisa ter pelo menos 8 caracteres',
       'O campo email precisa ser um e-mail válido',

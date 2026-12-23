@@ -189,8 +189,12 @@ export class TitheGuestService {
     if (!Number.isFinite(amount) || amount < 1 || amount > MAX_AMOUNT) throw new BadRequestException(`Informe um valor entre R$ 1,00 e R$ ${MAX_AMOUNT.toLocaleString('pt-BR')}`);
     const message = text(dto.message, 200) || null;
     const since = new Date(Date.now() - 24 * 60 * 60 * 1000);
+    // Por e-mail só nesta paróquia e desta conexão: o e-mail não é verificado, e
+    // ofertas criadas por outra pessoa com o e-mail de alguém não podem travá-lo
     const [openCount, ipOpenCount, parishGatewayCount] = await Promise.all([
-      this.prisma.titheGuestGift.count({ where: { email, createdAt: { gte: since }, status: { in: ['CREATED', 'DECLARED'] } } }),
+      this.prisma.titheGuestGift.count({
+        where: { email, parishId: parish.id, ...(ip ? { createdByIp: ip } : {}), createdAt: { gte: since }, status: { in: ['CREATED', 'DECLARED'] } },
+      }),
       ip ? this.prisma.titheGuestGift.count({ where: { parishId: parish.id, createdByIp: ip, createdAt: { gte: since }, status: { in: ['CREATED', 'DECLARED'] } } }) : 0,
       this.prisma.titheGuestGift.count({ where: { parishId: parish.id, method: 'GATEWAY', createdAt: { gte: since } } }),
     ]);

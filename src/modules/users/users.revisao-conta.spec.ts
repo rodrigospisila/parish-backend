@@ -158,7 +158,7 @@ describe('UsersService — revisão #25/#28/#43 (exclusão da conta)', () => {
 
     it('segue anonimizando um PARISH_ADMIN (caminho legítimo)', async () => {
       prisma.user.findUnique.mockResolvedValue({ id: 'adm', email: 'a@x', role: UserRole.PARISH_ADMIN, parishId: 'p1', anonymizedAt: null });
-      await expect(service.remove('adm', sys)).resolves.toEqual({ message: 'Usuario excluido com sucesso' });
+      await expect(service.remove('adm', sys)).resolves.toEqual({ message: 'Usuário excluído com sucesso' });
       expect(tx.user.update).toHaveBeenCalled();
       // revogação sob a trava da linha (#39)
       expect(tx.$queryRaw.mock.calls[0][0].join('?')).toContain('FOR UPDATE');

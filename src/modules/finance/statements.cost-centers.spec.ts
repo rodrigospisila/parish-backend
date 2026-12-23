@@ -51,3 +51,17 @@ describe('StatementsService.costCenters — escopo financeiro', () => {
     await expect(service.costCenters(user(UserRole.FAITHFUL, { parishId: 'p-pg' }), 'p-pg')).rejects.toBeInstanceOf(ForbiddenException);
   });
 });
+
+/** BDIZ-13: a lista de balancetes da coordenação aceitava ?parishId de outra paróquia. */
+describe('StatementsService.list — coordenação só na própria paróquia', () => {
+  it('?parishId de outra paróquia → 403, sem consultar; a própria paróquia segue listando', async () => {
+    const prisma: any = { financialStatement: { findMany: jest.fn().mockResolvedValue([]) }, financialTransaction: { groupBy: jest.fn().mockResolvedValue([]) } };
+    const hierarchy: any = { getCommunityScopeIds: jest.fn().mockResolvedValue(['c1']) };
+    const service = new StatementsService(prisma, hierarchy, { log: jest.fn() } as any, {} as any, {} as any);
+    const coord = { id: 'u-coord', role: UserRole.COMMUNITY_COORDINATOR, parishId: 'p-pg', communityId: 'c1' } as any;
+    await expect(service.list(coord, { parishId: 'p-ctba' })).rejects.toBeInstanceOf(ForbiddenException);
+    expect(prisma.financialStatement.findMany).not.toHaveBeenCalled();
+    await expect(service.list(coord, {})).resolves.toEqual([]);
+    expect(prisma.financialStatement.findMany.mock.calls[0][0].where.parishId).toBe('p-pg');
+  });
+});

@@ -1,10 +1,10 @@
 import { Injectable, NotFoundException, ForbiddenException, BadRequestException, ConflictException } from '@nestjs/common';
-import { UserRole } from '@prisma/client';
+import { Prisma, UserRole } from '@prisma/client';
 import { PrismaService } from '../../database/prisma.service';
 import { HierarchyService, CurrentUser } from '../../common/hierarchy.service';
 import { AuditService } from '../../common/audit.service';
 import { PdfService } from '../pdf/pdf.service';
-import { memberOfParishWhere } from '../pastorals/coordination-scope';
+import { memberOfParishWhere, resolveCoordinatedPastoralIds } from '../pastorals/coordination-scope';
 import { formatCivilDate, parseCivilDate } from '../catechesis/civil-date';
 
 /**
@@ -56,6 +56,68 @@ export class FormationService {
     return null;
   }
 
+  /**
+   * Escrita/leitura de um item do catálogo: a paróquia dele precisa estar no
+   * mesmo escopo das listagens (parishScopeWhere) — o diocesano que vê os
+   * cursos da diocese também consegue agir sobre eles.
+   */
+  private async assertParishInScope(parishId: string, user: CurrentUser, message: string) {
+    const scope = await this.parishScopeWhere(user);
+    if (scope && !Object.keys(scope).length) return;
+    if (scope && typeof scope.parishId === 'string' && scope.parishId === parishId) return;
+    if (scope && user.role === UserRole.DIOCESAN_ADMIN && user.dioceseId) {
+      const parish = await this.prisma.parish.findFirst({
+        where: { id: parishId, dioceseId: user.dioceseId },
+        select: { id: true },
+      });
+      if (parish) return;
+    }
+    throw new ForbiddenException(message);
+  }
+
+  /**
+   * Coordenador de pastoral só inscreve, conclui, reabre, retira e certifica a
+   * formação de quem participa de uma pastoral (ou subgrupo) que ele COORDENA.
+   */
+  private async assertMemberOfCoordinatedPastoral(memberId: string, user: CurrentUser) {
+    if (user.role !== UserRole.PASTORAL_COORDINATOR) return;
+    const coordinated = await resolveCoordinatedPastoralIds(this.prisma, user);
+    const link = coordinated.length
+      ? await this.prisma.pastoralMember.findFirst({
+          where: { memberId, ...this.coordinatedLinkWhere(coordinated) },
+          select: { id: true },
+        })
+      : null;
+    if (!link) {
+      throw new ForbiddenException('Você só pode cuidar da formação de membros das pastorais que coordena');
+    }
+  }
+
+  /** Vínculo ativo numa pastoral (ou subgrupo dela) entre as coordenadas. */
+  private coordinatedLinkWhere(coordinated: string[]): Prisma.PastoralMemberWhereInput {
+    return {
+      isActive: true,
+      OR: [
+        { communityPastoralId: { in: coordinated } },
+        { pastoralGroup: { communityPastoralId: { in: coordinated } } },
+      ],
+    };
+  }
+
+  /**
+   * Filtro das inscrições listadas: o coordenador de pastoral só vê quem ele
+   * pode gerir (a mesma regra da asserção acima), para a tela não oferecer
+   * ações que a API recusa. `undefined` = sem filtro extra; `null` = nada.
+   */
+  private async coordinatedEnrollmentWhere(
+    user: CurrentUser,
+  ): Promise<Prisma.FormationEnrollmentWhereInput | null | undefined> {
+    if (user.role !== UserRole.PASTORAL_COORDINATOR) return undefined;
+    const coordinated = await resolveCoordinatedPastoralIds(this.prisma, user);
+    if (!coordinated.length) return null;
+    return { member: { pastoralMemberships: { some: this.coordinatedLinkWhere(coordinated) } } };
+  }
+
   private requireParish(user: CurrentUser) {
     if (user.role === UserRole.SYSTEM_ADMIN) return user.parishId ?? null;
     if (!user.parishId) throw new BadRequestException('Usuário sem paróquia vinculada');
@@ -65,11 +127,11 @@ export class FormationService {
   // ===== TRILHAS E CURSOS (catálogo por paróquia) =====
 
   async createTrack(dto: { name: string; description?: string }, user: CurrentUser) {
-    if (!this.isParishManager(user.role)) throw new ForbiddenException('Sem permissão');
+    if (!this.isParishManager(user.role)) throw new ForbiddenException('Você não tem permissão para fazer isso');
     const name = typeof dto?.name === 'string' ? dto.name.trim().slice(0, 120) : '';
     if (!name) throw new BadRequestException('Informe o nome da trilha');
     const parishId = this.requireParish(user);
-    if (!parishId) throw new BadRequestException('parishId é obrigatório');
+    if (!parishId) throw new BadRequestException('Trilhas e cursos são cadastrados por um usuário da paróquia');
     return this.prisma.formationTrack.create({
       data: { name, description: typeof dto.description === 'string' ? dto.description : null, parishId },
     });
@@ -89,14 +151,12 @@ export class FormationService {
   private async loadTrackInScope(trackId: string, user: CurrentUser) {
     const track = await this.prisma.formationTrack.findFirst({ where: { id: trackId, deletedAt: null } });
     if (!track) throw new NotFoundException('Trilha não encontrada');
-    if (user.role !== UserRole.SYSTEM_ADMIN && track.parishId !== user.parishId) {
-      throw new ForbiddenException('Trilha fora do seu escopo');
-    }
+    await this.assertParishInScope(track.parishId, user, 'Trilha fora do seu escopo');
     return track;
   }
 
   async updateTrack(id: string, dto: { name?: string; description?: string | null }, user: CurrentUser) {
-    if (!this.isParishManager(user.role)) throw new ForbiddenException('Sem permissão');
+    if (!this.isParishManager(user.role)) throw new ForbiddenException('Você não tem permissão para fazer isso');
     await this.loadTrackInScope(id, user);
     const data: { name?: string; description?: string | null } = {};
     if (dto.name !== undefined) {
@@ -112,7 +172,7 @@ export class FormationService {
 
   /** Exclusão lógica da trilha; os cursos dela continuam, só deixam de ter trilha. */
   async removeTrack(id: string, user: CurrentUser) {
-    if (!this.isParishManager(user.role)) throw new ForbiddenException('Sem permissão');
+    if (!this.isParishManager(user.role)) throw new ForbiddenException('Você não tem permissão para fazer isso');
     await this.loadTrackInScope(id, user);
     await this.prisma.$transaction([
       this.prisma.formationCourse.updateMany({ where: { trackId: id }, data: { trackId: null } }),
@@ -127,7 +187,7 @@ export class FormationService {
     user: CurrentUser,
   ) {
     if (!this.isParishManager(user.role) && user.role !== UserRole.COMMUNITY_COORDINATOR) {
-      throw new ForbiddenException('Sem permissão');
+      throw new ForbiddenException('Você não tem permissão para fazer isso');
     }
     // Campos validados (nome ausente ou validade "abc" → 500 no Prisma)
     const name = typeof dto?.name === 'string' ? dto.name.trim().slice(0, 160) : '';
@@ -141,7 +201,7 @@ export class FormationService {
       throw new BadRequestException('Função exigida inválida — informe um texto');
     }
     const parishId = this.requireParish(user);
-    if (!parishId) throw new BadRequestException('parishId é obrigatório');
+    if (!parishId) throw new BadRequestException('Trilhas e cursos são cadastrados por um usuário da paróquia');
     // Trilha do body: só da MESMA paróquia (o curso apareceria na trilha alheia)
     if (dto.trackId) {
       const track = await this.prisma.formationTrack.findFirst({
@@ -181,7 +241,7 @@ export class FormationService {
     user: CurrentUser,
   ) {
     if (!this.isParishManager(user.role) && user.role !== UserRole.COMMUNITY_COORDINATOR) {
-      throw new ForbiddenException('Sem permissão');
+      throw new ForbiddenException('Você não tem permissão para fazer isso');
     }
     const course = await this.loadCourseInScope(id, user);
     const data: {
@@ -224,7 +284,7 @@ export class FormationService {
   /** Exclusão lógica do curso — só sem inscritos (o histórico de formação dos agentes fica). */
   async removeCourse(id: string, user: CurrentUser) {
     if (!this.isParishManager(user.role) && user.role !== UserRole.COMMUNITY_COORDINATOR) {
-      throw new ForbiddenException('Sem permissão');
+      throw new ForbiddenException('Você não tem permissão para fazer isso');
     }
     await this.loadCourseInScope(id, user);
     const enrolled = await this.prisma.formationEnrollment.count({ where: { courseId: id } });
@@ -252,8 +312,10 @@ export class FormationService {
   /** Inscrições de um curso (para acompanhamento, conclusão e certificados). */
   async listEnrollments(courseId: string, user: CurrentUser) {
     await this.loadCourseInScope(courseId, user);
+    const coordinatedWhere = await this.coordinatedEnrollmentWhere(user);
+    if (coordinatedWhere === null) return [];
     return this.prisma.formationEnrollment.findMany({
-      where: { courseId },
+      where: { courseId, ...coordinatedWhere },
       include: { member: { select: { id: true, fullName: true } } },
       orderBy: { createdAt: 'desc' },
     });
@@ -262,9 +324,7 @@ export class FormationService {
   private async loadCourseInScope(courseId: string, user: CurrentUser) {
     const course = await this.prisma.formationCourse.findFirst({ where: { id: courseId, deletedAt: null } });
     if (!course) throw new NotFoundException('Curso não encontrado');
-    if (user.role !== UserRole.SYSTEM_ADMIN && course.parishId !== user.parishId) {
-      throw new ForbiddenException('Curso fora do seu escopo');
-    }
+    await this.assertParishInScope(course.parishId, user, 'Curso fora do seu escopo');
     return course;
   }
 
@@ -280,6 +340,7 @@ export class FormationService {
       select: { id: true },
     });
     if (!member) throw new NotFoundException('Membro não encontrado nesta paróquia');
+    await this.assertMemberOfCoordinatedPastoral(memberId, user);
 
     const enrollment = await this.prisma.formationEnrollment.upsert({
       where: { courseId_memberId: { courseId, memberId } },
@@ -296,9 +357,8 @@ export class FormationService {
       include: { course: true },
     });
     if (!enrollment) throw new NotFoundException('Inscrição não encontrada');
-    if (user.role !== UserRole.SYSTEM_ADMIN && enrollment.course.parishId !== user.parishId) {
-      throw new ForbiddenException('Fora do seu escopo');
-    }
+    await this.assertParishInScope(enrollment.course.parishId, user, 'Fora do seu escopo');
+    await this.assertMemberOfCoordinatedPastoral(enrollment.memberId, user);
 
     // Data civil validada (400, não 500) e ancorada ao meio-dia de Brasília:
     // meia-noite UTC saía no certificado como o dia anterior
@@ -323,9 +383,8 @@ export class FormationService {
       include: { course: { select: { parishId: true } } },
     });
     if (!enrollment) throw new NotFoundException('Inscrição não encontrada');
-    if (user.role !== UserRole.SYSTEM_ADMIN && enrollment.course.parishId !== user.parishId) {
-      throw new ForbiddenException('Fora do seu escopo');
-    }
+    await this.assertParishInScope(enrollment.course.parishId, user, 'Fora do seu escopo');
+    await this.assertMemberOfCoordinatedPastoral(enrollment.memberId, user);
     return enrollment;
   }
 
@@ -367,10 +426,13 @@ export class FormationService {
     const scope = await this.parishScopeWhere(user);
     if (!scope) return [];
     const where: any = Object.keys(scope).length ? { course: scope } : {};
+    const coordinatedWhere = await this.coordinatedEnrollmentWhere(user);
+    if (coordinatedWhere === null) return [];
     const now = new Date();
     const enrollments = await this.prisma.formationEnrollment.findMany({
       where: {
         ...where,
+        ...coordinatedWhere,
         OR: [{ status: 'ENROLLED' }, { status: 'COMPLETED', expiresAt: { lt: now } }],
       },
       include: {
@@ -451,9 +513,8 @@ export class FormationService {
       },
     });
     if (!enrollment) throw new NotFoundException('Inscrição não encontrada');
-    if (user.role !== UserRole.SYSTEM_ADMIN && enrollment.course.parishId !== user.parishId) {
-      throw new ForbiddenException('Fora do seu escopo');
-    }
+    await this.assertParishInScope(enrollment.course.parishId, user, 'Fora do seu escopo');
+    await this.assertMemberOfCoordinatedPastoral(enrollment.memberId, user);
     if (enrollment.status !== 'COMPLETED' || !enrollment.completedAt) {
       throw new BadRequestException('Certificado disponível apenas para formações concluídas');
     }

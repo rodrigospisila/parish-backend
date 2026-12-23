@@ -6,7 +6,7 @@ import { CurrentUser } from '../../common/hierarchy.service';
 import { CreateParishDto } from './dto/create-parish.dto';
 import { UpdateParishDto } from './dto/update-parish.dto';
 import { ListPage, ListPaging, foldedColumn, inIdOrder, likePattern } from '../communities/list-paging';
-import { isValidCnpj, onlyDigits } from '../members/br-documents';
+import { cnpjChars, isValidCnpj } from '../members/br-documents';
 
 /** Segredos do provedor de pagamento nunca saem pela API de paróquias (só o módulo do dízimo os usa). */
 const PARISH_SECRETS = { providerApiKeyEnc: true, providerWebhookToken: true } as const;
@@ -27,13 +27,14 @@ function pickEditable(dto: Record<string, unknown>) {
 }
 
 /**
- * CNPJ da paróquia (cat-gestao-31): grava só os 14 dígitos; vazio/null limpa;
- * dígito verificador errado → 400.
+ * CNPJ da paróquia (cat-gestao-31): grava os 14 caracteres sem máscara, em
+ * maiúsculas (o alfanumérico de 2026 também); vazio/null limpa; dígito
+ * verificador errado → 400.
  */
 export function normalizeCnpj(value: unknown): string | null {
   if (value === null || value === undefined || String(value).trim() === '') return null;
-  if (!isValidCnpj(value)) throw new BadRequestException('CNPJ inválido — confira os 14 dígitos');
-  return onlyDigits(value);
+  if (!isValidCnpj(value)) throw new BadRequestException('CNPJ inválido — confira os 14 caracteres');
+  return cnpjChars(value);
 }
 
 @Injectable()

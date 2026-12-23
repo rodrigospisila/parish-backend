@@ -197,9 +197,51 @@ describe('FormationService (3.4)', () => {
 
     it('coordenador sem parishId usa a paróquia da própria comunidade', async () => {
       prisma.community.findUnique.mockResolvedValue({ parishId: 'p9' });
-      const coordNoParish = { id: 'u21', role: UserRole.PASTORAL_COORDINATOR, communityId: 'c9' } as any;
+      const coordNoParish = {
+        id: 'u21',
+        role: UserRole.PASTORAL_COORDINATOR,
+        communityId: 'c9',
+        coordinatedPastoralIds: ['cp-lit'],
+      } as any;
       await service.getPendingOrExpired(coordNoParish);
       expect(prisma.formationEnrollment.findMany.mock.calls[0][0].where.course).toEqual({ parishId: 'p9' });
+    });
+
+    it('RB-ESCALAS-01: coordenador de pastoral só vê inscrições de membros das pastorais que coordena', async () => {
+      const pastoralCoord = {
+        id: 'u7',
+        role: UserRole.PASTORAL_COORDINATOR,
+        parishId: 'p1',
+        coordinatedPastoralIds: ['cp-lit'],
+      } as any;
+      const memberFilter = {
+        pastoralMemberships: {
+          some: {
+            isActive: true,
+            OR: [
+              { communityPastoralId: { in: ['cp-lit'] } },
+              { pastoralGroup: { communityPastoralId: { in: ['cp-lit'] } } },
+            ],
+          },
+        },
+      };
+      prisma.formationCourse.findFirst.mockResolvedValue({ id: 'cur1', parishId: 'p1' });
+      await service.listEnrollments('cur1', pastoralCoord);
+      expect(prisma.formationEnrollment.findMany.mock.calls[0][0].where).toEqual({ courseId: 'cur1', member: memberFilter });
+
+      await service.getPendingOrExpired(pastoralCoord);
+      expect(prisma.formationEnrollment.findMany.mock.calls[1][0].where).toMatchObject({
+        course: { parishId: 'p1' },
+        member: memberFilter,
+      });
+    });
+
+    it('RB-ESCALAS-01: coordenador de pastoral sem pastoral coordenada → listas de inscrições vazias', async () => {
+      const semPastoral = { id: 'u8', role: UserRole.PASTORAL_COORDINATOR, parishId: 'p1', coordinatedPastoralIds: [] } as any;
+      prisma.formationCourse.findFirst.mockResolvedValue({ id: 'cur1', parishId: 'p1' });
+      await expect(service.listEnrollments('cur1', semPastoral)).resolves.toEqual([]);
+      await expect(service.getPendingOrExpired(semPastoral)).resolves.toEqual([]);
+      expect(prisma.formationEnrollment.findMany).not.toHaveBeenCalled();
     });
 
     it('SYSTEM_ADMIN sem filtro de paróquia', async () => {
@@ -309,6 +351,43 @@ describe('FormationService (3.4)', () => {
         where: { id: 'en1', status: 'COMPLETED', certificateIssuedAt: null },
         data: { status: 'ENROLLED', completedAt: null, expiresAt: null },
       });
+    });
+
+    it('BESC-20: diocesano age sobre curso da própria diocese; de outra diocese → 403', async () => {
+      const diocesan = { id: 'd1u', role: UserRole.DIOCESAN_ADMIN, dioceseId: 'd1' } as any;
+      prisma.parish = { findFirst: jest.fn().mockResolvedValue({ id: 'p1' }) };
+      prisma.formationEnrollment.findUnique.mockResolvedValue({ id: 'en1', memberId: 'm1', course: { parishId: 'p1', validityMonths: null } });
+      prisma.formationEnrollment.update.mockImplementation(({ data }: any) => data);
+      await expect(service.complete('en1', {}, diocesan)).resolves.toMatchObject({ status: 'COMPLETED' });
+      expect(prisma.parish.findFirst).toHaveBeenCalledWith({ where: { id: 'p1', dioceseId: 'd1' }, select: { id: true } });
+
+      prisma.parish.findFirst.mockResolvedValue(null);
+      await expect(service.complete('en1', {}, diocesan)).rejects.toBeInstanceOf(ForbiddenException);
+    });
+
+    it('BESC-20: coordenador de pastoral só conclui formação de membro das pastorais que coordena', async () => {
+      const pastoralCoord = {
+        id: 'u7',
+        role: UserRole.PASTORAL_COORDINATOR,
+        parishId: 'p1',
+        coordinatedPastoralIds: ['cp-lit'],
+      } as any;
+      prisma.pastoralMember = { findFirst: jest.fn().mockResolvedValue(null) };
+      prisma.formationEnrollment.findUnique.mockResolvedValue({ id: 'en1', memberId: 'm-outra', course: { parishId: 'p1', validityMonths: null } });
+      prisma.formationEnrollment.update.mockImplementation(({ data }: any) => data);
+      await expect(service.complete('en1', {}, pastoralCoord)).rejects.toBeInstanceOf(ForbiddenException);
+      expect(prisma.formationEnrollment.update).not.toHaveBeenCalled();
+      expect(prisma.pastoralMember.findFirst.mock.calls[0][0].where).toEqual({
+        memberId: 'm-outra',
+        isActive: true,
+        OR: [
+          { communityPastoralId: { in: ['cp-lit'] } },
+          { pastoralGroup: { communityPastoralId: { in: ['cp-lit'] } } },
+        ],
+      });
+
+      prisma.pastoralMember.findFirst.mockResolvedValue({ id: 'pm1' });
+      await expect(service.complete('en1', {}, pastoralCoord)).resolves.toMatchObject({ status: 'COMPLETED' });
     });
 
     it('trilha: só a paróquia edita; excluir solta os cursos dela', async () => {

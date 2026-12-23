@@ -95,6 +95,13 @@ describe('MassSchedulesService — agenda fixa', () => {
       expect(occ[0].community).toEqual({ id: 'c1', name: 'Matriz' });
     });
 
+    it('ocorrência de ontem que passa da meia-noite segue "acontecendo agora" quando o período começa ontem (AINI-19)', async () => {
+      agora('2026-11-12T00:10:00');
+      prisma.massSchedule.findMany.mockResolvedValue([confissao({ id: 'galo', type: 'MASS', time: '23:30', endTime: null })]);
+      const occ = await service.expandOccurrences('2026-11-11', '2026-11-12', { id: 'u', role: UserRole.FAITHFUL } as any, 'c1');
+      expect(occ.map((o) => [o.id, o.end, o.happeningNow])).toEqual([['mass-galo-2026-11-11', '2026-11-12T00:30:00', true]]);
+    });
+
     it('usa o "agora" da UF de cada comunidade', async () => {
       const nowIn = jest
         .spyOn(service as any, 'nowIn')
@@ -897,6 +904,65 @@ describe('MassSchedulesService — agenda fixa', () => {
         expect(gerar.mock.calls.map((c) => c[1])).toEqual([{ date: '2026-10-08' }]);
         expect(res).toMatchObject({ created: 1, failed: 0 });
       });
+
+      describe('coordenador de pastoral (BAGE-18)', () => {
+        const coordCoral = {
+          id: 'u-coral',
+          role: UserRole.PASTORAL_COORDINATOR,
+          communityId: 'c1',
+          coordinatedPastoralIds: ['cp-coral'],
+        } as any;
+
+        it('gerar escala de horário só com outras pastorais → 403', async () => {
+          prisma.massSchedule.findUnique.mockResolvedValue({ ...confissao(), pastorals: [{ communityPastoralId: 'cp1' }] });
+          await expect(service.generateSchedule('conf', { date: '2026-10-01' }, coordCoral)).rejects.toBeInstanceOf(
+            ForbiddenException,
+          );
+          expect(prisma.schedule.create).not.toHaveBeenCalled();
+        });
+
+        it('horário em que a pastoral dele serve: gera', async () => {
+          prisma.massSchedule.findUnique.mockResolvedValue({
+            ...confissao(),
+            pastorals: [{ communityPastoralId: 'cp1' }, { communityPastoralId: 'cp-coral' }],
+          });
+          jest.spyOn(service as any, 'todayIn').mockReturnValue('2026-09-25');
+          prisma.schedule.create.mockResolvedValue({ id: 'sch1', title: 'Confissão 15:00' });
+          await expect(service.generateSchedule('conf', { date: '2026-10-01' }, coordCoral)).resolves.toMatchObject({
+            id: 'sch1',
+          });
+        });
+
+        it('pendências e gerar em lote: só horários da pastoral dele, mesmo pedindo outra', async () => {
+          jest.spyOn(service as any, 'earliestToday').mockReturnValue('2026-09-30');
+          jest.spyOn(service, 'expandOccurrences').mockResolvedValue([
+            ocorrencia('2026-10-08', false),
+            { ...ocorrencia('2026-10-08', false), id: 'mass-missa-2026-10-08', massScheduleId: 'missa' },
+          ] as any);
+          prisma.massSchedule.findMany.mockResolvedValue([
+            { id: 'conf', pastorals: [{ communityPastoralId: 'cp1', requiredPeople: 1, communityPastoral: null }] },
+            { id: 'missa', pastorals: [{ communityPastoralId: 'cp-coral', requiredPeople: 1, communityPastoral: null }] },
+          ]);
+
+          const pend = await service.pendingOccurrences('2026-10-01', '2026-10-08', coordCoral);
+          expect(pend.map((o) => o.massScheduleId)).toEqual(['missa']);
+
+          const gerar = jest.spyOn(service, 'generateSchedule').mockResolvedValue({ id: 'sch1', title: 'x' } as any);
+          const res = await service.generatePendingSchedules(
+            { from: '2026-10-01', to: '2026-10-08', pastoralIds: ['cp1'] },
+            coordCoral,
+          );
+          expect(gerar).not.toHaveBeenCalled();
+          expect(res).toMatchObject({ created: 0, failed: 0 });
+        });
+
+        it('pendências de comunidade fora do escopo: lista vazia', async () => {
+          hierarchy.isCommunityInScope.mockResolvedValue(false);
+          const expandir = jest.spyOn(service, 'expandOccurrences');
+          await expect(service.pendingOccurrences('2026-10-01', '2026-10-08', parishAdmin, 'c-outra')).resolves.toEqual([]);
+          expect(expandir).not.toHaveBeenCalled();
+        });
+      });
     });
   });
 
@@ -1051,13 +1117,35 @@ describe('MassSchedulesService — agenda fixa', () => {
       await expect(service.addFavorite('nao-existe', fiel)).rejects.toBeInstanceOf(NotFoundException);
     });
 
-    it('lista: todos os favoritos do usuário; communityId só filtra quando vier', async () => {
+    it('lista: todos os favoritos do usuário (menos especial vencido); communityId só filtra quando vier', async () => {
+      jest.spyOn(service as any, 'earliestToday').mockReturnValue('2026-09-25');
       await service.getFavorites(fiel);
       await service.getFavorites(fiel, 'c-secundaria');
 
+      const naoVencido = {
+        OR: [
+          { isSpecial: false },
+          { specialDate: null },
+          { specialDate: { gte: new Date('2026-09-25T00:00:00.000Z') } },
+        ],
+      };
       const [semFiltro, comFiltro] = prisma.massScheduleFavorite.findMany.mock.calls.map((c: any[]) => c[0].where);
-      expect(semFiltro).toEqual({ userId: 'fiel' });
-      expect(comFiltro).toEqual({ userId: 'fiel', massSchedule: { communityId: 'c-secundaria' } });
+      expect(semFiltro).toEqual({ userId: 'fiel', massSchedule: naoVencido });
+      expect(comFiltro).toEqual({ userId: 'fiel', massSchedule: { ...naoVencido, communityId: 'c-secundaria' } });
+    });
+
+    it('especiais (GET /mass-schedules/special): o que já passou não volta (BAGE-20)', async () => {
+      jest.spyOn(service as any, 'earliestToday').mockReturnValue('2026-09-25');
+      await service.findSpecialSchedules('c1');
+      expect(prisma.massSchedule.findMany.mock.calls[0][0].where).toEqual({
+        isSpecial: true,
+        communityId: 'c1',
+        OR: [
+          { isSpecial: false },
+          { specialDate: null },
+          { specialDate: { gte: new Date('2026-09-25T00:00:00.000Z') } },
+        ],
+      });
     });
   });
 

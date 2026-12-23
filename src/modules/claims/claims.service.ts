@@ -24,12 +24,13 @@ import { AuditService } from '../../common/audit.service';
 import { runExclusiveJob } from '../../common/scheduled-job-lock';
 import { UsersService } from '../users/users.service';
 import { InvitesService } from '../invites/invites.service';
-import { inviteStatus, publicWebBase, TECHNICAL_EMAIL_DOMAIN } from '../invites/invite-token';
+import { inviteStatus, inviteStatusWhere, publicWebBase, TECHNICAL_EMAIL_DOMAIN } from '../invites/invite-token';
 import { MessagingService } from '../messaging/messaging.service';
 import { EmailService } from '../messaging/email.service';
 import { isProductionEnv, maskEmail, maskPhone, normalizeBrazilianPhone } from '../messaging/log-mask';
 import { NotificationsService } from '../notifications/notifications.service';
 import { PlanAccessService } from '../plans/plan-access.service';
+import { ProductEventsService } from '../product-events/product-events.service';
 import { DEFAULT_TRIAL_DAYS } from '../plans/plan-transitions';
 import { emailInsensitive, normalizeEmail } from '../auth/email-lookup';
 import { CLAIMS_PAGE_MAX, CreateClaimDto, ReviewClaimDto } from './dto/claims.dto';
@@ -139,6 +140,8 @@ export class ClaimsService {
     // Global (PlansModule). Sem uso desde que a aprovação deixou de iniciar teste;
     // mantido para não mudar a assinatura do construtor (specs/DI)
     @Optional() private readonly planAccess?: PlanAccessService,
+    // Funil de implantação (BENT-14); opcional para as specs
+    @Optional() private readonly productEvents?: ProductEventsService,
   ) {}
 
   private get codeSecret(): string {
@@ -287,6 +290,8 @@ export class ClaimsService {
       },
     });
 
+    this.productEvents?.record('claim_sent', 'web', { userId: actor?.id ?? null, role: actor?.role ?? null }, communityId);
+
     // Plataforma: todo pedido (agregado a cada 15 min; o reenvio depois de uma
     // recusa também). Gestão atual: só o 1º pedido da paróquia em 24 h (S14)
     void this.alertPlatform(parish, claim.id, managed).catch(() => undefined);
@@ -295,6 +300,9 @@ export class ClaimsService {
     return {
       claimId: claim.id,
       canVerifyBy: this.availableChannels(this.officialContacts(parish)),
+      // true = o pedido ficou ligado à conta logada: aprovado, ESSA conta passa
+      // a administrar (sem convite). A tela final usa isto (WPUB-19)
+      accountLinked: !!actor?.id,
     };
   }
 
@@ -527,7 +535,7 @@ export class ClaimsService {
     const userIds = [
       ...new Set(rows.flatMap((row) => [row.userId, row.grantedUserId]).filter((id): id is string => !!id)),
     ];
-    const [admins, accounts, invites] = await Promise.all([
+    const [admins, accounts, invites, pendingHolders] = await Promise.all([
       this.prisma.user.groupBy({
         by: ['parishId'],
         where: {
@@ -568,6 +576,7 @@ export class ClaimsService {
           lastSentAt: true,
         },
       }),
+      this.pendingHolderClaims(this.prisma, parishIds),
     ]);
     const adminCount = new Map(admins.map((row) => [row.parishId, row._count._all]));
     const accountById = new Map(accounts.map((row) => [row.id, row]));
@@ -583,6 +592,8 @@ export class ClaimsService {
           ? inviteByClaim.get(inviteKey(row.parishId, row.email))
           : undefined;
       const parishAdmins = adminCount.get(row.parishId) ?? 0;
+      // Outro pedido da paróquia já aprovado, com o convite de titular à espera do aceite
+      const pendingHolderInvite = (pendingHolders.get(row.parishId) ?? []).some((claimId) => claimId !== row.id);
       return {
         ...row,
         parish: {
@@ -596,8 +607,9 @@ export class ClaimsService {
           managedAt: row.parish.managedAt,
           activeParishAdmins: parishAdmins,
         },
-        // Paróquia já gerida (ou com administração ativa): revisar com cuidado
-        managed: !!row.parish.managedAt || parishAdmins > 0,
+        // Paróquia já gerida (ou com administração ativa, ou com titular a caminho): revisar com cuidado
+        managed: !!row.parish.managedAt || parishAdmins > 0 || pendingHolderInvite,
+        pendingHolderInvite,
         account: row.userId ? (accountById.get(row.userId) ?? null) : null,
         grantedAccount: row.grantedUserId ? (accountById.get(row.grantedUserId) ?? null) : null,
         invite: invite
@@ -677,7 +689,8 @@ export class ClaimsService {
           title,
           body,
           { kind: 'PARISH_CLAIM', claimId: claim.id },
-          { skipFallback: true },
+          // Decisão sobre o pedido: o opt-out de comunicações não corta (BENT-15)
+          { skipFallback: true, essential: true },
         )
         .catch(() => undefined);
     }
@@ -735,6 +748,23 @@ export class ClaimsService {
         where: { source: 'CLAIM', parishId: claim.parishId, email: emailInsensitive(claim.email) },
         data: { status: LeadStatus.LOST },
       });
+      // Ninguém ficou na gestão: a paróquia deixa de constar como gerida, se foi
+      // marcada por esta aprovação ou depois dela (BENT-10). Marca anterior
+      // (implantação, piloto) fica.
+      if (claim.reviewedAt) {
+        const [admins, otherApproved] = await Promise.all([
+          tx.user.count({
+            where: { role: UserRole.PARISH_ADMIN, parishId: claim.parishId, isActive: true, anonymizedAt: null },
+          }),
+          tx.parishClaim.count({ where: { parishId: claim.parishId, status: ParishClaimStatus.APPROVED } }),
+        ]);
+        if (admins === 0 && otherApproved === 0) {
+          await tx.parish.updateMany({
+            where: { id: claim.parishId, managedAt: { gte: claim.reviewedAt } },
+            data: { managedAt: null },
+          });
+        }
+      }
       return revoked.count;
     });
 
@@ -780,7 +810,34 @@ export class ClaimsService {
     const managedBefore = await this.isManaged(parish);
     const now = new Date();
 
+    // Sem conta no pedido, mas o contato já é de uma conta que não aceitaria o
+    // convite de titular (diocese, sistema, administração de outra paróquia):
+    // o link seria um beco sem saída (BENT-11)
+    if (
+      !claim.userId &&
+      (await this.invites.contactBlockedForInvite(
+        { role: UserRole.PARISH_ADMIN, holder: true, parishId: parish.id },
+        claim.email,
+        claim.phone,
+      ))
+    ) {
+      throw new ConflictException(
+        'O e-mail ou o celular deste pedido já é de uma conta da administração diocesana, do sistema ou de outra paróquia, que não teria como aceitar o convite. Defina o acesso dessa conta pela tela de Usuários.',
+      );
+    }
+
     const result = await this.prisma.$transaction(async (tx) => {
+      // Trava por paróquia: duas aprovações simultâneas não geram dois titulares
+      await tx.$queryRaw`SELECT pg_advisory_xact_lock(hashtext(${`parish:claim-approve:${parish.id}`}))::text`;
+      // Outro pedido aprovado ainda com o convite de titular pendente: a
+      // paróquia não consta como gerida até o aceite, mas já tem titular a
+      // caminho (RB-PLANO-ENTRADA-01)
+      const pendingHolder = (await this.pendingHolderClaims(tx, [parish.id], now)).get(parish.id) ?? [];
+      if (pendingHolder.some((claimId) => claimId !== claim.id)) {
+        throw new ConflictException(
+          'Esta paróquia já tem outro pedido aprovado, com o convite de administração ainda não aceito. Reenvie aquele convite ou, se este pedido é o certo, desfaça antes a aprovação do outro na fila.',
+        );
+      }
       const { count } = await tx.parishClaim.updateMany({
         where: { id: claim.id, status: { in: OPEN_STATUSES } },
         data: {
@@ -850,10 +907,15 @@ export class ClaimsService {
         });
       }
 
-      await tx.parish.updateMany({
-        where: { id: parish.id, managedAt: null },
-        data: { managedAt: now },
-      });
+      // Gerida só quando alguém entrou de fato: no caminho do convite, o aceite
+      // marca (finishAcceptance) — convite vencido sem uso não deixa a paróquia
+      // "com equipe" na página pública (BENT-10)
+      if (grantedUserId) {
+        await tx.parish.updateMany({
+          where: { id: parish.id, managedAt: null },
+          data: { managedAt: now },
+        });
+      }
       // Lançamento (11/11/2026): a aprovação NÃO inicia mais teste. A paróquia
       // entra no plano grátis e pede o teste de 30 dias uma vez (POST /billing/trial).
       await tx.lead.updateMany({
@@ -909,7 +971,8 @@ export class ClaimsService {
             title,
             body,
             { kind: 'PARISH_CLAIM', claimId: claim.id },
-            { skipFallback: true },
+            // Decisão sobre o pedido: o opt-out de comunicações não corta (BENT-15)
+            { skipFallback: true, essential: true },
           )
           .catch(() => undefined);
       }
@@ -1086,6 +1149,41 @@ export class ClaimsService {
     return admins > 0;
   }
 
+  /**
+   * Pedidos APROVADOS sem conta cujo convite de titular ainda está pendente,
+   * por paróquia. Alguém já vai entrar na gestão, mas a paróquia só vira
+   * gerida no aceite (BENT-10): para a revisão, conta como gerida
+   * (RB-PLANO-ENTRADA-01). Convite e pedido se ligam por paróquia + e-mail.
+   */
+  private async pendingHolderClaims(
+    db: Pick<PrismaService, 'parishClaim' | 'userInvite'>,
+    parishIds: string[],
+    now: Date = new Date(),
+  ): Promise<Map<string, string[]>> {
+    const byParish = new Map<string, string[]>();
+    if (!parishIds.length) return byParish;
+    const approved = await db.parishClaim.findMany({
+      where: { parishId: { in: parishIds }, status: ParishClaimStatus.APPROVED, userId: null },
+      select: { id: true, parishId: true, email: true },
+    });
+    if (!approved.length) return byParish;
+    const invites = await db.userInvite.findMany({
+      where: {
+        holder: true,
+        parishId: { in: [...new Set(approved.map((claim) => claim.parishId))] },
+        ...inviteStatusWhere('PENDING', now),
+      },
+      select: { parishId: true, email: true },
+    });
+    const key = (parishId: string | null, email: string | null) => `${parishId}|${String(email ?? '').toLowerCase()}`;
+    const pending = new Set(invites.map((invite) => key(invite.parishId, invite.email)));
+    for (const claim of approved) {
+      if (!pending.has(key(claim.parishId, claim.email))) continue;
+      byParish.set(claim.parishId, [...(byParish.get(claim.parishId) ?? []), claim.id]);
+    }
+    return byParish;
+  }
+
   /** Contato oficial utilizável: celular (SMS) e e-mail válidos do território. */
   private officialContacts(parish: { phone: string | null; email: string | null }) {
     const phone = normalizeBrazilianPhone(parish.phone);
@@ -1224,8 +1322,9 @@ export class ClaimsService {
       'Pedido de gestão da paróquia',
       `Alguém pediu para administrar a ${parish.name} no Parish. A equipe do Parish confere com a paróquia antes de qualquer mudança; se você não reconhece o pedido, avise o suporte.`,
       { kind: 'PARISH_CLAIM_NOTICE' },
-      // Aviso comum (sem SMS de fallback); no máximo 1 por paróquia a cada 24 h
-      { bulk: true },
+      // Sem SMS de fallback; no máximo 1 por paróquia a cada 24 h. Antifraude:
+      // o opt-out de comunicações não corta este aviso (BENT-15)
+      { bulk: true, essential: true },
     );
   }
 }

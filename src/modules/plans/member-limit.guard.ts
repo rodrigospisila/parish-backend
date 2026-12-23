@@ -75,6 +75,11 @@ export class MemberLimitGuard implements CanActivate {
       return true;
     }
 
+    // Lote da importação (`rows[]`): a prévia e as linhas que só ATUALIZAM não
+    // criam ninguém — o MemberImportService conta quantos serão criados e recusa
+    // com o mesmo 403 só fora da prévia. Aqui fica só o registro acima.
+    if (Array.isArray(req.body?.rows)) return true;
+
     throw new ForbiddenException({
       code: 'PLAN_MEMBER_LIMIT',
       communityId,

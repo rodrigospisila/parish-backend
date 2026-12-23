@@ -207,12 +207,12 @@ export class MembersController {
 
   // Importação de planilhas (C5): o navegador lê o CSV/XLSX e envia as linhas;
   // `dryRun` devolve a prévia por linha; `kind: 'TITHERS'` = membro + dizimista.
-  // Limite de membros da faixa: mesmo guard do POST /members (log: só avisa)
-  // e, com PLAN_ENFORCEMENT=on, o service recusa o lote que passaria da faixa.
+  // Limite de membros da faixa: SEM o guard do POST /members — quem decide é o
+  // service, que conta só as linhas que vão CRIAR e não barra a prévia nem o
+  // lote que só atualiza (com PLAN_ENFORCEMENT=on recusa o que passaria da faixa).
   @Post('import')
   @UseGuards(UserThrottlerGuard)
   @Throttle(IMPORT_THROTTLE)
-  @EnforceMemberLimit()
   @Roles(
     UserRole.SYSTEM_ADMIN,
     UserRole.DIOCESAN_ADMIN,

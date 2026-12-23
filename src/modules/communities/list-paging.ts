@@ -52,9 +52,10 @@ export function foldSearch(text?: string | null): string {
     .slice(0, SEARCH_MAX);
 }
 
-// Sem a extensão unaccent no banco: translate() cobre as letras do português
-const ACCENTED = 'áàâãäåéèêëíìîïóòôõöúùûüçñ';
-const PLAIN = 'aaaaaaeeeeiiiiooooouuuucn';
+// Sem a extensão unaccent no banco: translate() cobre as letras do português.
+// Exportadas para o SQL montado em texto (mapa do território), passadas como parâmetro.
+export const ACCENTED = 'áàâãäåéèêëíìîïóòôõöúùûüçñ';
+export const PLAIN = 'aaaaaaeeeeiiiiooooouuuucn';
 
 /** Coluna dobrada no SQL (minúscula e sem acento), comparável com foldSearch. */
 export function foldedColumn(column: Prisma.Sql): Prisma.Sql {

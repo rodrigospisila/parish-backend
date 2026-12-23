@@ -26,19 +26,19 @@ export class UpsertPlanTierDto {
 
   @IsOptional()
   @IsInt()
-  @Min(1)
+  @Min(1, { message: 'O limite de membros precisa ser de pelo menos 1 (deixe vazio para sem limite)' })
   @Max(10_000_000)
   maxMembers?: number | null;
 
   @IsOptional()
   @IsInt()
-  @Min(0)
+  @Min(0, { message: 'O preço mensal não pode ser negativo' })
   @Max(100_000_000)
   monthlyPriceCents?: number;
 
   @IsOptional()
   @IsInt()
-  @Min(0)
+  @Min(0, { message: 'O preço anual não pode ser negativo' })
   @Max(100_000_000)
   yearlyPriceCents?: number;
 
@@ -48,7 +48,7 @@ export class UpsertPlanTierDto {
 
   @IsOptional()
   @IsInt()
-  @Min(0)
+  @Min(0, { message: 'A ordem não pode ser negativa' })
   @Max(10_000)
   sortOrder?: number;
 }

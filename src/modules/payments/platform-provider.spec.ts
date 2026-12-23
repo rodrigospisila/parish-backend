@@ -29,7 +29,22 @@ describe('Provedor da plataforma (conta Asaas da empresa)', () => {
     expect(readPlatformAsaasConfig({})).toBeNull();
     expect(platformCheckoutProblem({})).toContain('PLATFORM_ASAAS_API_KEY');
     expect(platformCheckoutProblem({ PLATFORM_ASAAS_API_KEY: 'k' })).toContain('PLATFORM_ASAAS_WEBHOOK_TOKEN');
-    expect(platformCheckoutProblem({ PLATFORM_ASAAS_API_KEY: 'k', PLATFORM_ASAAS_WEBHOOK_TOKEN: 't' })).toBeNull();
+    expect(platformCheckoutProblem({ PLATFORM_ASAAS_API_KEY: 'k', PLATFORM_ASAAS_ENV: 'sandbox', PLATFORM_ASAAS_WEBHOOK_TOKEN: 't' })).toBeNull();
+  });
+
+  it('BPLA-12 — ambiente claro: sem env vale o prefixo da chave; chave sem prefixo exige a env; env contrária à chave é recusada', () => {
+    const token = { PLATFORM_ASAAS_WEBHOOK_TOKEN: 't' };
+    // Chave de produção sem a env: produção (antes caía no sandbox em silêncio)
+    expect(platformCheckoutProblem({ ...token, PLATFORM_ASAAS_API_KEY: '$aact_prod_abc' })).toBeNull();
+    expect(readPlatformAsaasConfig({ ...token, PLATFORM_ASAAS_API_KEY: '$aact_prod_abc' })!.env).toBe('production');
+    expect(readPlatformAsaasConfig({ ...token, PLATFORM_ASAAS_API_KEY: '$aact_hmlg_abc' })!.env).toBe('sandbox');
+    // Chave sem marca e sem env: indisponível, com o motivo no log
+    expect(platformCheckoutProblem({ ...token, PLATFORM_ASAAS_API_KEY: 'k' })).toContain('PLATFORM_ASAAS_ENV não configurado');
+    // Env contrária à chave ou com valor inválido
+    expect(platformCheckoutProblem({ ...token, PLATFORM_ASAAS_API_KEY: '$aact_prod_abc', PLATFORM_ASAAS_ENV: 'sandbox' })).toContain('produção');
+    expect(platformCheckoutProblem({ ...token, PLATFORM_ASAAS_API_KEY: '$aact_hmlg_abc', PLATFORM_ASAAS_ENV: 'production' })).toContain('sandbox');
+    expect(platformCheckoutProblem({ ...token, PLATFORM_ASAAS_API_KEY: 'k', PLATFORM_ASAAS_ENV: 'prod' })).toContain('inválido');
+    expect(platformCheckoutProblem({ ...token, PLATFORM_ASAAS_API_KEY: 'k', PLATFORM_ASAAS_ENV: 'PRODUCTION' })).toBeNull();
   });
 
   it('ambiente: sandbox por padrão, production só explícito', async () => {

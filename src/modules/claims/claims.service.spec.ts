@@ -46,6 +46,7 @@ describe('ClaimsService (C1)', () => {
   let invites: {
     createClaimHolderInvite: jest.Mock;
     sendInviteEmail: jest.Mock;
+    contactBlockedForInvite: jest.Mock;
   };
   let messaging: { sendSms: jest.Mock; smsConfigured: boolean };
   let email: { trySend: jest.Mock; configured: boolean };
@@ -82,13 +83,17 @@ describe('ClaimsService (C1)', () => {
         create: jest.fn().mockResolvedValue({ id: 'cl1' }),
         updateMany: jest.fn().mockResolvedValue({ count: 1 }),
         update: jest.fn().mockResolvedValue({}),
+        findMany: jest.fn().mockResolvedValue([]),
       },
       lead: {
         create: jest.fn().mockResolvedValue({ id: 'lead1' }),
         updateMany: jest.fn().mockResolvedValue({ count: 1 }),
       },
-      user: { findUnique: jest.fn() },
-      userInvite: { updateMany: jest.fn().mockResolvedValue({ count: 1 }) },
+      user: { findUnique: jest.fn(), count: jest.fn().mockResolvedValue(0) },
+      userInvite: {
+        updateMany: jest.fn().mockResolvedValue({ count: 1 }),
+        findMany: jest.fn().mockResolvedValue([]),
+      },
       parish: { updateMany: jest.fn().mockResolvedValue({ count: 1 }) },
       community: {
         findMany: jest.fn().mockResolvedValue([{ id: 'c1' }, { id: 'c2' }]),
@@ -126,6 +131,7 @@ describe('ClaimsService (C1)', () => {
         expiresAt: new Date(Date.now() + 7 * 86400_000),
       }),
       sendInviteEmail: jest.fn().mockResolvedValue(false),
+      contactBlockedForInvite: jest.fn().mockResolvedValue(false),
     };
     messaging = {
       sendSms: jest.fn().mockResolvedValue(undefined),
@@ -215,7 +221,8 @@ describe('ClaimsService (C1)', () => {
         } as any,
         { id: 'u1', role: UserRole.FAITHFUL },
       );
-      expect(out).toEqual({ claimId: 'cl1', canVerifyBy: ['PHONE', 'EMAIL'] });
+      // WPUB-19: o pedido ficou ligado à conta logada
+      expect(out).toEqual({ claimId: 'cl1', canVerifyBy: ['PHONE', 'EMAIL'], accountLinked: true });
       expect(tx.parishClaim.create.mock.calls[0][0].data).toMatchObject({
         userId: 'u1',
         email: 'maria@x.com',
@@ -267,7 +274,8 @@ describe('ClaimsService (C1)', () => {
         expect(email.trySend).toHaveBeenCalledTimes(2);
         expect(current[0]).toEqual(['pa1', 'pa2']);
         expect(current[1]).toBe('TEAM_BROADCAST');
-        expect(current[5]).toEqual({ bulk: true });
+        // BENT-15: antifraude — o opt-out de comunicações não corta
+        expect(current[5]).toEqual({ bulk: true, essential: true });
         for (const call of notifications.notifyUsers.mock.calls) expect(call[1]).not.toBe('URGENT_NOTICE');
       });
 
@@ -470,6 +478,27 @@ describe('ClaimsService (C1)', () => {
       const phoneSearch = prisma.parishClaim.findMany.mock.calls[1][0].where.AND[0];
       expect(phoneSearch.OR).toContainEqual({ phone: { contains: '429999' } });
     });
+
+    it('RB-PLANO-ENTRADA-01: outro pedido aprovado com convite de titular pendente → os demais pedidos da paróquia vêm como geridos', async () => {
+      const approved = row({ id: 'cl1', status: 'APPROVED' });
+      const second = row({ id: 'cl2', email: 'joao@x.com' });
+      prisma.parishClaim.findMany
+        .mockResolvedValueOnce([second, approved])
+        .mockResolvedValueOnce([{ id: 'cl1', parishId: 'p1', email: 'maria@x.com' }]);
+      prisma.userInvite.findMany
+        .mockResolvedValueOnce([])
+        .mockResolvedValueOnce([{ parishId: 'p1', email: 'Maria@X.com' }]);
+      const out: any = await service.list();
+
+      const inviteArgs = prisma.userInvite.findMany.mock.calls[1][0];
+      expect(inviteArgs.where).toMatchObject({ holder: true, acceptedAt: null, revokedAt: null });
+      expect(inviteArgs.where.expiresAt.gt).toBeInstanceOf(Date);
+      expect(prisma.parishClaim.findMany.mock.calls[1][0].where).toMatchObject({ status: 'APPROVED', userId: null });
+      const byId = new Map(out.items.map((item: any) => [item.id, item]));
+      expect(byId.get('cl2')).toMatchObject({ managed: true, pendingHolderInvite: true });
+      // O próprio pedido aprovado não conta contra si mesmo
+      expect(byId.get('cl1')).toMatchObject({ managed: false, pendingHolderInvite: false });
+    });
   });
 
   describe('aprovação (SYSTEM_ADMIN)', () => {
@@ -526,6 +555,41 @@ describe('ClaimsService (C1)', () => {
       expect(out.inviteUrl).toBe('https://painel/convite/tok');
       expect(out.whatsappText).toContain('convidou você');
       expect(invites.sendInviteEmail).toHaveBeenCalled();
+      // BENT-10: a paróquia só vira gerida quando o convite for aceito
+      expect(tx.parish.updateMany).not.toHaveBeenCalled();
+      expect(invites.contactBlockedForInvite).toHaveBeenCalledWith(
+        { role: UserRole.PARISH_ADMIN, holder: true, parishId: 'p1' },
+        'maria@x.com',
+        null,
+      );
+    });
+
+    it('RB-PLANO-ENTRADA-01: outro pedido aprovado com convite de titular pendente → 409 sob a trava da paróquia; convite vencido não trava', async () => {
+      prisma.parishClaim.findUnique.mockResolvedValue(claimRow({ id: 'cl2', email: 'joao@x.com' }));
+      tx.parishClaim.findMany.mockResolvedValue([{ id: 'cl1', parishId: 'p1', email: 'maria@x.com' }]);
+      tx.userInvite.findMany.mockResolvedValueOnce([{ parishId: 'p1', email: 'maria@x.com' }]);
+      await expect(service.review('cl2', { action: 'APPROVE' } as any, reviewer)).rejects.toBeInstanceOf(
+        ConflictException,
+      );
+      expect(tx.$queryRaw).toHaveBeenCalled();
+      expect(tx.parishClaim.updateMany).not.toHaveBeenCalled();
+      expect(invites.createClaimHolderInvite).not.toHaveBeenCalled();
+
+      // Convite do outro pedido vencido/aceito/revogado (fora da busca de pendentes): aprova
+      tx.userInvite.findMany.mockResolvedValueOnce([]);
+      const out: any = await service.review('cl2', { action: 'APPROVE' } as any, reviewer);
+      expect(out.action).toBe('APPROVE');
+      expect(invites.createClaimHolderInvite).toHaveBeenCalled();
+    });
+
+    it('BENT-11: pedido sem conta com contato de conta que não aceitaria o convite → 409, nada gravado', async () => {
+      prisma.parishClaim.findUnique.mockResolvedValue(claimRow());
+      invites.contactBlockedForInvite.mockResolvedValueOnce(true);
+      await expect(service.review('cl1', { action: 'APPROVE' } as any, reviewer)).rejects.toBeInstanceOf(
+        ConflictException,
+      );
+      expect(prisma.$transaction).not.toHaveBeenCalled();
+      expect(invites.createClaimHolderInvite).not.toHaveBeenCalled();
     });
 
     it('conta de nível superior ou de outra paróquia não é rebaixada/movida → 409 (nada gravado)', async () => {
@@ -594,6 +658,21 @@ describe('ClaimsService (C1)', () => {
       expect(users.applyGrantToExistingAccount).not.toHaveBeenCalled();
     });
 
+    it('BENT-10: desfazer sem ninguém na gestão tira a marca de gerida posta pela aprovação; com administração ativa, mantém', async () => {
+      const reviewedAt = new Date('2026-12-01T12:00:00Z');
+      prisma.parishClaim.findUnique.mockResolvedValue(claimRow({ status: 'APPROVED', reviewedAt }));
+      await service.review('cl1', { action: 'REJECT' } as any, reviewer);
+      expect(tx.parish.updateMany).toHaveBeenCalledWith({
+        where: { id: 'p1', managedAt: { gte: reviewedAt } },
+        data: { managedAt: null },
+      });
+
+      tx.parish.updateMany.mockClear();
+      tx.user.count.mockResolvedValueOnce(1);
+      await service.review('cl1', { action: 'REJECT' } as any, reviewer);
+      expect(tx.parish.updateMany).not.toHaveBeenCalled();
+    });
+
     it('S12: desfazer com conta já promovida avisa para ajustar na tela de Usuários; corrida → 409', async () => {
       prisma.parishClaim.findUnique.mockResolvedValue(claimRow({ status: 'APPROVED', grantedUserId: 'u9' }));
       const account = { id: 'u9', name: 'Pedro', email: 'pedro@x.com', phone: null, role: 'PARISH_ADMIN', parishId: 'p1', isActive: true };
@@ -621,7 +700,7 @@ describe('ClaimsService (C1)', () => {
         'Pedido de gestão não aprovado',
         expect.any(String),
         expect.objectContaining({ kind: 'PARISH_CLAIM' }),
-        { skipFallback: true },
+        { skipFallback: true, essential: true },
       );
     });
 

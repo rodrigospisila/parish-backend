@@ -13,7 +13,7 @@ import { PrismaService } from '../../database/prisma.service';
 import { LoginMeta, SessionSecurityService } from './session-security.service';
 import { LoginDto } from './dto/login.dto';
 import { RegisterDto } from './dto/register.dto';
-import { ConsentType, UserRole } from '@prisma/client';
+import { ConsentType, Prisma, UserRole } from '@prisma/client';
 import { MembersService } from '../members/members.service';
 import { OtpService } from './otp.service';
 import { AuditService } from '../../common/audit.service';
@@ -25,7 +25,7 @@ import { pickCoordinatedPastoralIds } from '../pastorals/coordination-scope';
 import { isTermsAcceptanceRequired, TERMS_VERSION } from '../users/terms.constants';
 import { lockUserRow } from './session-lock';
 import { adoptMember, resolveAdoption } from './phone-adoption';
-import { findUniqueUserIdByPhoneDigits } from './phone-lookup';
+import { findUniqueUserIdByPhoneDigits, findUserIdsByPhoneDigits } from './phone-lookup';
 
 /** Resposta única para conta inexistente, celular inválido e senha errada (não revela qual foi). */
 export const INVALID_CREDENTIALS_MESSAGE = 'E-mail, celular ou senha incorretos';
@@ -36,6 +36,10 @@ export const ACCOUNT_DISABLED_MESSAGE = 'Conta desativada — procure a secretar
  * mostra esta mensagem na tela que disparou a chamada (CAPP-04).
  */
 export const SESSION_ENDED_MESSAGE = 'Sua sessão terminou. Entre de novo na sua conta.';
+
+/** Cadastro com e-mail ou celular que já tem conta (inclusive no duplo toque em "Criar conta"). */
+const EMAIL_TAKEN_MESSAGE = 'Este e-mail já tem conta no Parish. Entre com ele ou use "Esqueci a senha".';
+const PHONE_TAKEN_MESSAGE = 'Este celular já tem conta no Parish. Entre com ele ou use "Esqueci a senha".';
 
 /** Única leitura do hash da senha no login (omitido globalmente no PrismaService). */
 const LOGIN_OMIT = { password: false } as const;
@@ -180,7 +184,16 @@ export class AuthService {
     });
 
     if (existingUser) {
-      throw new ConflictException('Email já cadastrado');
+      throw new ConflictException(EMAIL_TAKEN_MESSAGE);
+    }
+
+    // Celular verificado que já é de outra conta — igual exato ou cadastro
+    // antigo gravado formatado (mesmos dígitos), que o índice único não pega
+    if (phone) {
+      const exactPhone = await this.prisma.user.findUnique({ where: { phone }, select: { id: true } });
+      if (exactPhone || (await findUserIdsByPhoneDigits(this.prisma, phone)).length) {
+        throw new ConflictException(PHONE_TAKEN_MESSAGE);
+      }
     }
 
     // Hash da senha
@@ -291,6 +304,15 @@ export class AuthService {
       }
 
       return user;
+    }).catch((error: unknown) => {
+      // Duplo toque em "Criar conta" (ou outro cadastro no mesmo instante): o
+      // índice único barra e a resposta diz qual dado já tem conta
+      if (error instanceof Prisma.PrismaClientKnownRequestError && error.code === 'P2002') {
+        const target = String(error.meta?.target ?? '');
+        if (target.includes('phone')) throw new ConflictException(PHONE_TAKEN_MESSAGE);
+        if (target.includes('email')) throw new ConflictException(EMAIL_TAKEN_MESSAGE);
+      }
+      throw error;
     });
 
     await this.auditService.log({
@@ -385,6 +407,15 @@ export class AuthService {
     // Caminho comum: igual exato, pelo índice único
     const exact = await this.prisma.user.findUnique({ where: { email: typed }, include: this.sessionInclude, omit: LOGIN_OMIT });
     if (exact) return exact;
+
+    // E-mail digitado com maiúscula: as contas novas são gravadas em minúsculas,
+    // e o índice único acha sem varrer a tabela (BDAD-10). Mesma preferência do
+    // pickEmailMatch (exato, depois minúsculo).
+    const lower = typed.toLowerCase();
+    if (lower !== typed) {
+      const lowered = await this.prisma.user.findUnique({ where: { email: lower }, include: this.sessionInclude, omit: LOGIN_OMIT });
+      if (lowered) return lowered;
+    }
 
     // Conta gravada com outra caixa ("Maria@Gmail.com" digitado "maria@gmail.com")
     const candidates = await this.prisma.user.findMany({

@@ -345,6 +345,24 @@ describe('InvitesService (C2)', () => {
         ),
       ).rejects.toBeInstanceOf(ConflictException);
     });
+
+    it('BENT-11: contato de conta de gestão que não aceitaria o convite → 409; fiel/voluntário → convite sai', async () => {
+      let accounts: any[] = [{ role: UserRole.COMMUNITY_COORDINATOR, parishId: 'p1' }];
+      prisma.user.findMany.mockImplementation(async ({ where }: any) => (where?.OR ? accounts : []));
+      await expect(
+        service.create({ role: UserRole.VOLUNTEER, communityId: 'c1', email: 'Coord@X.com' } as any, parishAdmin),
+      ).rejects.toThrow(/ajuste o papel dela na tela de Usuários/);
+      expect(prisma.user.findMany.mock.calls.find(([arg]: any) => arg?.where?.OR)[0].where).toMatchObject({
+        OR: [{ email: { equals: 'coord@x.com', mode: 'insensitive' } }],
+        isActive: true,
+        anonymizedAt: null,
+      });
+      expect(prisma.userInvite.create).not.toHaveBeenCalled();
+
+      accounts = [{ role: UserRole.FAITHFUL, parishId: null }];
+      await service.create({ role: UserRole.VOLUNTEER, communityId: 'c1', email: 'fiel@x.com' } as any, parishAdmin);
+      expect(prisma.userInvite.create).toHaveBeenCalledTimes(1);
+    });
   });
 
   describe('token', () => {
@@ -637,6 +655,30 @@ describe('InvitesService (C2)', () => {
       expect(tx.userInvite.updateMany).not.toHaveBeenCalled();
     });
 
+    it('BENT-11: convite de titular aceito com a conta de coordenação (Bearer) promove a conta', async () => {
+      prisma.userInvite.findUnique.mockResolvedValue(
+        pendingInvite({ holder: true, role: UserRole.PARISH_ADMIN, communityId: null, invitedByUserId: 'sys' }),
+      );
+      prisma.parishClaim.findFirst.mockResolvedValueOnce({ id: 'cl1' }); // pedido APROVADO
+      const coordinatorAccount = { id: 'u-existing', role: UserRole.COMMUNITY_COORDINATOR, parishId: 'p1' };
+      await service.accept(generateInviteToken(), { name: 'Ana', acceptTerms: true } as any, coordinatorAccount);
+      expect(tx.user.create).not.toHaveBeenCalled();
+      expect(tx.user.update.mock.calls[0][0]).toMatchObject({
+        where: { id: 'u-existing' },
+        data: { role: 'PARISH_ADMIN', parishId: 'p1' },
+      });
+
+      // Administração de OUTRA paróquia continua sem aceitar
+      prisma.parishClaim.findFirst.mockResolvedValueOnce({ id: 'cl1' });
+      await expect(
+        service.accept(generateInviteToken(), { name: 'Ana', acceptTerms: true } as any, {
+          id: 'u-existing',
+          role: UserRole.PARISH_ADMIN,
+          parishId: 'p9',
+        }),
+      ).rejects.toBeInstanceOf(ConflictException);
+    });
+
     it('convite de titular da reivindicação: liga a conta ao pedido e marca a paróquia como gerida', async () => {
       prisma.userInvite.findUnique.mockResolvedValue(
         pendingInvite({
@@ -816,6 +858,18 @@ describe('InvitesService (C2)', () => {
       await expect(service.list({} as any, { id: 'f', role: UserRole.FAITHFUL })).rejects.toBeInstanceOf(
         ForbiddenException,
       );
+    });
+
+    it('WPES-27: busca por nome, e-mail ou celular (4+ dígitos)', async () => {
+      await service.list({ search: '  Ana  9999 ' } as any, parishAdmin);
+      const where = prisma.userInvite.findMany.mock.calls[0][0].where;
+      expect(where.AND[1]).toEqual({
+        OR: [
+          { name: { contains: 'Ana 9999', mode: 'insensitive' } },
+          { email: { contains: 'Ana 9999', mode: 'insensitive' } },
+          { phone: { contains: '9999' } },
+        ],
+      });
     });
   });
 });

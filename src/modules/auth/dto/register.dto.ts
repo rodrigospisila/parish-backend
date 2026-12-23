@@ -11,16 +11,16 @@ import {
 import { UserRole } from '@prisma/client';
 
 export class RegisterDto {
-  @IsEmail({}, { message: 'Email inválido' })
-  @IsNotEmpty({ message: 'Email é obrigatório' })
+  @IsEmail({}, { message: 'E-mail inválido' })
+  @IsNotEmpty({ message: 'Informe o e-mail' })
   email: string;
 
-  @IsString({ message: 'Senha deve ser uma string' })
+  @IsString({ message: 'Informe a senha' })
   @IsNotEmpty({ message: 'Senha é obrigatória' })
   @MinLength(8, { message: 'Senha deve ter no mínimo 8 caracteres' })
   password: string;
 
-  @IsString({ message: 'Nome deve ser uma string' })
+  @IsString({ message: 'Informe o nome' })
   @IsNotEmpty({ message: 'Nome é obrigatório' })
   name: string;
 
@@ -36,15 +36,15 @@ export class RegisterDto {
   role?: UserRole;
 
   // IDs são cuid (não UUID) — validar apenas como string
-  @IsString({ message: 'ID da diocese inválido' })
+  @IsString({ message: 'Diocese inválida' })
   @IsOptional()
   dioceseId?: string;
 
-  @IsString({ message: 'ID da paróquia inválido' })
+  @IsString({ message: 'Paróquia inválida' })
   @IsOptional()
   parishId?: string;
 
-  @IsString({ message: 'ID da comunidade inválido' })
+  @IsString({ message: 'Comunidade inválida' })
   @IsOptional()
   communityId?: string;
 
@@ -54,7 +54,7 @@ export class RegisterDto {
   // nulo) e o aviso de aceite cobra no primeiro acesso (termsAcceptanceRequired).
   @IsOptional()
   @Equals(true, { message: 'É preciso aceitar os termos de uso e a política de privacidade' })
-  @IsBoolean({ message: 'Consentimento deve ser um booleano' })
+  @IsBoolean({ message: 'Consentimento inválido' })
   consentGiven?: boolean;
 
   @IsString()

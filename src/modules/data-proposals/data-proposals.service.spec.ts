@@ -488,6 +488,17 @@ describe('DataProposalsService — aprovação e rejeição', () => {
     await expect(s.list({ kind: 'X' })).rejects.toThrow(BadRequestException);
   });
 
+  it('list: cidade sem diferenciar acento, pelo nome inteiro (WTER-12)', async () => {
+    const prisma = {
+      dataProposal: { count: jest.fn().mockResolvedValue(0), findMany: jest.fn().mockResolvedValue([]) },
+      $queryRaw: jest.fn().mockResolvedValue([{ city: 'São Paulo' }]),
+    };
+    const s = new DataProposalsService(prisma as any, audit as any);
+    await s.list({ city: '  Sao  PAULO ' });
+    expect(prisma.$queryRaw.mock.calls[0].slice(1)).toContain('sao paulo');
+    expect(prisma.dataProposal.findMany.mock.calls[0][0].where).toEqual({ status: 'PENDING', city: { in: ['São Paulo'] } });
+  });
+
   it('map: bbox inválido → 400', async () => {
     await expect(service.map({ bbox: '1,2,3' })).rejects.toThrow(BadRequestException);
   });

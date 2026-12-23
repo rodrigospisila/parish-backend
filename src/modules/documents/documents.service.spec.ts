@@ -9,7 +9,7 @@ import { AuditService } from '../../common/audit.service';
 describe('DocumentsService (3.3)', () => {
   let service: DocumentsService;
   let prisma: any;
-  let hierarchy: { isCommunityInScope: jest.Mock };
+  let hierarchy: { isCommunityInScope: jest.Mock; getCommunityScopeIds: jest.Mock };
 
   const coord = { id: 'u1', role: UserRole.PARISH_ADMIN, parishId: 'p1' } as any;
   // Coordena a Liturgia (cp-lit) da comunidade c1, paróquia p1
@@ -43,7 +43,10 @@ describe('DocumentsService (3.3)', () => {
       documentVersion: { create: jest.fn() },
       $transaction: jest.fn().mockResolvedValue([{ id: 'd1', currentVersion: 2 }, { id: 'v2' }]),
     };
-    hierarchy = { isCommunityInScope: jest.fn().mockResolvedValue(true) };
+    hierarchy = {
+      isCommunityInScope: jest.fn().mockResolvedValue(true),
+      getCommunityScopeIds: jest.fn(async (user: any) => (user?.communityId ? [user.communityId] : [])),
+    };
 
     const module: TestingModule = await Test.createTestingModule({
       providers: [
@@ -125,12 +128,22 @@ describe('DocumentsService (3.3)', () => {
       expect(prisma.pastoralDocument.findMany.mock.calls[0][0].where.AND).toEqual([
         {
           OR: [
-            { communityId: 'c1' },
+            { communityId: { in: ['c1'] } },
             { communityPastoralId: { in: ['cp-lit', 'cp-cat'] } },
             { parishId: 'p1', versions: { some: { version: 1, createdByUserId: 'u3' } } },
           ],
         },
       ]);
+    });
+
+    it('BESC-17: coordenador de comunidade também vê as comunidades atribuídas (vínculo de gestão)', async () => {
+      hierarchy.getCommunityScopeIds.mockResolvedValue(['c1', 'c-capela']);
+      await service.list(communityCoord, {});
+      expect(hierarchy.getCommunityScopeIds).toHaveBeenCalledWith(communityCoord);
+      expect(prisma.communityPastoral.findMany.mock.calls[0][0].where).toEqual({ communityId: { in: ['c1', 'c-capela'] } });
+      expect(prisma.pastoralDocument.findMany.mock.calls[0][0].where.AND[0].OR[0]).toEqual({
+        communityId: { in: ['c1', 'c-capela'] },
+      });
     });
 
     it('PARISH_ADMIN: a paróquia', async () => {

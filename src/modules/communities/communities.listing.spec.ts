@@ -43,6 +43,21 @@ describe('CommunitiesService — lista por escopo e cascata leve', () => {
     expect(prisma.community.findMany.mock.calls[3][0].where).toEqual({ deletedAt: null });
   });
 
+  it('BCAD-13: fiel recebe select explícito (sem geoVerifiedBy/smsEnabled); gestão segue com o include', async () => {
+    await service.findAll(user(UserRole.FAITHFUL, { communityId: 'c1' }));
+    const faithfulArgs = prisma.community.findMany.mock.calls[0][0];
+    expect(faithfulArgs.include).toBeUndefined();
+    expect(faithfulArgs.select).toMatchObject({ id: true, name: true, parish: expect.any(Object), _count: expect.any(Object) });
+    for (const hidden of ['geoVerifiedBy', 'geoVerifiedAt', 'geoSource', 'smsEnabled', 'deletedAt']) {
+      expect(faithfulArgs.select).not.toHaveProperty(hidden);
+    }
+
+    await service.findAll(user(UserRole.COMMUNITY_COORDINATOR, { communityId: 'c1', parishId: 'p1' }));
+    const managerArgs = prisma.community.findMany.mock.calls[1][0];
+    expect(managerArgs.select).toBeUndefined();
+    expect(managerArgs.include).toBeDefined();
+  });
+
   it('cascata ?parishId=: só ativas e não arquivadas, select mínimo', async () => {
     await service.listByParish('p1');
     const args = prisma.community.findMany.mock.calls[0][0];

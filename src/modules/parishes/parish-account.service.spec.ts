@@ -155,6 +155,11 @@ describe('CNPJ da paróquia (cat-gestao-31)', () => {
     expect(() => normalizeCnpj('11.222.333/0001-82')).toThrow(BadRequestException);
   });
 
+  it('aceita o CNPJ alfanumérico de 2026 e grava sem máscara, em maiúsculas (WINI-26)', () => {
+    expect(normalizeCnpj('12.abc.345/01de-35')).toBe('12ABC34501DE35');
+    expect(() => normalizeCnpj('12.ABC.345/01DE-36')).toThrow(BadRequestException);
+  });
+
   it('PATCH /parishes/:id grava o CNPJ normalizado e audita a troca', async () => {
     const prisma: any = {
       parish: {

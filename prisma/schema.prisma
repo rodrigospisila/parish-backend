@@ -338,9 +338,10 @@ model User {
   // Propostas de dados (fila de aprovação do SYSTEM_ADMIN) revisadas por este usuário
   dataProposalsReviewed DataProposal[] @relation("DataProposalReviewer")
 
-  // Mural de oração: denúncias feitas e autores bloqueados por este usuário
+  // Mural de oração: denúncias feitas, autores bloqueados e "Rezei por isso" deste usuário
   prayerRequestReports      PrayerRequestReport[]
   prayerRequestAuthorBlocks PrayerRequestAuthorBlock[]
+  prayerRequestPrayers      PrayerRequestPrayer[]
 
   // Conversas da catequese silenciadas por este usuário
   catechesisConversationMutes CatechesisConversationMute[]
@@ -350,6 +351,7 @@ model User {
   @@index([communityId])
   @@index([parishId])
   @@index([dioceseId])
+  // Índice de expressão users_phone_digits_idx (só na migração 20261222220000): dígitos do telefone
   @@map("users")
 }
 
@@ -1204,6 +1206,7 @@ model Member {
   @@index([cpf])
   @@index([phone])
   @@index([deletedAt])
+  // Índice de expressão members_phone_digits_idx (só na migração 20261222220000): dígitos do telefone
   @@map("members")
 }
 
@@ -1743,6 +1746,7 @@ model PrayerRequest {
   member      Member?   @relation(fields: [memberId], references: [id], onDelete: SetNull)
 
   reports PrayerRequestReport[]
+  prayers PrayerRequestPrayer[]
 
   // Audit
   createdAt DateTime @default(now())
@@ -1782,6 +1786,21 @@ model PrayerRequestAuthorBlock {
   @@unique([userId, blockedMemberId])
   @@index([blockedMemberId])
   @@map("prayer_request_author_blocks")
+}
+
+// "Rezei por isso" no mural de oração: conta uma vez por pessoa, pedido e dia
+model PrayerRequestPrayer {
+  id              String        @id @default(cuid())
+  prayerRequestId String
+  prayerRequest   PrayerRequest @relation(fields: [prayerRequestId], references: [id], onDelete: Cascade)
+  userId          String
+  user            User          @relation(fields: [userId], references: [id], onDelete: Cascade)
+  day             String // dia civil de Brasília, 'AAAA-MM-DD'
+  createdAt       DateTime      @default(now())
+
+  @@unique([prayerRequestId, userId, day])
+  @@index([userId])
+  @@map("prayer_request_prayers")
 }
 
 // ============================================

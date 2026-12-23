@@ -82,10 +82,11 @@ describe('dízimo — plano por rota (feature tithe, nível paróquia)', () => {
       // configuração — ler e alterar abertos (para DESLIGAR; ativar é recusado no service)
       getConfig: 'aberta',
       updateConfig: 'aberta',
+      // segurança sobre o que já existe: trocar o token do webhook (BPLA-11)
+      rotateWebhookToken: 'aberta',
       // configuração — preparar recebimento novo: pago
       institutionalQr: USER,
       institutionalQrPdf: USER,
-      rotateWebhookToken: USER,
       providerSetup: USER,
     });
   });

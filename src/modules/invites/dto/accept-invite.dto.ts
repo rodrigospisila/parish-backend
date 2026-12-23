@@ -6,26 +6,26 @@ import { Equals, IsBoolean, IsEmail, IsNotEmpty, IsOptional, IsString, MaxLength
  * (fiel/voluntário), a senha é ignorada — a conta mantém a dela.
  */
 export class AcceptInviteDto {
-  @IsString({ message: 'Nome deve ser uma string' })
+  @IsString({ message: 'Informe o seu nome' })
   @IsNotEmpty({ message: 'Nome é obrigatório' })
   @MinLength(2, { message: 'Nome muito curto' })
   @MaxLength(120, { message: 'Nome muito longo' })
   name: string;
 
   @IsOptional()
-  @IsString({ message: 'Senha deve ser uma string' })
+  @IsString({ message: 'Senha inválida' })
   @MinLength(8, { message: 'Senha deve ter no mínimo 8 caracteres' })
   @MaxLength(128, { message: 'Senha muito longa' })
   password?: string;
 
   @IsOptional()
-  @IsEmail({}, { message: 'Email inválido' })
-  @MaxLength(160)
+  @IsEmail({}, { message: 'E-mail inválido' })
+  @MaxLength(160, { message: 'E-mail muito longo' })
   email?: string;
 
   @IsOptional()
-  @IsString({ message: 'Telefone deve ser uma string' })
-  @MaxLength(30)
+  @IsString({ message: 'Celular inválido' })
+  @MaxLength(30, { message: 'Celular inválido' })
   phone?: string;
 
   @IsBoolean({ message: 'Aceite dos termos deve ser verdadeiro ou falso' })

@@ -117,6 +117,17 @@ describe('planTransition — ações do PATCH /platform/plans/:communityId', () 
     );
   });
 
+  it('WPLA-17 — mensagens das ações sem código interno nem nome de campo', () => {
+    expect(() => planTransition(plan({ status: 'SUSPENDED' }), { action: 'REACTIVATE' }, null, now)).toThrow(
+      /Escolha a faixa e o ciclo para reativar, ou use "Voltar ao grátis"/,
+    );
+    expect(() => planTransition(plan({ status: 'ACTIVE', tier: capela, billingCycle: 'MONTHLY' }), { action: 'REACTIVATE' }, null, now)).toThrow(
+      '"Reativar" não vale para um plano ativo (só para plano suspenso, em atraso, cancelado)',
+    );
+    expect(() => planTransition(null, { action: 'EXTEND' }, null, now)).toThrow('"Estender" não vale para um plano grátis');
+    expect(() => planTransition(null, { action: 'ACTIVATE' }, capela, now)).toThrow(/escolha a faixa e o ciclo de cobrança/);
+  });
+
   it('CANCEL e SET_FREE', () => {
     expect(planTransition(plan({ status: 'TRIAL' }), { action: 'CANCEL' }, null, now).toStatus).toBe('CANCELED');
     expect(() => planTransition(null, { action: 'CANCEL' }, null, now)).toThrow(BadRequestException);

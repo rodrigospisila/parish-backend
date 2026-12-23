@@ -37,6 +37,39 @@ const LIST_INCLUDE = {
   },
 } satisfies Prisma.CommunityInclude;
 
+/**
+ * Mesma lista para quem está ABAIXO de coordenador de comunidade (fiel,
+ * voluntário, coordenador de pastoral): select explícito com os dados públicos
+ * do findOneSafe — sem geoVerifiedBy (id de quem conferiu o pino), geoSource,
+ * smsEnabled, e sem coluna nova entrar sozinha na resposta do app.
+ */
+const PUBLIC_LIST_SELECT = {
+  id: true,
+  name: true,
+  address: true,
+  city: true,
+  state: true,
+  zipCode: true,
+  phone: true,
+  email: true,
+  website: true,
+  logoUrl: true,
+  coordinatorName: true,
+  foundedAt: true,
+  status: true,
+  latitude: true,
+  longitude: true,
+  geoPrecision: true,
+  laySacramentRecords: true,
+  parishId: true,
+  createdAt: true,
+  updatedAt: true,
+  ...LIST_INCLUDE,
+} satisfies Prisma.CommunitySelect;
+
+/** Lista de gestão (include completo) só de coordenador de comunidade para cima. */
+const seesManagementList = (user: CurrentUser) => isRoleAtLeast(user.role, UserRole.COMMUNITY_COORDINATOR);
+
 /** Include da comunidade devolvida pelas edições (PATCH geral e PATCH de localização). */
 const UPDATED_INCLUDE = {
   parish: {
@@ -55,6 +88,9 @@ const UPDATED_INCLUDE = {
 
 /** Teto de GET /communities/my-locations (sem paginação). */
 export const MY_LOCATIONS_LIMIT = 500;
+/** UF diferente vinda de quem está abaixo de PARISH_ADMIN (PATCH geral e PATCH de localização). */
+const UF_CHANGE_FORBIDDEN_MESSAGE =
+  'O estado (UF) define o fuso dos horários e só a administração da paróquia pode alterá-lo';
 /** Campos de endereço que o PATCH de localização aceita (os que o modelo Community tem). */
 const LOCATION_ADDRESS_FIELDS = ['address', 'city', 'state', 'zipCode'] as const;
 
@@ -157,13 +193,12 @@ export class CommunitiesService {
       return [];
     }
 
-    return this.prisma.community.findMany({
-      where: { ...hierarchyFilter, deletedAt: null },
-      include: LIST_INCLUDE,
-      orderBy: {
-        name: 'asc',
-      },
-    });
+    const where = { ...hierarchyFilter, deletedAt: null };
+    const orderBy = { name: 'asc' } as const;
+    if (!seesManagementList(currentUser)) {
+      return this.prisma.community.findMany({ where, select: PUBLIC_LIST_SELECT, orderBy });
+    }
+    return this.prisma.community.findMany({ where, include: LIST_INCLUDE, orderBy });
   }
 
   /**
@@ -211,9 +246,12 @@ export class CommunitiesService {
       `),
     ]);
     const ids = idRows.map((row) => row.id);
-    const rows = ids.length
-      ? await this.prisma.community.findMany({ where: { id: { in: ids } }, include: LIST_INCLUDE })
-      : [];
+    const rowsWhere = { id: { in: ids } };
+    const rows = !ids.length
+      ? []
+      : seesManagementList(currentUser)
+        ? await this.prisma.community.findMany({ where: rowsWhere, include: LIST_INCLUDE })
+        : await this.prisma.community.findMany({ where: rowsWhere, select: PUBLIC_LIST_SELECT });
     return {
       items: inIdOrder(ids, rows),
       total: Number(countRows[0]?.total ?? 0),
@@ -370,9 +408,7 @@ export class CommunitiesService {
     if (data.state !== undefined && data.state === community.state) delete data.state;
     const mudouUf = data.state !== undefined;
     if (mudouUf && !isRoleAtLeast(currentUser.role, UserRole.PARISH_ADMIN)) {
-      throw new ForbiddenException(
-        'O estado (UF) define o fuso dos horários e só a administração da paróquia pode alterá-lo',
-      );
+      throw new ForbiddenException(UF_CHANGE_FORBIDDEN_MESSAGE);
     }
 
     // Pino: regra compartilhada com o PATCH de localização (applyPinChange).
@@ -499,8 +535,9 @@ export class CommunitiesService {
    * "o pino está no lugar certo"); sem isso, corrigir só o CEP não promove um
    * pino aproximado a "conferido" nem esvazia a fila de revisão.
    *
-   * A UF define o fuso dos horários: só PARISH_ADMIN ou acima a altera (para o
-   * coordenador da comunidade o campo é ignorado).
+   * A UF define o fuso dos horários: só PARISH_ADMIN ou acima a altera. Para o
+   * coordenador, reenviar a mesma UF é ignorado e UF diferente → 403 (antes era
+   * descartada em silêncio e a tela dizia "salvo").
    */
   async updateLocation(id: string, dto: UpdateCommunityLocationDto, currentUser: CurrentUser) {
     // Negar por padrão: sem usuário não há edição (a rota sempre o injeta)
@@ -538,8 +575,10 @@ export class CommunitiesService {
     // A UF define o fuso dos horários: só a administração da paróquia para cima
     const podeMudarUf = isRoleAtLeast(currentUser.role, UserRole.PARISH_ADMIN);
     for (const field of LOCATION_ADDRESS_FIELDS) {
-      if (field === 'state' && !podeMudarUf) continue;
       if (dto[field] != null && dto[field] !== community[field]) data[field] = dto[field];
+    }
+    if (data.state !== undefined && !podeMudarUf) {
+      throw new ForbiddenException(UF_CHANGE_FORBIDDEN_MESSAGE);
     }
     // Mesma coordenada só é conferência com `confirmPin: true`; sem mudança e
     // sem confirmação, applyPinChange tira latitude/longitude/geoSource de

@@ -1,10 +1,17 @@
 import { Injectable, Optional } from '@nestjs/common';
-import { AssignmentStatus, MemberStatus, UserRole } from '@prisma/client';
+import { AssignmentStatus, MemberStatus, PastoralKind, UserRole } from '@prisma/client';
 import { PrismaService } from '../../database/prisma.service';
 import { HierarchyService, CurrentUser } from '../../common/hierarchy.service';
 import { PdfService } from '../pdf/pdf.service';
 import { PlanAccessService } from '../plans/plan-access.service';
 import { planFilter } from '../../common/plan-list';
+
+const KIND_LABELS: Record<PastoralKind, string> = {
+  PASTORAL: 'Pastoral',
+  MOVEMENT: 'Movimento',
+  MINISTRY: 'Ministério',
+  SERVICE: 'Serviço',
+};
 
 /**
  * Relatórios e indicadores pastorais (roadmap 2.4).
@@ -144,7 +151,7 @@ export class ReportsService {
           widths: [3, 1.5, 2.5, 1.5],
           rows: overview.agentsByPastoral.map((row) => [
             row.name,
-            row.kind,
+            KIND_LABELS[row.kind] ?? row.kind,
             row.community,
             String(row.activeAgents),
           ]),
@@ -158,7 +165,7 @@ export class ReportsService {
             : [['Nenhum membro sobrecarregado', '—']],
         },
       ],
-      footer: `Emitido em ${new Date().toLocaleString('pt-BR')}`,
+      footer: `Emitido em ${new Date().toLocaleString('pt-BR', { timeZone: 'America/Sao_Paulo' })}`,
     });
   }
 }

@@ -87,7 +87,8 @@ export class NewsController {
   @Delete(':id')
   @PlanGated('news', 'news')
   @UseGuards(JwtAuthGuard, RolesGuard)
-  @Roles(UserRole.DIOCESAN_ADMIN, UserRole.PARISH_ADMIN)
+  // Mesmos papéis do criar/editar: o service limita à comunidade que a pessoa gere
+  @Roles(UserRole.DIOCESAN_ADMIN, UserRole.PARISH_ADMIN, UserRole.COMMUNITY_COORDINATOR)
   remove(@Param('id') id: string, @CurrentUser() user: any) {
     return this.newsService.remove(id, user);
   }

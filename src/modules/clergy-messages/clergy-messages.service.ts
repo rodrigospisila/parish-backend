@@ -17,7 +17,8 @@ export function clergyMessageLabel(title?: ClergyTitle | null): string {
     case ClergyTitle.BISHOP:
       return 'Palavra do Bispo';
     case ClergyTitle.PRIEST:
-      return 'Palavra do Pároco';
+      // PRIEST vale para pároco e vigário paroquial.
+      return 'Palavra do Padre';
     case ClergyTitle.DEACON:
       return 'Palavra do Diácono';
     default:
@@ -26,7 +27,7 @@ export function clergyMessageLabel(title?: ClergyTitle | null): string {
 }
 
 /**
- * Palavra Pastoral — mensagens/vídeos do clero (Bispo, Pároco, Diácono).
+ * Palavra Pastoral — mensagens/vídeos do clero (Bispo, Padre, Diácono).
  * O remetente escolhe a audiência: diocese inteira, paróquia inteira,
  * comunidade inteira, uma pastoral específica ou um membro específico.
  * O feed de cada usuário é calculado pelo alcance (escopo + pastorais do
@@ -165,7 +166,7 @@ export class ClergyMessagesService {
     return this.withLabel(message);
   }
 
-  /** Anexa o rótulo dinâmico (Palavra do Bispo/Pároco/Diácono) à mensagem. */
+  /** Anexa o rótulo dinâmico (Palavra do Bispo/Padre/Diácono) à mensagem. */
   private withLabel<T extends { senderClergyTitle?: ClergyTitle | null }>(message: T) {
     return { ...message, senderLabel: clergyMessageLabel(message.senderClergyTitle) };
   }
@@ -409,7 +410,7 @@ export class ClergyMessagesService {
     switch (dto.audience) {
       case ClergyMessageAudience.DIOCESE: {
         const dioceseId = dto.dioceseId ?? user.dioceseId;
-        if (!dioceseId) throw new BadRequestException('dioceseId é obrigatório para audiência DIOCESE');
+        if (!dioceseId) throw new BadRequestException('Escolha a diocese');
         if (!isSystem && (user.role !== UserRole.DIOCESAN_ADMIN || user.dioceseId !== dioceseId)) {
           throw new ForbiddenException('Somente o bispo/administração diocesana fala à diocese inteira');
         }
@@ -418,7 +419,7 @@ export class ClergyMessagesService {
 
       case ClergyMessageAudience.PARISH: {
         const parishId = dto.parishId ?? user.parishId;
-        if (!parishId) throw new BadRequestException('parishId é obrigatório para audiência PARISH');
+        if (!parishId) throw new BadRequestException('Escolha a paróquia');
         if (!isSystem) {
           const parish = await this.prisma.parish.findUnique({
             where: { id: parishId },
@@ -435,7 +436,7 @@ export class ClergyMessagesService {
 
       case ClergyMessageAudience.COMMUNITY: {
         const communityId = dto.communityId ?? user.communityId;
-        if (!communityId) throw new BadRequestException('communityId é obrigatório para audiência COMMUNITY');
+        if (!communityId) throw new BadRequestException('Escolha a comunidade');
         if (!isSystem) {
           const inScope = await this.hierarchyService.isCommunityInScope(user, communityId);
           if (!inScope) throw new ForbiddenException('Comunidade fora do seu escopo');
@@ -445,7 +446,7 @@ export class ClergyMessagesService {
 
       case ClergyMessageAudience.PASTORAL: {
         if (!dto.communityPastoralId) {
-          throw new BadRequestException('communityPastoralId é obrigatório para audiência PASTORAL');
+          throw new BadRequestException('Escolha a pastoral');
         }
         const pastoral = await this.prisma.communityPastoral.findFirst({
           where: { id: dto.communityPastoralId, deletedAt: null },
@@ -460,7 +461,7 @@ export class ClergyMessagesService {
       }
 
       case ClergyMessageAudience.MEMBER: {
-        if (!dto.memberId) throw new BadRequestException('memberId é obrigatório para audiência MEMBER');
+        if (!dto.memberId) throw new BadRequestException('Escolha o membro');
         const member = await this.prisma.member.findFirst({
           where: { id: dto.memberId, deletedAt: null },
           select: { id: true, communityId: true },

@@ -28,9 +28,10 @@ export class DiocesesService {
   }
 
   /**
-   * Lista de dioceses. A lista de paróquias de cada uma (12.843 no país) só vai
-   * para a plataforma: o app e o painel usam só o id/nome daqui e pegam as
-   * paróquias no detalhe (GET /dioceses/:id) ou na cascata /territory.
+   * Lista de dioceses, sem as paróquias de cada uma (12.843 no país — nem para
+   * a plataforma, que recebia todas embutidas e nenhuma tela usava): o app e o
+   * painel usam só o id/nome/contagem daqui e pegam as paróquias no detalhe
+   * (GET /dioceses/:id) ou na cascata /territory.
    */
   async findAll(user?: any) {
     const where: any = {};
@@ -40,12 +41,9 @@ export class DiocesesService {
       where.id = user.dioceseId;
     }
 
-    const isSystem = user?.role === UserRole.SYSTEM_ADMIN;
-
     return this.prisma.diocese.findMany({
       where,
       include: {
-        ...(isSystem ? { parishes: { select: { id: true, name: true } } } : {}),
         _count: {
           select: {
             parishes: true,

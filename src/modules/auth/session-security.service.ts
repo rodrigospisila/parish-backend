@@ -391,12 +391,12 @@ export class SessionSecurityService {
     return { enabled: true, backupCodes: codes, sessionsRevoked: true };
   }
 
-  async disable(userId: string, password: string, code: string) {
-    const user = await this.prisma.user.findUnique({ where: { id: userId }, select: { password: true, twoFactorEnabled: true, email: true, name: true } });
+  /** Desativa com senha (no freio de senha da conta, BAUT-15) + código do autenticador ou de recuperação. */
+  async disable(userId: string, password: string, code: string, meta: { ip?: string | null } = {}) {
+    const user = await this.prisma.user.findUnique({ where: { id: userId }, select: { twoFactorEnabled: true, email: true, name: true } });
     if (!user) throw new NotFoundException('Usuário não encontrado');
     if (!user.twoFactorEnabled) return { enabled: false };
-    const passwordOk = await bcrypt.compare(String(password ?? ''), user.password);
-    if (!passwordOk) throw new BadRequestException('Senha atual incorreta');
+    await this.assertPassword(userId, password, meta);
     if (!(await this.verifySecondFactor(userId, code))) throw new BadRequestException('Código inválido');
     await this.prisma.user.update({ where: { id: userId }, data: { twoFactorEnabled: false, twoFactorSecret: null, twoFactorEnabledAt: null, twoFactorLastStep: null, twoFactorSetupAt: null, twoFactorBackupCodes: [] } });
     await this.auditService.log({ actor: { id: userId, email: user.email } as any, action: 'TWO_FACTOR_DISABLED', entity: 'User', entityId: userId });
@@ -568,7 +568,7 @@ export class SessionSecurityService {
     await this.prisma.userDevice.delete({ where: { id: device.id } });
     await this.revokeSessions(userId);
     await this.auditService.log({ actor: { id: userId } as any, action: 'UPDATE', entity: 'User', entityId: userId, metadata: { deviceForgotten: device.label, sessionsRevoked: true } });
-    return { forgotten: true, current };
+    return { forgotten: true, current, sessionsRevoked: true };
   }
 
   /**

@@ -1,5 +1,5 @@
 import { Test, TestingModule } from '@nestjs/testing';
-import { BadRequestException, ForbiddenException } from '@nestjs/common';
+import { BadRequestException, ConflictException, ForbiddenException } from '@nestjs/common';
 import { ScheduleStatus, UserRole } from '@prisma/client';
 import { SchedulesService } from './schedules.service';
 import { PrismaService } from '../../database/prisma.service';
@@ -13,7 +13,9 @@ describe('SchedulesService', () => {
   let service: SchedulesService;
   let prisma: {
     member: { findFirst: jest.Mock; findUnique: jest.Mock };
-    scheduleAssignment: { findUnique: jest.Mock; update: jest.Mock; findMany: jest.Mock };
+    scheduleAssignment: { findUnique: jest.Mock; update: jest.Mock; findMany: jest.Mock; count: jest.Mock };
+    schedulePastoral: { findFirst: jest.Mock };
+    communityPastoral: { findUnique: jest.Mock };
     schedule: { findUnique: jest.Mock; update: jest.Mock };
     pastoralCoordinator: { findMany: jest.Mock };
     user: { findMany: jest.Mock };
@@ -28,7 +30,9 @@ describe('SchedulesService', () => {
   beforeEach(async () => {
     prisma = {
       member: { findFirst: jest.fn(), findUnique: jest.fn() },
-      scheduleAssignment: { findUnique: jest.fn(), update: jest.fn(), findMany: jest.fn() },
+      scheduleAssignment: { findUnique: jest.fn(), update: jest.fn(), findMany: jest.fn(), count: jest.fn() },
+      schedulePastoral: { findFirst: jest.fn() },
+      communityPastoral: { findUnique: jest.fn() },
       schedule: { findUnique: jest.fn(), update: jest.fn() },
       pastoralCoordinator: { findMany: jest.fn() },
       user: { findMany: jest.fn() },
@@ -279,6 +283,59 @@ describe('SchedulesService', () => {
         } as any),
       ).rejects.toThrow(ForbiddenException);
       expect(prisma.scheduleAssignment.update).not.toHaveBeenCalled();
+    });
+
+    describe('AESC-23: voltar atrás numa recusa', () => {
+      const declined = { ...baseAssignment, status: 'DECLINED' };
+      const owner = { id: 'user-member-1', role: UserRole.VOLUNTEER } as any;
+
+      beforeEach(() => {
+        prisma.scheduleAssignment.findUnique.mockResolvedValue(declined);
+        prisma.scheduleAssignment.update.mockResolvedValue({
+          ...declined,
+          status: 'CONFIRMED',
+          schedule: { id: 'schedule-1', title: 'Missa das 19h', community: { id: 'community-1' }, event: null },
+        });
+        prisma.schedulePastoral.findFirst.mockResolvedValue({ requiredPeople: 2 });
+        prisma.communityPastoral.findUnique.mockResolvedValue({ scheduleByGroup: false });
+        prisma.pastoralCoordinator.findMany.mockResolvedValue([{ member: { userId: 'coordinator-user-1' } }]);
+      });
+
+      it('confirma de novo com vaga livre, limpa o motivo e avisa a coordenação', async () => {
+        prisma.scheduleAssignment.count.mockResolvedValue(1);
+
+        await service.confirmAssignment('assignment-1', owner);
+
+        expect(prisma.scheduleAssignment.count).toHaveBeenCalledWith({
+          where: expect.objectContaining({ scheduleId: 'schedule-1', communityPastoralId: 'cp-1', id: { not: 'assignment-1' } }),
+        });
+        expect(prisma.scheduleAssignment.update).toHaveBeenCalledWith(
+          expect.objectContaining({ data: expect.objectContaining({ status: 'CONFIRMED', declineReason: null }) }),
+        );
+        expect(notificationsService.notifyUsers).toHaveBeenCalledWith(
+          ['coordinator-user-1'],
+          'TEAM_BROADCAST',
+          'Presença confirmada de novo',
+          expect.stringContaining('Joao Silva'),
+          expect.objectContaining({ kind: 'assignment-reconfirmed', scheduleId: 'schedule-1' }),
+        );
+      });
+
+      it('recusa com 409 quando a vaga liberada já foi preenchida', async () => {
+        prisma.scheduleAssignment.count.mockResolvedValue(2);
+
+        await expect(service.confirmAssignment('assignment-1', owner)).rejects.toThrow(ConflictException);
+        expect(prisma.scheduleAssignment.update).not.toHaveBeenCalled();
+      });
+
+      it('pastoral sem limite de vagas não conta ocupação', async () => {
+        prisma.schedulePastoral.findFirst.mockResolvedValue({ requiredPeople: 0 });
+
+        await service.confirmAssignment('assignment-1', owner);
+
+        expect(prisma.scheduleAssignment.count).not.toHaveBeenCalled();
+        expect(prisma.scheduleAssignment.update).toHaveBeenCalled();
+      });
     });
   });
 

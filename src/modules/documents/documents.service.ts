@@ -73,10 +73,13 @@ export class DocumentsService {
       case UserRole.COMMUNITY_COORDINATOR:
       case UserRole.PASTORAL_COORDINATOR: {
         const or: Record<string, unknown>[] = [];
-        if (user.role === UserRole.COMMUNITY_COORDINATOR && user.communityId) {
-          or.push({ communityId: user.communityId });
+        // Coordenador de comunidade: principal + comunidades atribuídas (vínculo de gestão)
+        const managedCommunityIds =
+          user.role === UserRole.COMMUNITY_COORDINATOR ? await this.hierarchyService.getCommunityScopeIds(user) : [];
+        if (managedCommunityIds.length) {
+          or.push({ communityId: { in: managedCommunityIds } });
           const pastorals = await this.prisma.communityPastoral.findMany({
-            where: { communityId: user.communityId },
+            where: { communityId: { in: managedCommunityIds } },
             select: { id: true },
           });
           if (pastorals.length) {
@@ -196,7 +199,10 @@ export class DocumentsService {
     if (communityId && pastoral.communityId !== communityId) {
       throw new BadRequestException('A pastoral não pertence à comunidade informada');
     }
-    if (user.role === UserRole.COMMUNITY_COORDINATOR && pastoral.communityId !== user.communityId) {
+    if (
+      user.role === UserRole.COMMUNITY_COORDINATOR &&
+      !(await this.hierarchyService.isCommunityInScope(user, pastoral.communityId))
+    ) {
       throw new ForbiddenException('Pastoral fora da sua comunidade');
     }
     if (user.role === UserRole.PASTORAL_COORDINATOR) {
@@ -310,7 +316,7 @@ export class DocumentsService {
     user: CurrentUser,
   ) {
     const doc = await this.loadInScope(id, user);
-    if (!this.canManage(user.role)) throw new ForbiddenException('Sem permissão');
+    if (!this.canManage(user.role)) throw new ForbiddenException('Você não tem permissão para fazer isso');
 
     const data: { title?: string; category?: string; communityId?: string | null; validUntil?: Date | null } = {};
     if (dto.title !== undefined) {
@@ -362,14 +368,14 @@ export class DocumentsService {
 
   async archive(id: string, isArchived: boolean, user: CurrentUser) {
     await this.loadInScope(id, user);
-    if (!this.canManage(user.role)) throw new ForbiddenException('Sem permissão');
+    if (!this.canManage(user.role)) throw new ForbiddenException('Você não tem permissão para fazer isso');
     return this.prisma.pastoralDocument.update({ where: { id }, data: { isArchived } });
   }
 
   async remove(id: string, user: CurrentUser) {
     await this.loadInScope(id, user);
     if (user.role === UserRole.VOLUNTEER || user.role === UserRole.FAITHFUL) {
-      throw new ForbiddenException('Sem permissão');
+      throw new ForbiddenException('Você não tem permissão para fazer isso');
     }
     // Soft delete: preserva a memória (recuperável)
     const removed = await this.prisma.pastoralDocument.update({

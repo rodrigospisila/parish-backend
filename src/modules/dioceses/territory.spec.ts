@@ -67,12 +67,13 @@ describe('Território — cascata leve (/territory) e paliativo do /dioceses', (
       expect(throttleLimit(DiocesesController.prototype.findOne)).toBe(2000);
     });
 
-    it('GET /dioceses: a lista de paróquias de cada diocese só vai para a plataforma', async () => {
+    it('GET /dioceses: sem a lista de paróquias embutida, nem para a plataforma (WTER-23)', async () => {
       const service = new DiocesesService(prisma, { log: jest.fn() } as any);
       await service.findAll({ id: 'f', role: UserRole.FAITHFUL });
       expect(prisma.diocese.findMany.mock.calls[0][0].include).not.toHaveProperty('parishes');
       await service.findAll({ id: 's', role: UserRole.SYSTEM_ADMIN });
-      expect(prisma.diocese.findMany.mock.calls[1][0].include.parishes).toEqual({ select: { id: true, name: true } });
+      expect(prisma.diocese.findMany.mock.calls[1][0].include).not.toHaveProperty('parishes');
+      expect(prisma.diocese.findMany.mock.calls[1][0].include._count).toEqual({ select: { parishes: true } });
     });
 
     it('GET /dioceses/:id: paróquias só com o necessário para escolher (nada do dízimo/provedor)', async () => {

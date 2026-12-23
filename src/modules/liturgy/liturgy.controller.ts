@@ -1,13 +1,14 @@
-import { Controller, Get, Param } from '@nestjs/common';
+import { Controller, Get, Param, Query } from '@nestjs/common';
 import { LiturgyService, LiturgyData } from './liturgy.service';
 
 @Controller('liturgy')
 export class LiturgyController {
   constructor(private readonly liturgyService: LiturgyService) {}
 
+  // `uf` (opcional): o "hoje" segue o fuso do estado (AC, AM, MT...); sem ela, Brasília
   @Get('today')
-  getTodayLiturgy(): Promise<LiturgyData> {
-    return this.liturgyService.getTodayLiturgy();
+  getTodayLiturgy(@Query('uf') uf?: string): Promise<LiturgyData> {
+    return this.liturgyService.getTodayLiturgy(uf);
   }
 
   @Get(':date')

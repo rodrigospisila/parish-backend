@@ -7,6 +7,7 @@ import {
   Injectable,
   Logger,
   NotFoundException,
+  Optional,
 } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import {
@@ -29,6 +30,7 @@ import { EmailService } from '../messaging/email.service';
 import { normalizeBrazilianPhone } from '../messaging/log-mask';
 import { NotificationsService } from '../notifications/notifications.service';
 import { ConsentsService } from '../consents/consents.service';
+import { ProductEventsService } from '../product-events/product-events.service';
 import { MEMBER_ELIGIBLE_ROLES } from '../members/members.service';
 import { emailInsensitive, normalizeEmail } from '../auth/email-lookup';
 import { findUserIdsByPhoneDigits } from '../auth/phone-lookup';
@@ -65,6 +67,25 @@ const COMMUNITY_ROLES: UserRole[] = [UserRole.COMMUNITY_COORDINATOR, UserRole.VO
 
 /** Contas existentes que podem receber o papel do convite com o Bearer. */
 const UPGRADABLE_ROLES: UserRole[] = [UserRole.FAITHFUL, UserRole.VOLUNTEER];
+
+/** Coordenação que o convite de TITULAR também promove com o Bearer (como a reivindicação feita logada). */
+const HOLDER_UPGRADABLE_ROLES: UserRole[] = [UserRole.COMMUNITY_COORDINATOR, UserRole.PASTORAL_COORDINATOR];
+
+/**
+ * A conta existente consegue aceitar o convite entrando com ela (BENT-11)?
+ * Fiel/voluntário: qualquer convite. Convite de titular: também a coordenação
+ * e a administração da MESMA paróquia — as travas da aprovação de reivindicação
+ * feita com conta. Diocese, sistema e administração de outra paróquia: não.
+ */
+export function existingAccountCanAccept(
+  invite: { role: UserRole; holder?: boolean | null; parishId: string | null },
+  account: { role: UserRole; parishId?: string | null },
+): boolean {
+  if (UPGRADABLE_ROLES.includes(account.role)) return true;
+  if (!isHolderInvite(invite)) return false;
+  if (HOLDER_UPGRADABLE_ROLES.includes(account.role)) return true;
+  return account.role === UserRole.PARISH_ADMIN && !!invite.parishId && account.parishId === invite.parishId;
+}
 
 export const INVITE_GONE_MESSAGES = {
   invalid: 'Convite inválido. Confira o link ou peça um convite novo a quem convidou você.',
@@ -124,6 +145,8 @@ export class InvitesService {
     private readonly email: EmailService,
     private readonly notifications: NotificationsService,
     private readonly consents: ConsentsService,
+    // Funil de implantação (BENT-14); opcional para as specs
+    @Optional() private readonly productEvents?: ProductEventsService,
   ) {}
 
   private get webBase(): string {
@@ -267,6 +290,12 @@ export class InvitesService {
       communityId: role === UserRole.DIOCESAN_ADMIN ? null : (scope.communityId ?? null),
     };
 
+    if (await this.contactBlockedForInvite({ role, holder, parishId: grantScope.parishId }, email, phone)) {
+      throw new ConflictException(
+        'Este e-mail ou celular já é de uma conta com acesso de gestão no Parish, que não teria como aceitar este convite. Se a pessoa é da sua equipe, ajuste o papel dela na tela de Usuários.',
+      );
+    }
+
     await this.assertNoPendingDuplicate({
       email,
       phone,
@@ -306,6 +335,7 @@ export class InvitesService {
         phone,
       },
     });
+    this.productEvents?.record('invite_sent', 'web', { userId: actor.id, role: actor.role }, invite.communityId);
 
     return this.issue(invite, token);
   }
@@ -341,6 +371,17 @@ export class InvitesService {
     if (query.parishId) and.push({ parishId: query.parishId });
     if (query.communityId) and.push({ communityId: query.communityId });
     if (query.status) and.push(inviteStatusWhere(query.status, now));
+    const search = String(query.search ?? '').replace(/\s+/g, ' ').trim().slice(0, 80);
+    if (search) {
+      const digits = search.replace(/\D/g, '');
+      and.push({
+        OR: [
+          { name: { contains: search, mode: 'insensitive' } },
+          { email: { contains: search, mode: 'insensitive' } },
+          ...(digits.length >= 4 ? [{ phone: { contains: digits } }] : []),
+        ],
+      });
+    }
 
     const rows = await this.prisma.userInvite.findMany({
       where: and.length ? { AND: and } : {},
@@ -503,6 +544,7 @@ export class InvitesService {
         ...(createdAccount ? {} : { existingAccount: true }),
       },
     });
+    this.productEvents?.record('invite_accepted', 'web', { userId, role: invite.role }, invite.communityId);
 
     // Quem convidou fica sabendo (best-effort; nunca derruba o aceite)
     void this.notifications
@@ -602,14 +644,14 @@ export class InvitesService {
     }
   }
 
-  /** Conta existente (Bearer): só fiel/voluntário, com o e-mail ou celular do convite. */
+  /** Conta existente (Bearer): fiel/voluntário (ou coordenação, no convite de titular), com o e-mail ou celular do convite. */
   private async acceptWithExistingAccount(
     invite: UserInvite,
     grant: InviteGrant,
     actor: any,
     acceptedAt: Date,
   ): Promise<string> {
-    if (!UPGRADABLE_ROLES.includes(actor.role)) {
+    if (!existingAccountCanAccept(invite, actor)) {
       throw new ConflictException(
         'Sua conta já tem um papel de gestão no Parish. Peça a quem convidou você para ajustar o seu acesso na tela de Usuários.',
       );
@@ -740,6 +782,33 @@ export class InvitesService {
       whatsappText,
       expiresAt: invite.expiresAt,
     };
+  }
+
+  /**
+   * O e-mail/celular do convite já é de conta(s) ativa(s) e NENHUMA consegue
+   * aceitá-lo (BENT-11): o link seria um beco sem saída — sem login o aceite
+   * pede para entrar; logado, recusa o papel de gestão. Usado na criação e na
+   * aprovação de reivindicação sem conta.
+   */
+  async contactBlockedForInvite(
+    invite: { role: UserRole; holder?: boolean | null; parishId: string | null },
+    email: string | null,
+    phone: string | null,
+  ): Promise<boolean> {
+    const or: Prisma.UserWhereInput[] = [];
+    if (email) or.push({ email: emailInsensitive(email) });
+    if (phone) {
+      or.push({ phone });
+      const ids = await findUserIdsByPhoneDigits(this.prisma, phone);
+      if (ids.length) or.push({ id: { in: ids } });
+    }
+    if (!or.length) return false;
+    const accounts = await this.prisma.user.findMany({
+      where: { OR: or, isActive: true, anonymizedAt: null },
+      select: { role: true, parishId: true },
+      take: 5,
+    });
+    return accounts.length > 0 && !accounts.some((account) => existingAccountCanAccept(invite, account));
   }
 
   /** E-mail do convite (best-effort; sem SMTP o link copiável segue valendo). */

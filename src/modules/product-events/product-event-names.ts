@@ -33,11 +33,14 @@ export const PRODUCT_EVENT_NAMES = [
   'web_billing', // plano e pagamento
 
   // ---- Ações do funil de implantação/venda ----
-  'invite_sent', // convite de equipe enviado
+  // invite_sent, invite_accepted e claim_sent são gravados pelo PRÓPRIO backend
+  // (ProductEventsService.record): os clientes não devem enviá-los (contaria duas vezes)
+  'invite_sent', // convite de equipe criado
   'invite_accepted', // convite aceito
   'import_done', // importação de membros/dizimistas concluída
   'checkout_started', // contratação iniciada (painel)
   'claim_started', // reivindicação de paróquia iniciada (site/app)
+  'claim_sent', // reivindicação de paróquia enviada (pedido gravado)
   'landing_view', // visita ao site de vendas
   'demo_request_sent', // pedido de demonstração enviado
 ] as const;

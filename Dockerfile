@@ -22,10 +22,16 @@ RUN apt-get update && apt-get install -y --no-install-recommends openssl ca-cert
     && rm -rf /var/lib/apt/lists/*
 ENV NODE_ENV=production
 WORKDIR /app
-COPY --from=build /app/node_modules ./node_modules
-COPY --from=build /app/dist ./dist
-COPY --from=build /app/prisma ./prisma
-COPY --from=build /app/package.json ./package.json
+# A API roda com o usuário sem privilégio "node" (já existe na imagem), não
+# como root. Do prisma/ só vão o schema e as migrations: o migrate deploy não
+# precisa do resto (prisma/data tem dezenas de MB de carga do território).
+RUN chown node:node /app
+COPY --from=build --chown=node:node /app/node_modules ./node_modules
+COPY --from=build --chown=node:node /app/dist ./dist
+COPY --from=build --chown=node:node /app/prisma/schema.prisma ./prisma/schema.prisma
+COPY --from=build --chown=node:node /app/prisma/migrations ./prisma/migrations
+COPY --from=build --chown=node:node /app/package.json ./package.json
+USER node
 # O Railway injeta PORT; o main.ts o lê (default 3000).
 EXPOSE 3000
 # Aplica as migrations e sobe a API. migrate deploy é idempotente e seguro.

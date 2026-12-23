@@ -315,6 +315,8 @@ export class StatementsService {
     } else if (!this.isParishAdmin(user.role) && user.role !== UserRole.SYSTEM_ADMIN && user.role !== UserRole.DIOCESAN_ADMIN) {
       // Coordenação: os das suas comunidades (vínculo principal e ativos) + os publicados da paróquia, para leitura
       // Vínculo de fé não amplia escopo: principal + comunidades de gestão
+      // Os publicados da paróquia só da PRÓPRIA paróquia (o ?parishId não amplia)
+      await this.assertParishReadable(user, parishId);
       const mine = await this.hierarchyService.getCommunityScopeIds(user);
       where.OR = [{ communityId: { in: mine.length ? mine : [''] } }, { communityId: null, status: 'PUBLISHED' }];
     } else {

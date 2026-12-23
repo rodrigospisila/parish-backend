@@ -40,6 +40,11 @@ describe('member-import — regras puras', () => {
     expect(isValidCnpj('11.222.333/0001-81')).toBe(true);
     expect(isValidCnpj('11.222.333/0001-82')).toBe(false);
     expect(isValidCnpj('00.000.000/0000-00')).toBe(false);
+    // CNPJ alfanumérico (Receita, desde julho de 2026) — exemplo oficial (WINI-26)
+    expect(isValidCnpj('12.ABC.345/01DE-35')).toBe(true);
+    expect(isValidCnpj('12abc34501de35')).toBe(true);
+    expect(isValidCnpj('12.ABC.345/01DE-36')).toBe(false);
+    expect(isValidCnpj('12.ABC.345/01DE-3A')).toBe(false); // verificadores são sempre números
   });
 
   it('linha: apelidos de coluna, telefone em E.164, CPF inválido é erro DA LINHA', () => {
@@ -110,6 +115,7 @@ describe('MemberImportService', () => {
   let members: any;
   let planAccess: any;
   let hits: any;
+  let productEvents: any;
   let service: MemberImportService;
   let candidates: any[];
   let globalCpfs: string[];
@@ -179,7 +185,8 @@ describe('MemberImportService', () => {
       targetHasAccess: jest.fn().mockResolvedValue(true),
     };
     hits = { record: jest.fn() };
-    service = new MemberImportService(prisma, hierarchy, audit, members, planAccess, hits);
+    productEvents = { record: jest.fn() };
+    service = new MemberImportService(prisma, hierarchy, audit, members, planAccess, hits, productEvents);
   });
 
   it('dryRun: prévia por linha, nada gravado; auditada só com contagens (S16)', async () => {
@@ -439,6 +446,18 @@ describe('MemberImportService', () => {
     expect(res.created).toBe(0);
   });
 
+  it('BENT-14: importação gravada conta "import_done" (sem dado pessoal); prévia e lote que falhou não contam', async () => {
+    await service.run({ communityId: 'c1', rows: [{ fullName: 'Teste Um' }] }, parishAdmin);
+    expect(productEvents.record).toHaveBeenCalledTimes(1);
+    expect(productEvents.record).toHaveBeenCalledWith('import_done', 'web', { userId: 'u-adm', role: 'PARISH_ADMIN' }, 'c1');
+
+    productEvents.record.mockClear();
+    await service.run({ communityId: 'c1', dryRun: true, rows: [{ fullName: 'Teste Dois' }] }, parishAdmin);
+    prisma.$transaction.mockRejectedValueOnce(new Error('P2002'));
+    await service.run({ communityId: 'c1', rows: [{ fullName: 'Teste Três' }] }, parishAdmin);
+    expect(productEvents.record).not.toHaveBeenCalled();
+  });
+
   it('limite da faixa: PLAN_ENFORCEMENT=on recusa o lote que passaria; log só avisa', async () => {
     planAccess.memberLimitStatus.mockResolvedValue({ communityId: 'c1', maxMembers: 2, activeMembers: 1, reached: false });
     const rows = [{ fullName: 'Pessoa Um' }, { fullName: 'Pessoa Dois' }];
@@ -446,10 +465,27 @@ describe('MemberImportService', () => {
     const preview = await service.run({ communityId: 'c1', rows, dryRun: true }, parishAdmin);
     expect(preview.memberLimit).toEqual({ maxMembers: 2, activeMembers: 1, afterImport: 3, exceeds: true });
 
+    expect(hits.record).not.toHaveBeenCalled(); // a prévia não conta
+
     await expect(service.run({ communityId: 'c1', rows }, parishAdmin)).resolves.toMatchObject({ created: 2 });
+    expect(hits.record).toHaveBeenCalledWith(expect.objectContaining({ kind: 'PLAN_MEMBER_LIMIT', mode: 'log' }));
 
     planAccess.enforcement.mockReturnValue('on');
     await expect(service.run({ communityId: 'c1', rows }, parishAdmin)).rejects.toBeInstanceOf(ForbiddenException);
+    expect(hits.record).toHaveBeenCalledWith(expect.objectContaining({ kind: 'PLAN_MEMBER_LIMIT', mode: 'on' }));
+  });
+
+  it('BCAD-11: comunidade já no teto vê a prévia (on) e o lote sem cadastro novo não esbarra no limite', async () => {
+    planAccess.enforcement.mockReturnValue('on');
+    planAccess.memberLimitStatus.mockResolvedValue({ communityId: 'c1', maxMembers: 1, activeMembers: 1, reached: true });
+    const preview = await service.run({ communityId: 'c1', rows: [{ fullName: 'Pessoa Nova' }], dryRun: true }, parishAdmin);
+    expect(preview.memberLimit).toMatchObject({ exceeds: true, afterImport: 2 });
+
+    // a rota de importação não usa mais o MemberLimitGuard (o service decide)
+    // eslint-disable-next-line @typescript-eslint/no-var-requires
+    const { MembersController } = require('./members.controller');
+    const guards: any[] = Reflect.getMetadata('__guards__', MembersController.prototype.importMembers) ?? [];
+    expect(guards.map((g) => g?.name)).not.toContain('MemberLimitGuard');
   });
 
   describe('plano: importar DIZIMISTAS exige o dízimo (tithe); MEMBROS continua grátis', () => {
