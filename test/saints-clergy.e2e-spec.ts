@@ -90,14 +90,19 @@ describe('Santos + Palavra do Pastor (e2e)', () => {
       await request(app.getHttpServer()).post('/saints').set(auth(token)).send({ name: 'São Pedro' }).expect(403);
     }
 
-    const today = new Date();
+    // "Hoje" no calendário de Brasília, como o /saints/today calcula. Com o
+    // relógio da máquina (UTC no CI) o teste falhava das 21h à 0h de Brasília.
+    const [, feastMonth, feastDay] = new Intl.DateTimeFormat('en-CA', { timeZone: 'America/Sao_Paulo' })
+      .format(new Date())
+      .split('-')
+      .map(Number);
     const res = await request(app.getHttpServer())
       .post('/saints')
       .set(auth(adminToken))
       .send({
         name: 'Nossa Senhora Aparecida',
-        feastMonth: today.getMonth() + 1,
-        feastDay: today.getDate(),
+        feastMonth,
+        feastDay,
         patronOf: 'Brasil',
       })
       .expect(201);
